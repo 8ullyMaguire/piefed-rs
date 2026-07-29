@@ -13,10 +13,13 @@ mod config;
 pub mod db;
 mod event;
 mod instance;
+mod media;
 mod modlog;
+mod notification;
 mod post;
 mod search;
 mod tag;
+mod user_settings;
 mod voting;
 
 #[tokio::main]
@@ -73,6 +76,16 @@ async fn main() {
         // Events
         .route("/api/events", get(event::list))
         .route("/api/events", axum_post(event::create))
+        // Media
+        .route("/api/media", axum_post(media::upload))
+        .route("/api/media", get(media::list))
+        // Notifications
+        .route("/api/notifications", get(notification::list))
+        .route("/api/notifications/:id/read", axum_post(notification::mark_read))
+        .route("/api/notifications/read-all", axum_post(notification::mark_all_read))
+        // User settings
+        .route("/api/settings", get(user_settings::get_settings))
+        .route("/api/settings", axum_post(user_settings::update_settings))
         // Modlog
         .route("/api/modlog", get(modlog::list))
         // Instance blocking
@@ -96,7 +109,7 @@ async fn hello() -> &'static str {
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
-        "version": "1.2.0",
+        "version": "1.3.0",
         "name": "pyfedi-rs"
     }))
 }
@@ -110,6 +123,6 @@ mod tests {
         let resp = health().await;
         let value = resp.0;
         assert_eq!(value["status"], "ok");
-        assert_eq!(value["version"], "1.2.0");
+        assert_eq!(value["version"], "1.3.0");
     }
 }
