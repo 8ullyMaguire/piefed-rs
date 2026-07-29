@@ -1,5 +1,5 @@
 # Build stage
-FROM rust:1.78-slim as builder
+FROM rust:1.97-slim as builder
 
 WORKDIR /app
 COPY . .

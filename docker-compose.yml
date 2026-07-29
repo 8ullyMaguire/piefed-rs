@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   backend:
     build:
@@ -7,14 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: pyfedi-rs-backend
     restart: unless-stopped
-    ports:
-      - "8080:8080"
+    network_mode: host
     environment:
-      - DATABASE_URL=postgres://pyfedi_rs:izCx6NAgT6JIh9njfOIKXY2AwtvuyakgkJUAsf0nlChQkDQrqx@192.168.1.Y:5432/pyfedi_rs
+      - DATABASE_URL=postgres://pyfedi_rs:izCx6NAgT6JIh9njfOIKXY2AwtvuyakgkJUAsf0nlChQkDQrqx@localhost:5432/pyfedi_rs
       - RUST_LOG=info
-    networks:
-      - pyfedi
-
-networks:
-  pyfedi:
-    driver: bridge
