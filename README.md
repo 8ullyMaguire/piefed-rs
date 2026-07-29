@@ -1,9 +1,16 @@
 # FerrisFeed
 
+**Enhanced** Rust port of [PieFed](https://codeberg.org/rimu/pyfedi), with extra features beyond the upstream baseline.
+
+> **Pure port at [piefed-rs](https://git.polarisocial.xyz/hirrolot/piefed-rs)** — a faithful mirror of PieFed's functionality with no enhancements. Tagged `v0.1.0`–`v1.7`. Check it out if you want the unmodified port.
+
 A federated social media platform backend built with Rust (Axum) + PostgreSQL.
 Frontend: [Photon](https://github.com/Xyphyn/photon) (SvelteKit).
 
-FerrisFeed is a Rust port of [PieFed](https://codeberg.org/rimu/pyfedi), compatible with the Threadlight API format.
+## Tag Namespace
+
+- **`v*`** (e.g. `v2.0.0`) — FerrisFeed enhanced releases
+- **`piefed-v*`** — reserved for the pure port at piefed-rs
 
 ## Quick Start
 
