@@ -7,6 +7,7 @@ use tracing_subscriber;
 use serde_json::{json, Value};
 
 mod auth;
+mod chat;
 mod comment;
 mod community;
 mod config;
@@ -19,10 +20,12 @@ mod modlog;
 mod notification;
 mod poll;
 mod post;
+mod post_move;
 mod reaction;
 mod search;
 mod tag;
 mod user_settings;
+mod video;
 mod voting;
 
 #[tokio::main]
@@ -54,57 +57,56 @@ async fn main() {
         .allow_methods(Any)
         .allow_headers(Any);
 
+    let chat_state = chat::new_chat_state();
+
+    let api_routes = Router::new()
+        .route("/health", get(health))
+        .route("/auth/register", axum_post(auth::register))
+        .route("/auth/login", axum_post(auth::login))
+        .route("/communities", get(community::list))
+        .route("/communities", axum_post(community::create))
+        .route("/posts", get(post::list))
+        .route("/posts", axum_post(post::create))
+        .route("/posts/move", axum_post(post_move::move_post))
+        .route("/vote", axum_post(voting::vote))
+        .route("/comments", get(comment::list))
+        .route("/comments", axum_post(comment::create))
+        .route("/reactions", axum_post(reaction::react))
+        .route("/reactions", get(reaction::list))
+        .route("/polls", axum_post(poll::create))
+        .route("/polls/vote", axum_post(poll::vote))
+        .route("/hashtags/trending", get(hashtag::trending))
+        .route("/hashtags/search", get(hashtag::search))
+        .route("/search", get(search::search))
+        .route("/tags", get(tag::list))
+        .route("/tags", axum_post(tag::create))
+        .route("/events", get(event::list))
+        .route("/events", axum_post(event::create))
+        .route("/media", axum_post(media::upload))
+        .route("/media", get(media::list))
+        .route("/video", axum_post(video::upload))
+        .route("/notifications", get(notification::list))
+        .route("/notifications/:id/read", axum_post(notification::mark_read))
+        .route("/notifications/read-all", axum_post(notification::mark_all_read))
+        .route("/settings", get(user_settings::get_settings))
+        .route("/settings", axum_post(user_settings::update_settings))
+        .route("/modlog", get(modlog::list))
+        .route("/admin/instance/block", axum_post(instance::block))
+        .route("/admin/instance/unblock/:domain", get(instance::unblock))
+        .route("/admin/instance/blocks", get(instance::list_blocks))
+        .with_state(pool.clone());
+
+    let chat_routes = Router::new()
+        .route("/ws", get(chat::ws_handler))
+        .route("/conversations", axum_post(chat::create_conversation))
+        .route("/messages", axum_post(chat::send_message))
+        .route("/messages/:conversation_id", get(chat::list_messages))
+        .with_state(chat_state);
+
     let app = Router::new()
         .route("/", get(hello))
-        .route("/api/health", get(health))
-        // Auth
-        .route("/api/auth/register", axum_post(auth::register))
-        .route("/api/auth/login", axum_post(auth::login))
-        // Communities
-        .route("/api/communities", get(community::list))
-        .route("/api/communities", axum_post(community::create))
-        // Posts
-        .route("/api/posts", get(post::list))
-        .route("/api/posts", axum_post(post::create))
-        // Voting
-        .route("/api/vote", axum_post(voting::vote))
-        // Comments
-        .route("/api/comments", get(comment::list))
-        .route("/api/comments", axum_post(comment::create))
-        // Reactions
-        .route("/api/reactions", axum_post(reaction::react))
-        .route("/api/reactions", get(reaction::list))
-        // Polls
-        .route("/api/polls", axum_post(poll::create))
-        .route("/api/polls/vote", axum_post(poll::vote))
-        // Hashtags
-        .route("/api/hashtags/trending", get(hashtag::trending))
-        .route("/api/hashtags/search", get(hashtag::search))
-        // Search
-        .route("/api/search", get(search::search))
-        // Tags
-        .route("/api/tags", get(tag::list))
-        .route("/api/tags", axum_post(tag::create))
-        // Events
-        .route("/api/events", get(event::list))
-        .route("/api/events", axum_post(event::create))
-        // Media
-        .route("/api/media", axum_post(media::upload))
-        .route("/api/media", get(media::list))
-        // Notifications
-        .route("/api/notifications", get(notification::list))
-        .route("/api/notifications/:id/read", axum_post(notification::mark_read))
-        .route("/api/notifications/read-all", axum_post(notification::mark_all_read))
-        // User settings
-        .route("/api/settings", get(user_settings::get_settings))
-        .route("/api/settings", axum_post(user_settings::update_settings))
-        // Modlog
-        .route("/api/modlog", get(modlog::list))
-        // Instance blocking
-        .route("/api/admin/instance/block", axum_post(instance::block))
-        .route("/api/admin/instance/unblock/:domain", get(instance::unblock))
-        .route("/api/admin/instance/blocks", get(instance::list_blocks))
-        .with_state(pool)
+        .nest("/api", api_routes)
+        .nest("/api/chat", chat_routes)
         .layer(cors)
         .layer(session_layer);
 
@@ -121,7 +123,7 @@ async fn hello() -> &'static str {
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
-        "version": "1.4.0",
+        "version": "1.5.0",
         "name": "pyfedi-rs"
     }))
 }
@@ -135,6 +137,6 @@ mod tests {
         let resp = health().await;
         let value = resp.0;
         assert_eq!(value["status"], "ok");
-        assert_eq!(value["version"], "1.4.0");
+        assert_eq!(value["version"], "1.5.0");
     }
 }
