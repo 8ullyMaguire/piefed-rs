@@ -1,0 +1,10 @@
+[package]
+name = "pyfedi-tests"
+version = "0.1.0"
+edition = "2021"
+description = "Tests for pyfedi-rs"
+
+[[test]]
+name = "integration_tests"
+path = "integration/api_tests.rs"
+harness = false
