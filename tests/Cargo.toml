@@ -2,9 +2,13 @@
 name = "pyfedi-tests"
 version = "0.1.0"
 edition = "2021"
-description = "Tests for pyfedi-rs"
+description = "Integration tests for pyfedi-rs"
+
+[dependencies]
+reqwest = { version = "0.12", features = ["json"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
 
 [[test]]
 name = "integration_tests"
 path = "integration/api_tests.rs"
-harness = false
