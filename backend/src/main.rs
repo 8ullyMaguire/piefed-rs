@@ -12,11 +12,14 @@ mod community;
 mod config;
 pub mod db;
 mod event;
+mod hashtag;
 mod instance;
 mod media;
 mod modlog;
 mod notification;
+mod poll;
 mod post;
+mod reaction;
 mod search;
 mod tag;
 mod user_settings;
@@ -68,6 +71,15 @@ async fn main() {
         // Comments
         .route("/api/comments", get(comment::list))
         .route("/api/comments", axum_post(comment::create))
+        // Reactions
+        .route("/api/reactions", axum_post(reaction::react))
+        .route("/api/reactions", get(reaction::list))
+        // Polls
+        .route("/api/polls", axum_post(poll::create))
+        .route("/api/polls/vote", axum_post(poll::vote))
+        // Hashtags
+        .route("/api/hashtags/trending", get(hashtag::trending))
+        .route("/api/hashtags/search", get(hashtag::search))
         // Search
         .route("/api/search", get(search::search))
         // Tags
@@ -109,7 +121,7 @@ async fn hello() -> &'static str {
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
-        "version": "1.3.0",
+        "version": "1.4.0",
         "name": "pyfedi-rs"
     }))
 }
@@ -123,6 +135,6 @@ mod tests {
         let resp = health().await;
         let value = resp.0;
         assert_eq!(value["status"], "ok");
-        assert_eq!(value["version"], "1.3.0");
+        assert_eq!(value["version"], "1.4.0");
     }
 }
