@@ -49,7 +49,7 @@ cd pyfedi-rs
 # Create .env.docker
 cat > .env.docker << 'EOF'
 # Database
-DATABASE_URL=postgres://polaris:password@192.168.1.Y:5432/pyfedi_rs
+DATABASE_URL=postgres://pyfedi_rs:izCx6NAgT6JIh9njfOIKXY2AwtvuyakgkJUAsf0nlChQkDQrqx@192.168.1.Y:5432/pyfedi_rs
 
 # Server
 SERVER_NAME=rs.piefed.social
@@ -86,8 +86,8 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_DB: pyfedi_rs
-      POSTGRES_USER: polaris
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-password}
+      POSTGRES_USER: pyfedi_rs
+      POSTGRES_PASSWORD: izCx6NAgT6JIh9njfOIKXY2AwtvuyakgkJUAsf0nlChQkDQrqx
     volumes:
       - pgdata:/var/lib/postgresql/data
     ports:
