@@ -11,8 +11,12 @@ mod comment;
 mod community;
 mod config;
 pub mod db;
+mod event;
 mod instance;
+mod modlog;
 mod post;
+mod search;
+mod tag;
 mod voting;
 
 #[tokio::main]
@@ -29,7 +33,6 @@ async fn main() {
         .await
         .expect("Failed to connect to Postgres");
 
-    // Run migrations
     sqlx::migrate!("../migrations")
         .run(&pool)
         .await
@@ -62,6 +65,16 @@ async fn main() {
         // Comments
         .route("/api/comments", get(comment::list))
         .route("/api/comments", axum_post(comment::create))
+        // Search
+        .route("/api/search", get(search::search))
+        // Tags
+        .route("/api/tags", get(tag::list))
+        .route("/api/tags", axum_post(tag::create))
+        // Events
+        .route("/api/events", get(event::list))
+        .route("/api/events", axum_post(event::create))
+        // Modlog
+        .route("/api/modlog", get(modlog::list))
         // Instance blocking
         .route("/api/admin/instance/block", axum_post(instance::block))
         .route("/api/admin/instance/unblock/:domain", get(instance::unblock))
@@ -83,7 +96,7 @@ async fn hello() -> &'static str {
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "name": "pyfedi-rs"
     }))
 }
@@ -97,6 +110,6 @@ mod tests {
         let resp = health().await;
         let value = resp.0;
         assert_eq!(value["status"], "ok");
-        assert_eq!(value["version"], "1.1.0");
+        assert_eq!(value["version"], "1.2.0");
     }
 }
