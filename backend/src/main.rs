@@ -7,10 +7,13 @@ use tracing_subscriber;
 use serde_json::{json, Value};
 
 mod auth;
+mod comment;
 mod community;
 mod config;
 pub mod db;
+mod instance;
 mod post;
+mod voting;
 
 #[tokio::main]
 async fn main() {
@@ -45,12 +48,24 @@ async fn main() {
     let app = Router::new()
         .route("/", get(hello))
         .route("/api/health", get(health))
+        // Auth
         .route("/api/auth/register", axum_post(auth::register))
         .route("/api/auth/login", axum_post(auth::login))
+        // Communities
         .route("/api/communities", get(community::list))
         .route("/api/communities", axum_post(community::create))
+        // Posts
         .route("/api/posts", get(post::list))
         .route("/api/posts", axum_post(post::create))
+        // Voting
+        .route("/api/vote", axum_post(voting::vote))
+        // Comments
+        .route("/api/comments", get(comment::list))
+        .route("/api/comments", axum_post(comment::create))
+        // Instance blocking
+        .route("/api/admin/instance/block", axum_post(instance::block))
+        .route("/api/admin/instance/unblock/:domain", get(instance::unblock))
+        .route("/api/admin/instance/blocks", get(instance::list_blocks))
         .with_state(pool)
         .layer(cors)
         .layer(session_layer);
@@ -68,7 +83,7 @@ async fn hello() -> &'static str {
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "name": "pyfedi-rs"
     }))
 }
@@ -82,6 +97,6 @@ mod tests {
         let resp = health().await;
         let value = resp.0;
         assert_eq!(value["status"], "ok");
-        assert_eq!(value["version"], "1.0.0");
+        assert_eq!(value["version"], "1.1.0");
     }
 }
