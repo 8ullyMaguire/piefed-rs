@@ -1,0 +1,32 @@
+[package]
+name = "pyfedi-frontend"
+version = "0.1.0"
+edition = "2021"
+description = "PieFed frontend in Leptos"
+
+[dependencies]
+leptos = { version = "0.8", features = [] }
+leptos_meta = "0.8"
+leptos_router = "0.8"
+leptos_axum = { version = "0.8", optional = true }
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true }
+console_error_panic_hook = "0.1"
+wasm-bindgen = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", features = ["json"], optional = true }
+
+[features]
+hydrate = [
+    "leptos/hydrate",
+]
+ssr = [
+    "dep:axum",
+    "dep:tokio",
+    "dep:leptos_axum",
+    "dep:reqwest",
+    "leptos/ssr",
+    "leptos_meta/ssr",
+    "leptos_router/ssr",
+]

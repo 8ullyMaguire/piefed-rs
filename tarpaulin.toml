@@ -1,0 +1,3 @@
+[config]
+exclude-files = ["frontend/*", "migrations/*"]
+skip-clean = true
