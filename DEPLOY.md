@@ -169,7 +169,7 @@ Add to `/etc/nginx/sites-available/pyfedi`:
 # Backend API (rs.piefed.social)
 server {
     listen 443 ssl http2;
-    server_name rs.piefed.social;
+    server_name piefed-api.polarisocial.xyz;
 
     ssl_certificate /etc/letsencrypt/live/piefed.social/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/piefed.social/privkey.pem;
@@ -188,10 +188,10 @@ server {
     }
 }
 
-# Frontend (piefed.social)
+# Frontend (piefed.polarisocial.xyz)
 server {
     listen 443 ssl http2;
-    server_name piefed.social;
+    server_name piefed.polarisocial.xyz;
 
     ssl_certificate /etc/letsencrypt/live/piefed.social/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/piefed.social/privkey.pem;
@@ -222,13 +222,13 @@ credentials-file: /home/user/.cloudflared/<tunnel-id>.json
 
 ingress:
   # Backend API
-  - hostname: rs.piefed.social
+  - hostname: piefed-api.polarisocial.xyz
     service: http://localhost:8080
     originRequest:
       noTLSVerify: true
 
   # Frontend
-  - hostname: piefed.social
+  - hostname: piefed.polarisocial.xyz
     service: http://localhost:8000
     originRequest:
       noTLSVerify: true
@@ -277,7 +277,7 @@ Create `.env` in photon directory:
 
 ```bash
 cat > ~/code/js/photon/.env << 'EOF'
-PUBLIC_INSTANCE_URL=https://rs.piefed.social
+PUBLIC_INSTANCE_URL=https://piefed-api.polarisocial.xyz
 PUBLIC_INSTANCE_TYPE=piefedalpha
 EOF
 ```
