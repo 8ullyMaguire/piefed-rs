@@ -15,6 +15,7 @@ mod community_settings;
 mod config;
 pub mod db;
 mod event;
+mod favorite;
 mod hashtag;
 mod instance;
 mod media;
@@ -25,6 +26,8 @@ mod post;
 mod post_move;
 mod profile;
 mod reaction;
+mod rss;
+mod scheduled_post;
 mod search;
 mod tag;
 mod user_settings;
@@ -64,51 +67,80 @@ async fn main() {
 
     let api_routes = Router::new()
         .route("/health", get(health))
+        // Auth
         .route("/auth/register", axum_post(auth::register))
         .route("/auth/login", axum_post(auth::login))
+        // Communities
         .route("/communities", get(community::list))
         .route("/communities", axum_post(community::create))
         .route("/communities/:id/settings", get(community_settings::get_settings))
         .route("/communities/:id/settings", axum_post(community_settings::update_settings))
+        // Posts
         .route("/posts", get(post::list))
         .route("/posts", axum_post(post::create))
         .route("/posts/move", axum_post(post_move::move_post))
+        // Voting
         .route("/vote", axum_post(voting::vote))
+        // Comments
         .route("/comments", get(comment::list))
         .route("/comments", axum_post(comment::create))
+        // Reactions
         .route("/reactions", axum_post(reaction::react))
         .route("/reactions", get(reaction::list))
+        // Polls
         .route("/polls", axum_post(poll::create))
         .route("/polls/vote", axum_post(poll::vote))
+        // Hashtags
         .route("/hashtags/trending", get(hashtag::trending))
         .route("/hashtags/search", get(hashtag::search))
+        // Search
         .route("/search", get(search::search))
+        // Tags
         .route("/tags", get(tag::list))
         .route("/tags", axum_post(tag::create))
+        // Events
         .route("/events", get(event::list))
         .route("/events", axum_post(event::create))
+        // Media
         .route("/media", axum_post(media::upload))
         .route("/media", get(media::list))
+        // Video
         .route("/video", axum_post(video::upload))
+        // Notifications
         .route("/notifications", get(notification::list))
         .route("/notifications/:id/read", axum_post(notification::mark_read))
         .route("/notifications/read-all", axum_post(notification::mark_all_read))
+        // User settings
         .route("/settings", get(user_settings::get_settings))
         .route("/settings", axum_post(user_settings::update_settings))
+        // Modlog
         .route("/modlog", get(modlog::list))
+        // Instance blocking
         .route("/admin/instance/block", axum_post(instance::block))
         .route("/admin/instance/unblock/:domain", get(instance::unblock))
         .route("/admin/instance/blocks", get(instance::list_blocks))
+        // Profiles
         .route("/user/:username", get(profile::get_profile))
         .route("/user/:username/follow", axum_post(profile::follow))
         .route("/user/:username/unfollow", axum_post(profile::unfollow))
         .route("/user/settings/profile", axum_post(profile::update_profile))
+        // Favorites
+        .route("/favorites", axum_post(favorite::toggle_favorite))
+        .route("/favorites", get(favorite::list_favorites))
+        // Scheduled posts
+        .route("/posts/schedule", axum_post(scheduled_post::schedule))
+        .route("/posts/scheduled", get(scheduled_post::list_scheduled))
+        .route("/posts/scheduled/:id/cancel", axum_post(scheduled_post::cancel_scheduled))
         .with_state(pool.clone());
 
     let ap_routes = Router::new()
         .route("/user/:username", get(activitypub::actor))
         .route("/community/:name", get(activitypub::community_actor))
         .route("/.well-known/webfinger", get(activitypub::webfinger))
+        .with_state(pool.clone());
+
+    let rss_routes = Router::new()
+        .route("/community/:name/rss", get(rss::community_feed))
         .with_state(pool.clone());
 
     let chat_routes = Router::new()
@@ -123,6 +155,7 @@ async fn main() {
         .nest("/api", api_routes)
         .nest("/api/chat", chat_routes)
         .nest("/", ap_routes)
+        .nest("/", rss_routes)
         .layer(cors)
         .layer(session_layer);
 
@@ -139,7 +172,7 @@ async fn hello() -> &'static str {
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
-        "version": "1.6.0",
+        "version": "1.7.0",
         "name": "pyfedi-rs"
     }))
 }
@@ -153,6 +186,6 @@ mod tests {
         let resp = health().await;
         let value = resp.0;
         assert_eq!(value["status"], "ok");
-        assert_eq!(value["version"], "1.6.0");
+        assert_eq!(value["version"], "1.7.0");
     }
 }
