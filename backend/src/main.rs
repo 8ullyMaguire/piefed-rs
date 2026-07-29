@@ -6,10 +6,12 @@ use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 use tracing_subscriber;
 use serde_json::{json, Value};
 
+mod activitypub;
 mod auth;
 mod chat;
 mod comment;
 mod community;
+mod community_settings;
 mod config;
 pub mod db;
 mod event;
@@ -21,6 +23,7 @@ mod notification;
 mod poll;
 mod post;
 mod post_move;
+mod profile;
 mod reaction;
 mod search;
 mod tag;
@@ -65,6 +68,8 @@ async fn main() {
         .route("/auth/login", axum_post(auth::login))
         .route("/communities", get(community::list))
         .route("/communities", axum_post(community::create))
+        .route("/communities/:id/settings", get(community_settings::get_settings))
+        .route("/communities/:id/settings", axum_post(community_settings::update_settings))
         .route("/posts", get(post::list))
         .route("/posts", axum_post(post::create))
         .route("/posts/move", axum_post(post_move::move_post))
@@ -94,6 +99,16 @@ async fn main() {
         .route("/admin/instance/block", axum_post(instance::block))
         .route("/admin/instance/unblock/:domain", get(instance::unblock))
         .route("/admin/instance/blocks", get(instance::list_blocks))
+        .route("/user/:username", get(profile::get_profile))
+        .route("/user/:username/follow", axum_post(profile::follow))
+        .route("/user/:username/unfollow", axum_post(profile::unfollow))
+        .route("/user/settings/profile", axum_post(profile::update_profile))
+        .with_state(pool.clone());
+
+    let ap_routes = Router::new()
+        .route("/user/:username", get(activitypub::actor))
+        .route("/community/:name", get(activitypub::community_actor))
+        .route("/.well-known/webfinger", get(activitypub::webfinger))
         .with_state(pool.clone());
 
     let chat_routes = Router::new()
@@ -107,6 +122,7 @@ async fn main() {
         .route("/", get(hello))
         .nest("/api", api_routes)
         .nest("/api/chat", chat_routes)
+        .nest("/", ap_routes)
         .layer(cors)
         .layer(session_layer);
 
@@ -123,7 +139,7 @@ async fn hello() -> &'static str {
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
-        "version": "1.5.0",
+        "version": "1.6.0",
         "name": "pyfedi-rs"
     }))
 }
@@ -137,6 +153,6 @@ mod tests {
         let resp = health().await;
         let value = resp.0;
         assert_eq!(value["status"], "ok");
-        assert_eq!(value["version"], "1.5.0");
+        assert_eq!(value["version"], "1.6.0");
     }
 }
