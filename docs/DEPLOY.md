@@ -1,4 +1,4 @@
-# DEPLOY.md — Deploy pyfedi-rs to Orange Pi
+# DEPLOY.md — Deploy FerrisFeed to Orange Pi
 
 ## Subdomain Suggestions
 
@@ -24,7 +24,7 @@
 
 ```
 Internet → Cloudflare Tunnel → Orange Pi:8000 (nginx) → Photon frontend
-                             → Orange Pi:8080 (pyfedi-rs API)
+                             → Orange Pi:8080 (FerrisFeed API)
                              → PostgreSQL (192.168.1.Y:5432)
 ```
 
@@ -38,9 +38,9 @@ ssh -p 2222 git@<server-ip>
 mkdir -p /path/to/rust-projects
 cd /path/to/rust-projects
 
-# Clone (or copy) pyfedi-rs
-git clone https://git.polarisocial.xyz/hirrolot/pyfedi-rs.git
-cd pyfedi-rs
+# Clone (or copy) FerrisFeed
+git clone https://git.polarisocial.xyz/hirrolot/FerrisFeed.git
+cd FerrisFeed
 ```
 
 ## Step 2: Prepare Docker Environment
@@ -49,7 +49,7 @@ cd pyfedi-rs
 # Create .env.docker
 cat > .env.docker << 'EOF'
 # Database
-DATABASE_URL=postgres://pyfedi_rs:izCx6NAgT6JIh9njfOIKXY2AwtvuyakgkJUAsf0nlChQkDQrqx@192.168.1.Y:5432/pyfedi_rs
+DATABASE_URL=postgres://ferrisfeed:***@192.168.1.Y:5432/ferrisfeed
 
 # Server
 SERVER_NAME=rs.piefed.social
@@ -69,7 +69,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: pyfedi-rs-backend
+    container_name: FerrisFeed-backend
     restart: unless-stopped
     ports:
       - "${BACKEND_PORT:-8080}:8080"
@@ -82,11 +82,11 @@ services:
 
   db:
     image: postgres:16-alpine
-    container_name: pyfedi-rs-db
+    container_name: FerrisFeed-db
     restart: unless-stopped
     environment:
-      POSTGRES_DB: pyfedi_rs
-      POSTGRES_USER: pyfedi_rs
+      POSTGRES_DB: ferrisfeed
+      POSTGRES_USER: ferrisfeed
       POSTGRES_PASSWORD: izCx6NAgT6JIh9njfOIKXY2AwtvuyakgkJUAsf0nlChQkDQrqx
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -120,7 +120,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Build backend
-RUN cargo build --release --bin pyfedi-backend
+RUN cargo build --release --bin ferrisfeed-backend
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -131,12 +131,12 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /app/target/release/pyfedi-backend .
+COPY --from=builder /app/target/release/ferrisfeed-backend .
 COPY --from=builder /app/migrations ./migrations
 
 EXPOSE 8080
 
-CMD ["./pyfedi-backend"]
+CMD ["./ferrisfeed-backend"]
 ```
 
 ## Step 4: Build and Start
@@ -147,7 +147,7 @@ export DOCKER_BUILDKIT=1
 docker compose up --build -d
 
 # View logs
-docker logs -f pyfedi-rs-backend
+docker logs -f FerrisFeed-backend
 ```
 
 ## Step 5: Initialize Database
@@ -158,7 +158,7 @@ The migrations run automatically on startup. Verify:
 # Check health
 curl http://localhost:8080/api/health
 
-# Should return: {"name":"pyfedi-rs","status":"ok","version":"1.7.0"}
+# Should return: {"name":"FerrisFeed","status":"ok","version":"1.7.0"}
 ```
 
 ## Step 6: Configure Nginx (Orange Pi)
@@ -299,21 +299,21 @@ curl -X POST https://rs.piefed.social/api/auth/register \
 
 ## Maintenance
 
-### Update pyfedi-rs
+### Update FerrisFeed
 ```bash
-cd /path/to/rust-projects/pyfedi-rs
+cd /path/to/FerrisFeed
 git pull
 docker compose up --build -d
 ```
 
 ### View Logs
 ```bash
-docker logs -f pyfedi-rs-backend
+docker logs -f FerrisFeed-backend
 ```
 
 ### Backup Database
 ```bash
-docker exec pyfedi-rs-db pg_dump -U polaris pyfedi_rs > backup_$(date +%Y%m%d).sql
+docker exec FerrisFeed-db pg_dump -U polaris ferrisfeed > backup_$(date +%Y%m%d).sql
 ```
 
 ### Restart Services
@@ -325,7 +325,7 @@ docker compose restart
 
 ### Backend won't start
 - Check PostgreSQL: `pg_isready -h 192.168.1.Y`
-- Check logs: `docker logs pyfedi-rs-backend`
+- Check logs: `docker logs FerrisFeed-backend`
 - Verify DATABASE_URL in .env.docker
 
 ### Frontend can't connect

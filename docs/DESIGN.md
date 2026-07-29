@@ -1,4 +1,4 @@
-# DESIGN.md — Design Decisions and Patterns in pyfedi-rs
+# DESIGN.md — Design Decisions and Patterns in FerrisFeed
 
 ## Core Design Decisions
 
@@ -318,7 +318,7 @@ But premature optimization — keep monolith until scale demands it.
 
 ## Comparison with Python pyfedi
 
-| Aspect | pyfedi (Python) | pyfedi-rs (Rust) |
+| Aspect | pyfedi (Python) | FerrisFeed (Rust) |
 |--------|-----------------|------------------|
 | Framework | Flask | Axum |
 | ORM | SQLAlchemy | SQLx |

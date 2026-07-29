@@ -27,5 +27,5 @@ async fn test_hello_endpoint() {
     
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.unwrap();
-    assert_eq!(body, "Hello from pyfedi-rs!");
+    assert_eq!(body, "Hello from FerrisFeed!");
 }

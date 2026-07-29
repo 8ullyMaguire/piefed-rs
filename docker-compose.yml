@@ -3,9 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: pyfedi-rs-backend
+    container_name: FerrisFeed-backend
     restart: unless-stopped
     network_mode: host
     environment:
-      - DATABASE_URL=postgres://pyfedi_rs:izCx6NAgT6JIh9njfOIKXY2AwtvuyakgkJUAsf0nlChQkDQrqx@localhost:5432/pyfedi_rs
+      - DATABASE_URL=postgres://ferrisfeed:***@localhost:5432/ferrisfeed
       - RUST_LOG=info

@@ -1,19 +1,19 @@
-# QUICKSTART.md — Quick Reference for pyfedi-rs
+# QUICKSTART.md — Quick Reference for FerrisFeed
 
 ## One-Line Commands
 
 ```bash
 # Build
-cargo build -p pyfedi-backend
+cargo build -p ferrisfeed-backend
 
 # Run
-DATABASE_URL="postgres://postgres@localhost/pyfedi_test" cargo run -p pyfedi-backend
+DATABASE_URL="postgres://postgres@localhost/ferrisfeed_test" cargo run -p ferrisfeed-backend
 
 # Test
-cargo test -p pyfedi-tests
+cargo test -p ferrisfeed-tests
 
 # Check
-cargo check -p pyfedi-backend
+cargo check -p ferrisfeed-backend
 ```
 
 ## Test the API
@@ -49,7 +49,7 @@ curl -X POST http://localhost:8080/api/posts \
 ## Project Structure
 
 ```
-pyfedi-rs/
+FerrisFeed/
 ├── CONTEXT.md          # Full context for AI agents (start here)
 ├── AGENTS.md           # Instructions for AI agents
 ├── ARCHITECTURE.md     # Technical architecture
@@ -77,7 +77,7 @@ pyfedi-rs/
 ## Environment Variables
 
 ```bash
-DATABASE_URL=postgres://user:pass@host/dbname  # Required
+DATABASE_URL=postgres://user:***@host/dbname  # Required
 RUST_LOG=info                                   # Optional logging
 ```
 

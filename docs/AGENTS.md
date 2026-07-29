@@ -1,10 +1,10 @@
-# AGENTS.md — Instructions for AI Agents Working on pyfedi-rs
+# AGENTS.md — Instructions for AI Agents Working on FerrisFeed
 
 ## First Steps (Every Session)
 
 1. **Read CONTEXT.md** — Contains complete project state, architecture, API endpoints, known issues.
-2. **Check build** — `cargo build -p pyfedi-backend`
-3. **Check tests** — `cargo test -p pyfedi-tests` (requires running server)
+2. **Check build** — `cargo build -p ferrisfeed-backend`
+3. **Check tests** — `cargo test -p ferrisfeed-tests` (requires running server)
 
 ## Project Conventions
 

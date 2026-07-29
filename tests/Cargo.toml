@@ -1,8 +1,8 @@
 [package]
-name = "pyfedi-tests"
+name = "ferrisfeed-tests"
 version = "0.1.0"
 edition = "2021"
-description = "Integration tests for pyfedi-rs"
+description = "Integration tests for FerrisFeed"
 
 [dependencies]
 reqwest = { version = "0.12", features = ["json"] }

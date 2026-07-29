@@ -1,4 +1,4 @@
-# Photon Frontend Configuration for pyfedi-rs
+# Photon Frontend Configuration for FerrisFeed
 
 ## Environment Variables
 
@@ -28,7 +28,7 @@ npx serve -s build -l 8010
 
 ## Docker Deployment (Alternative)
 
-Add to pyfedi-rs docker-compose.yml:
+Add to FerrisFeed docker-compose.yml:
 
 ```yaml
   frontend:

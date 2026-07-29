@@ -1,8 +1,8 @@
 [package]
-name = "pyfedi-backend"
+name = "ferrisfeed-backend"
 version = "0.1.0"
 edition = "2021"
-description = "PieFed backend in Rust + Axum"
+description = "FerrisFeed backend in Rust + Axum"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart", "ws"] }

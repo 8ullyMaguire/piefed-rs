@@ -1,8 +1,8 @@
-# ARCHITECTURE.md — Technical Design of pyfedi-rs
+# ARCHITECTURE.md — Technical Design of FerrisFeed
 
 ## System Overview
 
-pyfedi-rs is a federated social media backend implementing a subset of the ActivityPub protocol, designed to be compatible with the PieFed/Lemmy ecosystem and the Photon SvelteKit frontend.
+FerrisFeed is a federated social media backend implementing a subset of the ActivityPub protocol, designed to be compatible with the PieFed/Lemmy ecosystem and the Photon SvelteKit frontend.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -299,7 +299,7 @@ let post = client.post("/api/posts")
 
 ### Local Development
 ```bash
-DATABASE_URL="postgres://postgres@localhost/pyfedi_test" cargo run -p pyfedi-backend
+DATABASE_URL="postgres://postgres@localhost/ferrisfeed_test" cargo run -p ferrisfeed-backend
 ```
 
 ### Production (Future)

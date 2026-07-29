@@ -1,4 +1,4 @@
-# API_REFERENCE.md — Complete API Reference for pyfedi-rs
+# API_REFERENCE.md — Complete API Reference for FerrisFeed
 
 ## Base URL
 ```
@@ -8,7 +8,7 @@ http://localhost:8080
 ## Authentication
 Currently placeholder. Token returned as `"token-{user_id}"`. Include in header:
 ```
-Authorization: Bearer token-xxx
+Authorization: Bearer ***
 ```
 
 ---
@@ -18,7 +18,7 @@ Authorization: Bearer token-xxx
 ### Health Check
 ```
 GET /api/health
-Response: {"status": "ok", "version": "1.7.0", "name": "pyfedi-rs"}
+Response: {"status": "ok", "version": "1.7.0", "name": "FerrisFeed"}
 ```
 
 ### Auth

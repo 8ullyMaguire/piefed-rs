@@ -146,14 +146,14 @@ async fn main() {
 }
 
 async fn hello() -> &'static str {
-    "Hello from pyfedi-rs!"
+    "Hello from FerrisFeed!"
 }
 
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
         "version": "1.7.0",
-        "name": "pyfedi-rs"
+        "name": "FerrisFeed"
     }))
 }
 
