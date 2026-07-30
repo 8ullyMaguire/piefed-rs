@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 pub struct ToggleFavoriteRequest {
     pub target_type: String,  // "post", "comment", "community"
     pub target_id: String,
+    pub user_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -20,7 +21,7 @@ pub async fn toggle_favorite(
     State(pool): State<PgPool>,
     Json(req): Json<ToggleFavoriteRequest>,
 ) -> Result<Json<FavoriteResponse>, (axum::http::StatusCode, String)> {
-    let user_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let user_id = req.user_id.clone().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     let exists = sqlx::query_scalar::<_, bool>(
         r#"SELECT EXISTS(SELECT 1 FROM favorites WHERE user_id = $1 AND target_type = $2 AND target_id = $3)"#
@@ -65,7 +66,7 @@ pub async fn list_favorites(
     State(pool): State<PgPool>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Vec<serde_json::Value>>, (axum::http::StatusCode, String)> {
-    let user_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let user_id = params.get("user_id").cloned().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
     let target_type = params.get("type").map(|s| s.as_str()).unwrap_or("post");
 
     let favorites = sqlx::query(

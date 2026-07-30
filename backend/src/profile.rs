@@ -10,6 +10,7 @@ pub struct UpdateProfileRequest {
     pub pronouns: Option<String>,
     pub avatar_url: Option<String>,
     pub banner_url: Option<String>,
+    pub user_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,18 +97,18 @@ pub async fn update_profile(
     State(pool): State<PgPool>,
     Json(req): Json<UpdateProfileRequest>,
 ) -> Result<Json<ProfileResponse>, (axum::http::StatusCode, String)> {
-    let user_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let user_id = req.user_id.clone().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     sqlx::query(
         r#"
         INSERT INTO user_settings (user_id, display_name, bio, pronouns, avatar_url, banner_url)
         VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (user_id) DO UPDATE SET
-            display_name = COALESCE($2, display_name),
-            bio = COALESCE($3, bio),
-            pronouns = COALESCE($4, pronouns),
-            avatar_url = COALESCE($5, avatar_url),
-            banner_url = COALESCE($6, banner_url)
+            display_name = COALESCE(EXCLUDED.display_name, user_settings.display_name),
+            bio = COALESCE(EXCLUDED.bio, user_settings.bio),
+            pronouns = COALESCE(EXCLUDED.pronouns, user_settings.pronouns),
+            avatar_url = COALESCE(EXCLUDED.avatar_url, user_settings.avatar_url),
+            banner_url = COALESCE(EXCLUDED.banner_url, user_settings.banner_url)
         "#
     )
     .bind(&user_id)
@@ -132,11 +133,17 @@ pub async fn update_profile(
     Ok(Json(profile))
 }
 
+#[derive(serde::Deserialize)]
+pub struct FollowParams {
+    pub user_id: Option<String>,
+}
+
 pub async fn follow(
     State(pool): State<PgPool>,
     axum::extract::Path(target_username): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<FollowParams>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let user_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let user_id = params.user_id.unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     let target_id = sqlx::query_scalar::<_, String>(
         r#"SELECT id FROM users WHERE username = $1"#
@@ -162,8 +169,9 @@ pub async fn follow(
 pub async fn unfollow(
     State(pool): State<PgPool>,
     axum::extract::Path(target_username): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<FollowParams>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let user_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let user_id = params.user_id.unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     let target_id = sqlx::query_scalar::<_, String>(
         r#"SELECT id FROM users WHERE username = $1"#

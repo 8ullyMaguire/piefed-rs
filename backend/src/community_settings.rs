@@ -20,8 +20,8 @@ pub struct CommunitySettingsResponse {
     pub title: String,
     pub description: Option<String>,
     pub sidebar: Option<String>,
-    pub is_private: bool,
-    pub is_nsfw: bool,
+    pub is_private: Option<bool>,
+    pub is_nsfw: Option<bool>,
     pub posting_rules: Option<String>,
     pub subscriber_count: i64,
 }
@@ -33,8 +33,8 @@ struct CommunitySettingsRow {
     title: String,
     description: Option<String>,
     sidebar: Option<String>,
-    is_private: bool,
-    is_nsfw: bool,
+    is_private: Option<bool>,
+    is_nsfw: Option<bool>,
     posting_rules: Option<String>,
     subscriber_count: i64,
 }
@@ -89,12 +89,12 @@ pub async fn update_settings(
         INSERT INTO community_settings (community_id, title, description, sidebar, is_private, is_nsfw, posting_rules)
         VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (community_id) DO UPDATE SET
-            title = COALESCE($2, title),
-            description = COALESCE($3, description),
-            sidebar = COALESCE($4, sidebar),
-            is_private = COALESCE($5, is_private),
-            is_nsfw = COALESCE($6, is_nsfw),
-            posting_rules = COALESCE($7, posting_rules)
+                    title = COALESCE(EXCLUDED.title, community_settings.title),
+                    description = COALESCE(EXCLUDED.description, community_settings.description),
+                    sidebar = COALESCE(EXCLUDED.sidebar, community_settings.sidebar),
+                    is_private = COALESCE(EXCLUDED.is_private, community_settings.is_private),
+                    is_nsfw = COALESCE(EXCLUDED.is_nsfw, community_settings.is_nsfw),
+                    posting_rules = COALESCE(EXCLUDED.posting_rules, community_settings.posting_rules)
         "#
     )
     .bind(&req.community_id)

@@ -11,6 +11,7 @@ pub struct CreateEventRequest {
     pub event_start: DateTime<Utc>,
     pub event_end: Option<DateTime<Utc>>,
     pub location: Option<String>,
+    pub author_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,7 +74,7 @@ pub async fn create(
     State(pool): State<PgPool>,
     Json(req): Json<CreateEventRequest>,
 ) -> Result<Json<EventResponse>, (axum::http::StatusCode, String)> {
-    let author_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let author_id = req.author_id.unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     let event = sqlx::query_as::<_, EventRow>(
         r#"

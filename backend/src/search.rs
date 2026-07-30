@@ -5,8 +5,8 @@ use sqlx::PgPool;
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
     pub q: String,
-    pub community_id: Option<String>,
-    pub sort: Option<String>,
+    pub _community_id: Option<String>,
+    pub _sort: Option<String>,
     pub limit: Option<i64>,
 }
 

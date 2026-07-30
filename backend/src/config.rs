@@ -1,6 +1,7 @@
 use std::env;
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct Config {
     pub database_url: String,
     pub server_addr: String,
@@ -8,6 +9,7 @@ pub struct Config {
 }
 
 impl Config {
+    #[allow(dead_code)]
     pub fn from_env() -> Self {
         Self {
             database_url: env::var("DATABASE_URL")

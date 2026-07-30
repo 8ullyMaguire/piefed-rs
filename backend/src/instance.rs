@@ -23,7 +23,7 @@ pub async fn block(
         r#"
         INSERT INTO instance_blocks (domain, reason)
         VALUES ($1, $2)
-        ON CONFLICT (domain) DO UPDATE SET reason = $2
+        ON CONFLICT (domain) DO UPDATE SET reason = EXCLUDED.reason
         "#
     )
     .bind(&req.domain)

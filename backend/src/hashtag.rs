@@ -5,13 +5,13 @@ use sqlx::PgPool;
 #[derive(Debug, Serialize)]
 pub struct HashtagResponse {
     pub name: String,
-    pub post_count: i64,
+    pub post_count: i32,
 }
 
 #[derive(Debug, sqlx::FromRow)]
 struct HashtagRow {
     name: String,
-    post_count: i64,
+    post_count: i32,
 }
 
 pub async fn trending(

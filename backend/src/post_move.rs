@@ -6,6 +6,7 @@ use sqlx::PgPool;
 pub struct MovePostRequest {
     pub post_id: String,
     pub to_community_id: String,
+    pub moderator_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,7 +54,7 @@ pub async fn move_post(
     )
     .bind(&req.post_id)
     .bind(format!("Moved to community {}", req.to_community_id))
-    .bind("00000000-0000-0000-0000-000000000001")  // placeholder moderator
+    .bind(&req.moderator_id.clone().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string()))
     .execute(&pool)
     .await
     .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

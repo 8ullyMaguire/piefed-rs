@@ -15,10 +15,10 @@ pub struct TagResponse {
 }
 
 #[derive(Debug, sqlx::FromRow)]
-struct TagRow {
-    id: String,
-    name: String,
-    post_count: i64,
+pub struct TagRow {
+    pub id: String,
+    pub name: String,
+    pub post_count: i64,
 }
 
 pub async fn list(
@@ -53,7 +53,7 @@ pub async fn create(
         r#"
         INSERT INTO tags (name)
         VALUES ($1)
-        RETURNING id, name, 0 as post_count
+        RETURNING id, name, 0::bigint as post_count
         "#
     )
     .bind(&req.name)

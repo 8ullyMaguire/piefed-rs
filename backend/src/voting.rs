@@ -6,6 +6,7 @@ use sqlx::PgPool;
 pub struct VoteRequest {
     pub post_id: String,
     pub value: i32,  // 1 = upvote, -1 = downvote, 0 = remove vote
+    pub user_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -16,6 +17,7 @@ pub struct VoteResponse {
 }
 
 #[derive(Debug, sqlx::FromRow)]
+#[allow(dead_code)]
 struct VoteRow {
     post_id: String,
     score: i64,
@@ -26,7 +28,7 @@ pub async fn vote(
     Json(req): Json<VoteRequest>,
 ) -> Result<Json<VoteResponse>, (axum::http::StatusCode, String)> {
     // In production, get user_id from session
-    let user_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let user_id = req.user_id.unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     if req.value == 0 {
         // Remove vote

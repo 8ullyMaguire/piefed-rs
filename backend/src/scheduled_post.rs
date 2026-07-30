@@ -10,6 +10,7 @@ pub struct SchedulePostRequest {
     pub url: Option<String>,
     pub community_id: String,
     pub scheduled_at: DateTime<Utc>,
+    pub author_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -34,7 +35,7 @@ pub async fn schedule(
     State(pool): State<PgPool>,
     Json(req): Json<SchedulePostRequest>,
 ) -> Result<Json<ScheduledPostResponse>, (axum::http::StatusCode, String)> {
-    let author_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let author_id = req.author_id.clone().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     let post = sqlx::query_as::<_, ScheduledPostRow>(
         r#"

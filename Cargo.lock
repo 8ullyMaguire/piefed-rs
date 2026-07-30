@@ -736,6 +736,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "ferrisfeed-backend"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "askama",
+ "axum",
+ "axum-extra",
+ "chrono",
+ "dotenvy",
+ "rand 0.8.7",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "sqlx-postgres",
+ "thiserror 2.0.19",
+ "time",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tower-sessions",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "ferrisfeed-frontend"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "console_error_panic_hook",
+ "leptos",
+ "leptos_axum",
+ "leptos_meta",
+ "leptos_router",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "ferrisfeed-tests"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2173,59 +2226,6 @@ dependencies = [
  "syn 2.0.119",
  "version_check",
  "yansi",
-]
-
-[[package]]
-name = "pyfedi-backend"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "askama",
- "axum",
- "axum-extra",
- "chrono",
- "dotenvy",
- "rand 0.8.7",
- "reqwest",
- "serde",
- "serde_json",
- "sqlx",
- "sqlx-postgres",
- "thiserror 2.0.19",
- "time",
- "tokio",
- "tower",
- "tower-http",
- "tower-sessions",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "pyfedi-frontend"
-version = "0.1.0"
-dependencies = [
- "axum",
- "console_error_panic_hook",
- "leptos",
- "leptos_axum",
- "leptos_meta",
- "leptos_router",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "pyfedi-tests"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

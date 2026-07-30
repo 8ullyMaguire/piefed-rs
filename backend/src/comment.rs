@@ -8,6 +8,7 @@ pub struct CreateCommentRequest {
     pub post_id: String,
     pub body: String,
     pub parent_id: Option<String>,
+    pub author_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,15 +41,7 @@ pub async fn list(
         .ok_or((axum::http::StatusCode::BAD_REQUEST, "Missing post_id".to_string()))?;
 
     let comments = sqlx::query_as::<_, CommentRow>(
-        r#"
-        SELECT c.id, c.post_id, c.body, c.author_id, c.parent_id,
-               COALESCE(SUM(v.value), 0) as score, c.created_at
-        FROM comments c
-        LEFT JOIN comment_votes v ON c.id = v.comment_id
-        WHERE c.post_id = $1
-        GROUP BY c.id
-        ORDER BY c.created_at ASC
-        "#
+        r#"SELECT id, post_id, body, author_id, parent_id, 0::bigint as score, created_at FROM comments WHERE post_id = $1 ORDER BY created_at ASC"#
     )
     .bind(post_id)
     .fetch_all(&pool)
@@ -70,14 +63,13 @@ pub async fn create(
     State(pool): State<PgPool>,
     Json(req): Json<CreateCommentRequest>,
 ) -> Result<Json<CommentResponse>, (axum::http::StatusCode, String)> {
-    // In production, get author_id from session
-    let author_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let author_id = req.author_id.unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     let comment = sqlx::query_as::<_, CommentRow>(
         r#"
         INSERT INTO comments (post_id, body, author_id, parent_id)
         VALUES ($1, $2, $3, $4)
-        RETURNING id, post_id, body, author_id, parent_id, 0 as score, created_at
+        RETURNING id, post_id, body, author_id, parent_id, 0::bigint as score, created_at
         "#
     )
     .bind(&req.post_id)

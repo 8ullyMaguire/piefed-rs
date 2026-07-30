@@ -9,6 +9,7 @@ pub struct CreatePostRequest {
     pub body: Option<String>,
     pub url: Option<String>,
     pub community_id: String,
+    pub author_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,8 +64,7 @@ pub async fn create(
     State(pool): State<PgPool>,
     Json(req): Json<CreatePostRequest>,
 ) -> Result<Json<PostResponse>, (axum::http::StatusCode, String)> {
-    // In production, get author_id from session
-    let author_id = uuid::Uuid::new_v4().to_string();
+    let author_id = req.author_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let post = sqlx::query_as::<_, PostRow>(
         r#"

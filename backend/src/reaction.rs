@@ -4,9 +4,10 @@ use sqlx::PgPool;
 
 #[derive(Debug, Deserialize)]
 pub struct ReactionRequest {
-    pub target_type: String,  // "post" or "comment"
+    pub target_type: String,
     pub target_id: String,
     pub emoji: String,
+    pub user_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -27,7 +28,7 @@ pub async fn react(
     State(pool): State<PgPool>,
     Json(req): Json<ReactionRequest>,
 ) -> Result<Json<ReactionResponse>, (axum::http::StatusCode, String)> {
-    let user_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let user_id = req.user_id.unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     // Toggle reaction
     let exists = sqlx::query_scalar::<_, bool>(

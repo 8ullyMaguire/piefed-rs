@@ -12,3 +12,7 @@ tokio = { version = "1", features = ["full"] }
 [[test]]
 name = "integration_tests"
 path = "integration/api_tests.rs"
+
+[[test]]
+name = "unit_tests"
+path = "unit/api_tests.rs"

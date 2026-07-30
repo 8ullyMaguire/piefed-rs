@@ -9,6 +9,7 @@ pub struct UpdateSettingsRequest {
     pub theme: Option<String>,
     pub language: Option<String>,
     pub email_notifications: Option<bool>,
+    pub user_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,7 +64,7 @@ pub async fn update_settings(
     State(pool): State<PgPool>,
     Json(req): Json<UpdateSettingsRequest>,
 ) -> Result<Json<UserSettingsResponse>, (axum::http::StatusCode, String)> {
-    let user_id = "00000000-0000-0000-0000-000000000001".to_string();
+    let user_id = req.user_id.clone().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
 
     sqlx::query(
         r#"
@@ -71,11 +72,11 @@ pub async fn update_settings(
         VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (user_id)
         DO UPDATE SET
-            display_name = COALESCE($2, display_name),
-            bio = COALESCE($3, bio),
-            theme = COALESCE($4, theme),
-            language = COALESCE($5, language),
-            email_notifications = COALESCE($6, email_notifications)
+            display_name = COALESCE(EXCLUDED.display_name, user_settings.display_name),
+            bio = COALESCE(EXCLUDED.bio, user_settings.bio),
+            theme = COALESCE(EXCLUDED.theme, user_settings.theme),
+            language = COALESCE(EXCLUDED.language, user_settings.language),
+            email_notifications = COALESCE(EXCLUDED.email_notifications, user_settings.email_notifications)
         "#
     )
     .bind(&user_id)
