@@ -1,11 +1,106 @@
+# =============================================================================
+# PieFed-RS — Docker Compose stack
+# =============================================================================
+#
+# Usage:
+#   docker compose up -d            # start backend + postgres
+#   docker compose up -d --profile with-redis   # include redis
+#   docker compose logs -f backend  # tail backend logs
+#
+# The backend reads .env from the repo root for all environment variables.
+
 services:
+  # ---------------------------------------------------------------------------
+  # Backend (Rust Axum)
+  # ---------------------------------------------------------------------------
   backend:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: FerrisFeed-backend
+    container_name: piefed-backend
     restart: unless-stopped
-    network_mode: host
+    ports:
+      - "${PORT:-8006}:8006"
+    env_file:
+      - .env
     environment:
-      - DATABASE_URL=postgres://ferrisfeed:***@localhost:5432/ferrisfeed
-      - RUST_LOG=info
+      # Override for docker networking — connect to postgres service name
+      DATABASE_URL: postgres://piefed:${POSTGRES_PASSWORD:-piefed_secret}@postgres/piefed
+      # Optional Redis (uncomment if using the with-redis profile)
+      # REDIS_URL: redis://redis:6379
+    volumes:
+      - upload-data:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - piefed-net
+    healthcheck:
+      test: ["CMD", "/app/ferrisfeed-backend", "--version"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: piefed-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: piefed
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-piefed_secret}
+      POSTGRES_DB: piefed
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks:
+      - piefed-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U piefed -d piefed"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # Redis (optional — enabled with --profile with-redis)
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: piefed-redis
+    restart: unless-stopped
+    profiles:
+      - with-redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - piefed-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  postgres-data:
+    driver: local
+  upload-data:
+    driver: local
+  redis-data:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  piefed-net:
+    driver: bridge

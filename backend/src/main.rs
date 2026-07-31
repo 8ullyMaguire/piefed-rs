@@ -2,7 +2,8 @@ use axum::{routing::{get, post as axum_post}, Router, Json};
 use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use tower_http::cors::{Any, CorsLayer};
-use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
+// Sessions not needed — using JWT auth
+// use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 use tracing_subscriber;
 use serde_json::{json, Value};
 
@@ -56,15 +57,7 @@ async fn main() {
         .await
         .expect("Failed to run migrations");
 
-    let session_store = MemoryStore::default();
-    let session_layer = SessionManagerLayer::new(session_store)
-        .with_secure(false)
-        .with_expiry(Expiry::OnInactivity(time::Duration::hours(24)));
-
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    // CORS configured inline on the final router
 
     // ── Auth routes ──────────────────────────────────────────────
     let auth_routes = Router::new()
@@ -267,11 +260,7 @@ async fn main() {
         .with_state(pool.clone());
 
     // ── ActivityPub routes ───────────────────────────────────────
-    let ap_routes = Router::new()
-        .route("/u/{username}", get(activitypub::actor))
-        .route("/c/{name}", get(activitypub::community_actor))
-        .route("/.well-known/webfinger", get(activitypub::webfinger))
-        .with_state(pool.clone());
+    let ap_routes = activitypub::router();
 
     // ── RSS routes ───────────────────────────────────────────────
     let rss_routes = Router::new()
@@ -311,8 +300,11 @@ async fn main() {
         .nest("/api", api_routes)
         .merge(ap_routes)
         .merge(rss_routes)
-        .layer(cors)
-        .layer(session_layer);
+        .with_state(pool)
+        .layer(CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any));
 
     let port: u16 = std::env::var("PORT")
         .unwrap_or_else(|_| "8006".to_string())
@@ -321,7 +313,7 @@ async fn main() {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("PieFed-RS server running on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app.into_make_service()).await.unwrap();
 }
 
 async fn hello() -> &'static str {

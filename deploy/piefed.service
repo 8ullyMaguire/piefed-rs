@@ -1,0 +1,47 @@
+# =============================================================================
+# PieFed-RS — Systemd service unit
+# =============================================================================
+# Deploy to: /etc/systemd/system/piefed.service
+#
+# Usage:
+#   sudo cp deploy/piefed.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now piefed
+#   sudo systemctl status piefed
+#   journalctl -u piefed -f
+
+[Unit]
+Description=PieFed-RS backend (Rust Axum)
+Documentation=https://github.com/user/piefed-rs
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orangepi
+Group=orangepi
+WorkingDirectory=/opt/piefed
+ExecStart=/opt/piefed/ferrisfeed-backend
+EnvironmentFile=/opt/piefed/.env
+
+# Restart policy
+Restart=always
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/piefed/uploads /tmp
+PrivateTmp=yes
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=piefed
+
+# Resource limits
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
