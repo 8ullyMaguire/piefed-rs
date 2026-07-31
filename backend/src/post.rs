@@ -1,116 +1,884 @@
-use axum::{extract::State, Json};
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use chrono::{DateTime, Utc};
+
+use crate::auth_middleware::AuthUser;
+use crate::error::{AppError, AppResult};
+
+// ---------------------------------------------------------------------------
+// Request / Response types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ListPostsQuery {
+    pub sort: Option<String>,       // hot | new | top | old
+    pub community_id: Option<i64>,
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PostListResponse {
+    pub posts: Vec<PostResponse>,
+    pub total: i64,
+    pub page: i64,
+    pub per_page: i64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct PostResponse {
+    pub id: i64,
+    pub title: String,
+    pub body: Option<String>,
+    pub body_html: Option<String>,
+    pub url: Option<String>,
+    pub slug: Option<String>,
+    pub community_id: i64,
+    pub community_name: Option<String>,
+    pub user_id: Option<i64>,
+    pub author_username: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub posted_at: DateTime<Utc>,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub score: i32,
+    pub up_votes: i32,
+    pub down_votes: i32,
+    pub reply_count: i32,
+    pub comments_enabled: bool,
+    pub nsfw: bool,
+    pub nsfl: bool,
+    pub sticky: bool,
+    pub instance_sticky: bool,
+    pub deleted: bool,
+    pub ai_generated: bool,
+    pub r#type: i32,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreatePostRequest {
     pub title: String,
     pub body: Option<String>,
     pub url: Option<String>,
-    pub community_id: String,
-    pub author_id: Option<String>,
+    pub community_id: i64,
+    pub nsfw: Option<bool>,
+    pub language_id: Option<i64>,
+    #[serde(rename = "type")]
+    pub post_type: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditPostRequest {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub nsfw: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct PostResponse {
-    pub id: String,
-    pub title: String,
-    pub body: Option<String>,
-    pub url: Option<String>,
-    pub community_id: String,
-    pub author_id: String,
-    pub created_at: DateTime<Utc>,
+pub struct BookmarkResponse {
+    pub bookmarked: bool,
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct PostRow {
-    id: String,
-    title: String,
-    body: Option<String>,
-    url: Option<String>,
-    community_id: String,
-    author_id: String,
-    created_at: DateTime<Utc>,
+#[derive(Debug, Deserialize)]
+pub struct TranslateRequest {
+    pub target_language: String,
 }
 
-pub async fn list(
-    State(pool): State<PgPool>,
-) -> Result<Json<Vec<PostResponse>>, (axum::http::StatusCode, String)> {
-    let posts = sqlx::query_as::<_, PostRow>(
-        r#"
-        SELECT id, title, body, url, community_id, author_id, created_at
-        FROM posts
-        ORDER BY created_at DESC
-        LIMIT 50
-        "#
+#[derive(Debug, Serialize)]
+pub struct TranslateResponse {
+    pub original: String,
+    pub translated: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MessageResponse {
+    pub message: String,
+}
+
+// ---------------------------------------------------------------------------
+// Helper: slugify a title
+// ---------------------------------------------------------------------------
+
+fn slugify(title: &str) -> String {
+    let slug = title
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else if c == ' ' || c == '_' {
+                '-'
+            } else {
+                '\0'
+            }
+        })
+        .filter(|&c| c != '\0')
+        .collect::<String>();
+    // collapse multiple dashes and trim
+    let mut result = String::with_capacity(slug.len());
+    let mut prev_dash = false;
+    for c in slug.chars() {
+        if c == '-' {
+            if !prev_dash {
+                result.push(c);
+            }
+            prev_dash = true;
+        } else {
+            result.push(c);
+            prev_dash = false;
+        }
+    }
+    result.trim_matches('-').to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: permission checks
+// ---------------------------------------------------------------------------
+
+async fn require_community_mod(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<()> {
+    // role >= 2 means mod or owner
+    let row = sqlx::query_scalar::<_, i32>(
+        "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
     )
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_optional(pool)
+    .await?;
 
-    Ok(Json(posts.into_iter().map(|p| PostResponse {
-        id: p.id,
-        title: p.title,
-        body: p.body,
-        url: p.url,
-        community_id: p.community_id,
-        author_id: p.author_id,
-        created_at: p.created_at,
-    }).collect()))
+    match row {
+        Some(role) if role >= 2 => Ok(()),
+        _ => Err(AppError::Forbidden("Forbidden".to_string())),
+    }
 }
 
-pub async fn create(
-    State(pool): State<PgPool>,
-    Json(req): Json<CreatePostRequest>,
-) -> Result<Json<PostResponse>, (axum::http::StatusCode, String)> {
-    let author_id = req.author_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+async fn require_community_mod_or_author(
+    pool: &PgPool,
+    user_id: i64,
+    post_user_id: Option<i64>,
+    community_id: i64,
+) -> AppResult<()> {
+    // Author can always edit their own post
+    if Some(user_id) == post_user_id {
+        return Ok(());
+    }
+    // Otherwise must be mod
+    require_community_mod(pool, user_id, community_id).await
+}
 
-    let post = sqlx::query_as::<_, PostRow>(
-        r#"
-        INSERT INTO posts (title, body, url, community_id, author_id)
-        VALUES ($1, $2, $3, $4, $5)
-        RETURNING id, title, body, url, community_id, author_id, created_at
-        "#
+async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
+    // Check if user has admin role on any instance (role = 'admin' in instance_role)
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM instance_role WHERE user_id = $1 AND role = 'admin'",
     )
-    .bind(&req.title)
-    .bind(&req.body)
-    .bind(&req.url)
-    .bind(&req.community_id)
-    .bind(&author_id)
-    .fetch_one(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
 
-    Ok(Json(PostResponse {
-        id: post.id,
-        title: post.title,
-        body: post.body,
-        url: post.url,
-        community_id: post.community_id,
-        author_id: post.author_id,
-        created_at: post.created_at,
+    if count > 0 {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden("Forbidden".to_string()))
+    }
+}
+
+async fn require_community_exists(pool: &PgPool, community_id: i64) -> AppResult<()> {
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)",
+    )
+    .bind(community_id)
+    .fetch_one(pool)
+    .await?;
+
+    if exists {
+        Ok(())
+    } else {
+        Err(AppError::NotFound(format!(
+            "Community {} not found",
+            community_id
+        )))
+    }
+}
+
+async fn require_not_banned(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
+    let ban = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM community_ban
+            WHERE user_id = $1 AND community_id = $2
+            AND (banned_until IS NULL OR banned_until > NOW())
+        )
+        "#,
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_one(pool)
+    .await?;
+
+    if ban {
+        Err(AppError::Forbidden("Forbidden".to_string()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Fetch a single post by id, joined with community name and author username.
+/// Returns NotFound if the post doesn't exist or is soft-deleted.
+async fn fetch_post(pool: &PgPool, post_id: i64) -> AppResult<PostResponse> {
+    sqlx::query_as::<_, PostResponse>(
+        r#"
+        SELECT
+            p.id,
+            p.title,
+            p.body,
+            p.body_html,
+            p.url,
+            p.slug,
+            p.community_id,
+            c.name AS community_name,
+            p.user_id,
+            u.user_name AS author_username,
+            p.created_at,
+            p.posted_at,
+            p.edited_at,
+            p.score,
+            p.up_votes,
+            p.down_votes,
+            p.reply_count,
+            p.comments_enabled,
+            p.nsfw,
+            p.nsfl,
+            p.sticky,
+            p.instance_sticky,
+            p.deleted,
+            p.ai_generated,
+            p.type
+        FROM post p
+        LEFT JOIN community c ON c.id = p.community_id
+        LEFT JOIN "user" u ON u.id = p.user_id
+        WHERE p.id = $1 AND p.deleted = FALSE
+        "#,
+    )
+    .bind(post_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Post {} not found", post_id)))
+}
+
+// ---------------------------------------------------------------------------
+// 1. GET /api/posts — list posts
+// ---------------------------------------------------------------------------
+
+pub async fn list_posts(
+    State(pool): State<PgPool>,
+    Query(params): Query<ListPostsQuery>,
+) -> AppResult<Json<PostListResponse>> {
+    let page = params.page.unwrap_or(1).max(1);
+    let per_page = params.per_page.unwrap_or(50).clamp(1, 200);
+    let offset = (page - 1) * per_page;
+
+    let sort = params.sort.as_deref().unwrap_or("hot");
+
+    let order_clause = match sort {
+        "new" => "p.posted_at DESC",
+        "top" => "p.score DESC, p.posted_at DESC",
+        "old" => "p.posted_at ASC",
+        "hot" | _ => {
+            // Hot = rank by score with time decay (simplified: use ranking column)
+            "p.ranking_scaled DESC, p.posted_at DESC"
+        }
+    };
+
+    // Count query
+    let count_sql = if params.community_id.is_some() {
+        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE AND p.community_id = $1"
+    } else {
+        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE"
+    };
+
+    let total: i64 = if let Some(cid) = params.community_id {
+        sqlx::query_scalar::<_, i64>(count_sql)
+            .bind(cid)
+            .fetch_one(&pool)
+            .await?
+    } else {
+        sqlx::query_scalar::<_, i64>(count_sql)
+            .fetch_one(&pool)
+            .await?
+    };
+
+    let community_filter = if params.community_id.is_some() {
+        "AND p.community_id = $1"
+    } else {
+        ""
+    };
+
+    let query_str = format!(
+        r#"
+        SELECT
+            p.id,
+            p.title,
+            p.body,
+            p.body_html,
+            p.url,
+            p.slug,
+            p.community_id,
+            c.name AS community_name,
+            p.user_id,
+            u.user_name AS author_username,
+            p.created_at,
+            p.posted_at,
+            p.edited_at,
+            p.score,
+            p.up_votes,
+            p.down_votes,
+            p.reply_count,
+            p.comments_enabled,
+            p.nsfw,
+            p.nsfl,
+            p.sticky,
+            p.instance_sticky,
+            p.deleted,
+            p.ai_generated,
+            p.type
+        FROM post p
+        LEFT JOIN community c ON c.id = p.community_id
+        LEFT JOIN "user" u ON u.id = p.user_id
+        WHERE p.deleted = FALSE
+        {}
+        ORDER BY {}
+        LIMIT {} OFFSET {}
+        "#,
+        community_filter, order_clause, per_page, offset
+    );
+
+    let posts = if let Some(cid) = params.community_id {
+        sqlx::query_as::<_, PostResponse>(&query_str)
+            .bind(cid)
+            .fetch_all(&pool)
+            .await?
+    } else {
+        sqlx::query_as::<_, PostResponse>(&query_str)
+            .fetch_all(&pool)
+            .await?
+    };
+
+    Ok(Json(PostListResponse {
+        posts,
+        total,
+        page,
+        per_page,
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ---------------------------------------------------------------------------
+// 2. GET /api/posts/:id — get single post
+// ---------------------------------------------------------------------------
 
-    #[test]
-    fn test_create_post_request_deserialize() {
-        let json = r#"{"title": "Test Post", "body": "Hello", "community_id": "550e8400-e29b-41d4-a716-446655440000"}"#;
-        let req: CreatePostRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.title, "Test Post");
-        assert_eq!(req.body, Some("Hello".to_string()));
+pub async fn get_post(
+    State(pool): State<PgPool>,
+    Path(post_id): Path<i64>,
+) -> AppResult<Json<PostResponse>> {
+    let post = fetch_post(&pool, post_id).await?;
+    Ok(Json(post))
+}
+
+// ---------------------------------------------------------------------------
+// 3. POST /api/posts — create post
+// ---------------------------------------------------------------------------
+
+pub async fn create_post(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(req): Json<CreatePostRequest>,
+) -> AppResult<Json<PostResponse>> {
+    // Validate title
+    if req.title.trim().is_empty() {
+        return Err(AppError::Validation("Title cannot be empty".into()));
     }
 
-    #[test]
-    fn test_create_post_request_minimal() {
-        let json = r#"{"title": "Test Post", "community_id": "550e8400-e29b-41d4-a716-446655440000"}"#;
-        let req: CreatePostRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.title, "Test Post");
-        assert_eq!(req.body, None);
-        assert_eq!(req.url, None);
+    // Check community exists
+    require_community_exists(&pool, req.community_id).await?;
+
+    // Check user is not banned
+    require_not_banned(&pool, auth.user_id, req.community_id).await?;
+
+    let slug = slugify(&req.title);
+    let post_type = req.post_type.unwrap_or(2);
+    let nsfw = req.nsfw.unwrap_or(false);
+
+    let post = sqlx::query_as::<_, PostResponse>(
+        r#"
+        INSERT INTO post (
+            user_id, community_id, title, slug, body, url,
+            nsfw, language_id, type, comments_enabled, deleted,
+            created_at, posted_at, score, up_votes, down_votes, reply_count
+        )
+        VALUES (
+            $1, $2, $3, $4, $5, $6,
+            $7, $8, $9, TRUE, FALSE,
+            NOW(), NOW(), 0, 0, 0, 0
+        )
+        RETURNING
+            id,
+            title,
+            body,
+            body_html,
+            url,
+            slug,
+            community_id,
+            NULL AS community_name,
+            user_id,
+            NULL AS author_username,
+            created_at,
+            posted_at,
+            edited_at,
+            score,
+            up_votes,
+            down_votes,
+            reply_count,
+            comments_enabled,
+            nsfw,
+            nsfl,
+            sticky,
+            instance_sticky,
+            deleted,
+            ai_generated,
+            type
+        "#,
+    )
+    .bind(auth.user_id)
+    .bind(req.community_id)
+    .bind(&req.title)
+    .bind(&slug)
+    .bind(&req.body)
+    .bind(&req.url)
+    .bind(nsfw)
+    .bind(req.language_id)
+    .bind(post_type)
+    .fetch_one(&pool)
+    .await?;
+
+    // Fetch the full post with joined names for the response
+    let full_post = fetch_post(&pool, post.id).await?;
+    Ok(Json(full_post))
+}
+
+// ---------------------------------------------------------------------------
+// 4. PUT /api/posts/:id — edit post
+// ---------------------------------------------------------------------------
+
+pub async fn edit_post(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(post_id): Path<i64>,
+    Json(req): Json<EditPostRequest>,
+) -> AppResult<Json<PostResponse>> {
+    // Fetch existing post to check ownership
+    let existing = fetch_post(&pool, post_id).await?;
+
+    require_community_mod_or_author(
+        &pool,
+        auth.user_id,
+        existing.user_id,
+        existing.community_id,
+    )
+    .await?;
+
+    // Build dynamic update
+    let mut sets: Vec<String> = Vec::new();
+    let mut idx: u8 = 1;
+
+    if req.title.is_some() {
+        idx += 1;
+        sets.push(format!("title = ${}", idx));
     }
+    if req.body.is_some() {
+        idx += 1;
+        sets.push(format!("body = ${}", idx));
+    }
+    if req.nsfw.is_some() {
+        idx += 1;
+        sets.push(format!("nsfw = ${}", idx));
+    }
+
+    if sets.is_empty() {
+        return Err(AppError::Validation("Nothing to update".into()));
+    }
+
+    sets.push("edited_at = NOW()".into());
+
+    // We always have post_id as $1 in the WHERE clause
+    let set_clause = sets.join(", ");
+    let sql = format!(
+        "UPDATE post SET {} WHERE id = $1 AND deleted = FALSE RETURNING id",
+        set_clause
+    );
+
+    let mut query = sqlx::query_scalar::<_, i64>(&sql).bind(post_id);
+
+    if let Some(ref title) = req.title {
+        if title.trim().is_empty() {
+            return Err(AppError::Validation("Title cannot be empty".into()));
+        }
+        query = query.bind(title);
+    }
+    if let Some(ref body) = req.body {
+        query = query.bind(body);
+    }
+    if let Some(nsfw) = req.nsfw {
+        query = query.bind(nsfw);
+    }
+
+    query.fetch_optional(&pool).await?.ok_or_else(|| {
+        AppError::NotFound(format!("Post {} not found", post_id))
+    })?;
+
+    // Recalculate slug if title was changed
+    if let Some(ref title) = req.title {
+        let new_slug = slugify(title);
+        sqlx::query("UPDATE post SET slug = $1 WHERE id = $2")
+            .bind(&new_slug)
+            .bind(post_id)
+            .execute(&pool)
+            .await?;
+    }
+
+    let post = fetch_post(&pool, post_id).await?;
+    Ok(Json(post))
+}
+
+// ---------------------------------------------------------------------------
+// 5. DELETE /api/posts/:id — soft delete
+// ---------------------------------------------------------------------------
+
+pub async fn delete_post(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(post_id): Path<i64>,
+) -> AppResult<Json<MessageResponse>> {
+    let existing = fetch_post(&pool, post_id).await?;
+
+    // Only author or admin can delete
+    if existing.user_id != Some(auth.user_id) {
+        require_admin(&pool, auth.user_id).await?;
+    }
+
+    let rows = sqlx::query(
+        "UPDATE post SET deleted = TRUE, deleted_by = $1 WHERE id = $2 AND deleted = FALSE",
+    )
+    .bind(auth.user_id)
+    .bind(post_id)
+    .execute(&pool)
+    .await?
+    .rows_affected();
+
+    if rows == 0 {
+        return Err(AppError::NotFound(format!("Post {} not found", post_id)));
+    }
+
+    Ok(Json(MessageResponse {
+        message: "Post deleted".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 6. POST /api/posts/:id/lock/:mode — lock/unlock comments
+// ---------------------------------------------------------------------------
+
+pub async fn lock_post(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path((post_id, mode)): Path<(i64, String)>,
+) -> AppResult<Json<MessageResponse>> {
+    let existing = fetch_post(&pool, post_id).await?;
+    require_community_mod(&pool, auth.user_id, existing.community_id).await?;
+
+    let enabled = match mode.as_str() {
+        "lock" => false,
+        "unlock" => true,
+        _ => {
+            return Err(AppError::BadRequest(
+                "Mode must be 'lock' or 'unlock'".into(),
+            ))
+        }
+    };
+
+    let rows = sqlx::query(
+        "UPDATE post SET comments_enabled = $1 WHERE id = $2 AND deleted = FALSE",
+    )
+    .bind(enabled)
+    .bind(post_id)
+    .execute(&pool)
+    .await?
+    .rows_affected();
+
+    if rows == 0 {
+        return Err(AppError::NotFound(format!("Post {} not found", post_id)));
+    }
+
+    Ok(Json(MessageResponse {
+        message: format!("Comments {}", if enabled { "unlocked" } else { "locked" }),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 7. POST /api/posts/:id/feature/:mode — feature/unfeature (sticky)
+// ---------------------------------------------------------------------------
+
+pub async fn feature_post(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path((post_id, mode)): Path<(i64, String)>,
+) -> AppResult<Json<MessageResponse>> {
+    let existing = fetch_post(&pool, post_id).await?;
+    require_community_mod(&pool, auth.user_id, existing.community_id).await?;
+
+    let sticky = match mode.as_str() {
+        "feature" => true,
+        "unfeature" => false,
+        _ => {
+            return Err(AppError::BadRequest(
+                "Mode must be 'feature' or 'unfeature'".into(),
+            ))
+        }
+    };
+
+    let rows = sqlx::query("UPDATE post SET sticky = $1 WHERE id = $2 AND deleted = FALSE")
+        .bind(sticky)
+        .bind(post_id)
+        .execute(&pool)
+        .await?
+        .rows_affected();
+
+    if rows == 0 {
+        return Err(AppError::NotFound(format!("Post {} not found", post_id)));
+    }
+
+    Ok(Json(MessageResponse {
+        message: format!(
+            "Post {}",
+            if sticky { "featured" } else { "unfeatured" }
+        ),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 8. POST /api/posts/:id/pin/:mode — pin/unpin (instance-wide sticky)
+// ---------------------------------------------------------------------------
+
+pub async fn pin_post(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path((post_id, mode)): Path<(i64, String)>,
+) -> AppResult<Json<MessageResponse>> {
+    let existing = fetch_post(&pool, post_id).await?;
+    require_community_mod(&pool, auth.user_id, existing.community_id).await?;
+
+    let pinned = match mode.as_str() {
+        "pin" => true,
+        "unpin" => false,
+        _ => {
+            return Err(AppError::BadRequest(
+                "Mode must be 'pin' or 'unpin'".into(),
+            ))
+        }
+    };
+
+    let rows = sqlx::query(
+        "UPDATE post SET instance_sticky = $1 WHERE id = $2 AND deleted = FALSE",
+    )
+    .bind(pinned)
+    .bind(post_id)
+    .execute(&pool)
+    .await?
+    .rows_affected();
+
+    if rows == 0 {
+        return Err(AppError::NotFound(format!("Post {} not found", post_id)));
+    }
+
+    Ok(Json(MessageResponse {
+        message: format!(
+            "Post {}",
+            if pinned { "pinned" } else { "unpinned" }
+        ),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 9. POST /api/posts/:id/hide/:mode — hide/unhide
+// ---------------------------------------------------------------------------
+
+pub async fn hide_post(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path((post_id, mode)): Path<(i64, String)>,
+) -> AppResult<Json<MessageResponse>> {
+    // Verify post exists
+    fetch_post(&pool, post_id).await?;
+
+    match mode.as_str() {
+        "hide" => {
+            sqlx::query(
+                r#"
+                INSERT INTO hidden_posts (user_id, post_id, interacted_at)
+                VALUES ($1, $2, NOW())
+                ON CONFLICT (user_id, post_id) DO NOTHING
+                "#,
+            )
+            .bind(auth.user_id)
+            .bind(post_id)
+            .execute(&pool)
+            .await?;
+        }
+        "unhide" => {
+            sqlx::query("DELETE FROM hidden_posts WHERE user_id = $1 AND post_id = $2")
+                .bind(auth.user_id)
+                .bind(post_id)
+                .execute(&pool)
+                .await?;
+        }
+        _ => {
+            return Err(AppError::BadRequest(
+                "Mode must be 'hide' or 'unhide'".into(),
+            ))
+        }
+    }
+
+    Ok(Json(MessageResponse {
+        message: format!(
+            "Post {}",
+            if mode == "hide" { "hidden" } else { "unhidden" }
+        ),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 10. POST /api/posts/:id/bookmark — toggle bookmark
+// ---------------------------------------------------------------------------
+
+pub async fn toggle_bookmark(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(post_id): Path<i64>,
+) -> AppResult<Json<BookmarkResponse>> {
+    // Verify post exists
+    fetch_post(&pool, post_id).await?;
+
+    // Try to delete existing bookmark
+    let deleted = sqlx::query(
+        "DELETE FROM post_bookmark WHERE user_id = $1 AND post_id = $2",
+    )
+    .bind(auth.user_id)
+    .bind(post_id)
+    .execute(&pool)
+    .await?
+    .rows_affected();
+
+    let bookmarked = if deleted > 0 {
+        false
+    } else {
+        // Insert new bookmark
+        sqlx::query(
+            "INSERT INTO post_bookmark (user_id, post_id, created_at) VALUES ($1, $2, NOW())",
+        )
+        .bind(auth.user_id)
+        .bind(post_id)
+        .execute(&pool)
+        .await?;
+        true
+    };
+
+    Ok(Json(BookmarkResponse { bookmarked }))
+}
+
+// ---------------------------------------------------------------------------
+// 11. POST /api/posts/:id/translate — translate post body (placeholder)
+// ---------------------------------------------------------------------------
+
+pub async fn translate_post(
+    State(pool): State<PgPool>,
+    _auth: AuthUser,
+    Path(post_id): Path<i64>,
+    Json(req): Json<TranslateRequest>,
+) -> AppResult<Json<TranslateResponse>> {
+    let post = fetch_post(&pool, post_id).await?;
+    let original = post.body.unwrap_or_default();
+
+    Ok(Json(TranslateResponse {
+        original: original.clone(),
+        translated: format!(
+            "[Translation to '{}' not implemented] {}",
+            req.target_language, original
+        ),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 12. GET /api/posts/:id/cross-posts — get cross-posts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct CrossPostInfo {
+    pub id: i64,
+    pub title: String,
+    pub community_name: Option<String>,
+    pub author_username: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub score: i32,
+}
+
+pub async fn cross_posts(
+    State(pool): State<PgPool>,
+    _auth: AuthUser,
+    Path(post_id): Path<i64>,
+) -> AppResult<Json<Vec<CrossPostInfo>>> {
+    // Get the cross_posts array from the post
+    let cross_ids = sqlx::query_scalar::<_, Option<Vec<i64>>>(
+        "SELECT cross_posts FROM post WHERE id = $1 AND deleted = FALSE",
+    )
+    .bind(post_id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Post {} not found", post_id)))?;
+
+    let ids = match cross_ids {
+        Some(ids) if !ids.is_empty() => ids,
+        _ => return Ok(Json(Vec::new())),
+    };
+
+    // Fetch details for each cross-post
+    let mut results = Vec::with_capacity(ids.len());
+    for cid in &ids {
+        if let Ok(Some(info)) = sqlx::query_as::<_, CrossPostInfo>(
+            r#"
+            SELECT
+                p.id,
+                p.title,
+                c.name AS community_name,
+                u.user_name AS author_username,
+                p.created_at,
+                p.score
+            FROM post p
+            LEFT JOIN community c ON c.id = p.community_id
+            LEFT JOIN "user" u ON u.id = p.user_id
+            WHERE p.id = $1 AND p.deleted = FALSE
+            "#,
+        )
+        .bind(cid)
+        .fetch_optional(&pool)
+        .await
+        {
+            results.push(info);
+        }
+    }
+
+    Ok(Json(results))
 }

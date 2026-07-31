@@ -21,9 +21,12 @@ uuid = { version = "1", features = ["v4", "serde"] }
 askama = "0.13"
 thiserror = "2"
 argon2 = "0.5"
+jsonwebtoken = "9"
+anyhow = "1"
 rand = "0.8"
 dotenvy = "0.15"
 time = "0.3"
+regex = "1"
 
 [dev-dependencies]
 reqwest = { version = "0.12", features = ["json"] }

@@ -1,104 +1,215 @@
-use axum::{extract::State, Json};
-use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use axum::{extract::{Query, State}, Json};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::collections::HashMap;
+
+use crate::auth_middleware::AuthUser;
+use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
 pub struct ToggleFavoriteRequest {
-    pub target_type: String,  // "post", "comment", "community"
-    pub target_id: String,
-    pub user_id: Option<String>,
+    pub target_type: String, // "post" or "comment"
+    pub target_id: i64,
 }
 
 #[derive(Debug, Serialize)]
-pub struct FavoriteResponse {
-    pub target_type: String,
-    pub target_id: String,
+pub struct ToggleFavoriteResponse {
     pub favorited: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct FavoriteItem {
+    pub id: i64,
+    pub target_type: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FavoriteListResponse {
+    pub items: Vec<FavoriteItem>,
+    pub total: i64,
+    pub page: i64,
+    pub per_page: i64,
+}
+
+/// POST /api/favorites — Toggle a bookmark/favorite on a post or comment.
 pub async fn toggle_favorite(
     State(pool): State<PgPool>,
+    auth: AuthUser,
     Json(req): Json<ToggleFavoriteRequest>,
-) -> Result<Json<FavoriteResponse>, (axum::http::StatusCode, String)> {
-    let user_id = req.user_id.clone().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
-
-    let exists = sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS(SELECT 1 FROM favorites WHERE user_id = $1 AND target_type = $2 AND target_id = $3)"#
-    )
-    .bind(&user_id)
-    .bind(&req.target_type)
-    .bind(&req.target_id)
-    .fetch_one(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    if exists {
-        sqlx::query(
-            r#"DELETE FROM favorites WHERE user_id = $1 AND target_type = $2 AND target_id = $3"#
-        )
-        .bind(&user_id)
-        .bind(&req.target_type)
-        .bind(&req.target_id)
-        .execute(&pool)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    } else {
-        sqlx::query(
-            r#"INSERT INTO favorites (user_id, target_type, target_id) VALUES ($1, $2, $3)"#
-        )
-        .bind(&user_id)
-        .bind(&req.target_type)
-        .bind(&req.target_id)
-        .execute(&pool)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+) -> AppResult<Json<ToggleFavoriteResponse>> {
+    if req.target_type != "post" && req.target_type != "comment" {
+        return Err(AppError::Validation(
+            "target_type must be \"post\" or \"comment\"".into(),
+        ));
     }
 
-    Ok(Json(FavoriteResponse {
-        target_type: req.target_type,
-        target_id: req.target_id,
-        favorited: !exists,
-    }))
+    match req.target_type.as_str() {
+        "post" => {
+            // Check the post exists
+            let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM post WHERE id = $1")
+                .bind(req.target_id)
+                .fetch_optional(&pool)
+                .await?;
+            if exists.is_none() {
+                return Err(AppError::NotFound("Post not found".into()));
+            }
+
+            let already: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM post_bookmark WHERE user_id = $1 AND post_id = $2)",
+            )
+            .bind(auth.user_id)
+            .bind(req.target_id)
+            .fetch_one(&pool)
+            .await?;
+
+            if already {
+                sqlx::query("DELETE FROM post_bookmark WHERE user_id = $1 AND post_id = $2")
+                    .bind(auth.user_id)
+                    .bind(req.target_id)
+                    .execute(&pool)
+                    .await?;
+                Ok(Json(ToggleFavoriteResponse { favorited: false }))
+            } else {
+                sqlx::query("INSERT INTO post_bookmark (user_id, post_id) VALUES ($1, $2)")
+                    .bind(auth.user_id)
+                    .bind(req.target_id)
+                    .execute(&pool)
+                    .await?;
+                Ok(Json(ToggleFavoriteResponse { favorited: true }))
+            }
+        }
+        "comment" => {
+            let exists: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM post_reply WHERE id = $1")
+                    .bind(req.target_id)
+                    .fetch_optional(&pool)
+                    .await?;
+            if exists.is_none() {
+                return Err(AppError::NotFound("Comment not found".into()));
+            }
+
+            let already: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM post_reply_bookmark WHERE user_id = $1 AND post_reply_id = $2)",
+            )
+            .bind(auth.user_id)
+            .bind(req.target_id)
+            .fetch_one(&pool)
+            .await?;
+
+            if already {
+                sqlx::query(
+                    "DELETE FROM post_reply_bookmark WHERE user_id = $1 AND post_reply_id = $2",
+                )
+                .bind(auth.user_id)
+                .bind(req.target_id)
+                .execute(&pool)
+                .await?;
+                Ok(Json(ToggleFavoriteResponse { favorited: false }))
+            } else {
+                sqlx::query(
+                    "INSERT INTO post_reply_bookmark (user_id, post_reply_id) VALUES ($1, $2)",
+                )
+                .bind(auth.user_id)
+                .bind(req.target_id)
+                .execute(&pool)
+                .await?;
+                Ok(Json(ToggleFavoriteResponse { favorited: true }))
+            }
+        }
+        _ => unreachable!(),
+    }
 }
 
+/// GET /api/favorites — List the authenticated user's bookmarks.
 pub async fn list_favorites(
     State(pool): State<PgPool>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Result<Json<Vec<serde_json::Value>>, (axum::http::StatusCode, String)> {
-    let user_id = params.get("user_id").cloned().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
+    auth: AuthUser,
+    Query(params): Query<HashMap<String, String>>,
+) -> AppResult<Json<FavoriteListResponse>> {
     let target_type = params.get("type").map(|s| s.as_str()).unwrap_or("post");
+    let page: i64 = params
+        .get("page")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let per_page: i64 = params
+        .get("per_page")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(25)
+        .min(100);
+    let offset = (page - 1) * per_page;
 
-    let favorites = sqlx::query(
-        r#"SELECT target_id, created_at FROM favorites WHERE user_id = $1 AND target_type = $2 ORDER BY created_at DESC"#
-    )
-    .bind(&user_id)
-    .bind(target_type)
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match target_type {
+        "post" => {
+            let total: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM post_bookmark WHERE user_id = $1",
+            )
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?;
 
-    let results: Vec<serde_json::Value> = favorites.iter().map(|row| {
-        let target_id: String = row.get("target_id");
-        let created_at: DateTime<Utc> = row.get("created_at");
-        serde_json::json!({
-            "target_type": target_type,
-            "target_id": target_id,
-            "created_at": created_at
-        })
-    }).collect();
+            let rows: Vec<(i64, DateTime<Utc>)> = sqlx::query_as(
+                "SELECT post_id, created_at FROM post_bookmark WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+            )
+            .bind(auth.user_id)
+            .bind(per_page)
+            .bind(offset)
+            .fetch_all(&pool)
+            .await?;
 
-    Ok(Json(results))
-}
+            let items = rows
+                .into_iter()
+                .map(|(id, created_at)| FavoriteItem {
+                    id,
+                    target_type: "post".to_string(),
+                    created_at,
+                })
+                .collect();
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+            Ok(Json(FavoriteListResponse {
+                items,
+                total,
+                page,
+                per_page,
+            }))
+        }
+        "comment" => {
+            let total: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM post_reply_bookmark WHERE user_id = $1",
+            )
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?;
 
-    #[test]
-    fn test_toggle_request() {
-        let json = r#"{"target_type": "post", "target_id": "abc"}"#;
-        let req: ToggleFavoriteRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.target_type, "post");
+            let rows: Vec<(i64, DateTime<Utc>)> = sqlx::query_as(
+                "SELECT post_reply_id, created_at FROM post_reply_bookmark WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+            )
+            .bind(auth.user_id)
+            .bind(per_page)
+            .bind(offset)
+            .fetch_all(&pool)
+            .await?;
+
+            let items = rows
+                .into_iter()
+                .map(|(id, created_at)| FavoriteItem {
+                    id,
+                    target_type: "comment".to_string(),
+                    created_at,
+                })
+                .collect();
+
+            Ok(Json(FavoriteListResponse {
+                items,
+                total,
+                page,
+                per_page,
+            }))
+        }
+        _ => Err(AppError::Validation(
+            "type must be \"post\" or \"comment\"".into(),
+        )),
     }
 }

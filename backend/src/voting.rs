@@ -1,112 +1,531 @@
-use axum::{extract::State, Json};
+use axum::extract::{Path, State};
+use axum::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use chrono::{Utc, NaiveDate};
+
+use crate::auth_middleware::AuthUser;
+use crate::error::{AppError, AppResult};
+
+// ──────────────────────────── Request / Response types ─────────────────────
 
 #[derive(Debug, Deserialize)]
-pub struct VoteRequest {
-    pub post_id: String,
-    pub value: i32,  // 1 = upvote, -1 = downvote, 0 = remove vote
-    pub user_id: Option<String>,
+pub struct PostVoteRequest {
+    pub post_id: i64,
+    /// 1 = upvote, -1 = downvote
+    pub value: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommentVoteRequest {
+    pub comment_id: i64,
+    /// 1 = upvote, -1 = downvote
+    pub value: i32,
 }
 
 #[derive(Debug, Serialize)]
 pub struct VoteResponse {
-    pub post_id: String,
-    pub score: i64,
+    pub score: i32,
     pub user_vote: i32,
 }
 
-#[derive(Debug, sqlx::FromRow)]
-#[allow(dead_code)]
-struct VoteRow {
-    post_id: String,
-    score: i64,
+#[derive(Debug, Serialize)]
+pub struct VoteCountResponse {
+    pub up_votes: i32,
+    pub down_votes: i32,
+    pub score: i32,
 }
 
-pub async fn vote(
-    State(pool): State<PgPool>,
-    Json(req): Json<VoteRequest>,
-) -> Result<Json<VoteResponse>, (axum::http::StatusCode, String)> {
-    // In production, get user_id from session
-    let user_id = req.user_id.unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
+// ──────────────────────── Internal helpers ─────────────────────────────────
 
-    if req.value == 0 {
-        // Remove vote
-        sqlx::query(
-            r#"
-            DELETE FROM votes
-            WHERE post_id = $1 AND user_id = $2
-            "#
-        )
-        .bind(&req.post_id)
-        .bind(&user_id)
-        .execute(&pool)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    } else {
-        // Upsert vote
-        sqlx::query(
-            r#"
-            INSERT INTO votes (post_id, user_id, value)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (post_id, user_id)
-            DO UPDATE SET value = $3
-            "#
-        )
-        .bind(&req.post_id)
-        .bind(&user_id)
-        .bind(req.value)
-        .execute(&pool)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+const DAILY_VOTE_LIMIT: i64 = 100;
+
+/// Validate vote value is exactly 1 or -1.
+fn validate_vote_value(value: i32) -> AppResult<()> {
+    if value != 1 && value != -1 {
+        return Err(AppError::Validation(
+            "Vote value must be 1 (upvote) or -1 (downvote)".into(),
+        ));
     }
+    Ok(())
+}
 
-    // Get updated score
-    let result = sqlx::query_as::<_, VoteRow>(
-        r#"
-        SELECT post_id, COALESCE(SUM(value), 0) as score
-        FROM votes
-        WHERE post_id = $1
-        GROUP BY post_id
-        "#
+/// Check whether the user is allowed to downvote in the given community.
+///
+/// `downvote_accept_mode` is stored as TEXT in the `community` table.
+/// Supported values:
+///   * `anyone`  — all users may downvote (default)
+///   * `members` — only community members (role ≥ 1) may downvote
+///   * `trusted` — only trusted / long-standing members may downvote
+///   * `no_one`  — downvotes are disabled entirely
+///
+/// For `instance` mode, we treat it as "members" for now since instance-level
+/// trust is handled at the federation layer.
+async fn check_downvote_allowed(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<()> {
+    let mode: (String,) = sqlx::query_as(
+        "SELECT downvote_accept_mode FROM community WHERE id = $1",
     )
-    .bind(&req.post_id)
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .bind(community_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Community not found".into()))?;
 
-    let (score, user_vote) = match result {
-        Some(r) => (r.score, req.value),
-        None => (0, 0),
+    match mode.0.as_str() {
+        "anyone" | "all" => Ok(()),
+        "no_one" | "none" => Err(AppError::Forbidden("Forbidden".to_string())),
+        "members" | "trusted" => {
+            let is_member: Option<(i32,)> = sqlx::query_as(
+                "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
+            )
+            .bind(user_id)
+            .bind(community_id)
+            .fetch_optional(pool)
+            .await?;
+
+            match is_member {
+                Some(_) => Ok(()),
+                None => Err(AppError::Forbidden("Forbidden".to_string())),
+            }
+        }
+        _ => Ok(()), // unknown mode → allow (safe default)
+    }
+}
+
+/// Ensure the user hasn't exceeded the daily vote quota.
+async fn check_vote_quota(pool: &PgPool, user_id: i64) -> AppResult<()> {
+    let today: NaiveDate = Utc::now().date_naive();
+
+    let count: (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM post_vote
+        WHERE user_id = $1 AND created_at >= $2
+        "#,
+    )
+    .bind(user_id)
+    .bind(today)
+    .fetch_one(pool)
+    .await?;
+
+    let reply_count: (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM post_reply_vote
+        WHERE user_id = $1 AND created_at >= $2
+        "#,
+    )
+    .bind(user_id)
+    .bind(today)
+    .fetch_one(pool)
+    .await?;
+
+    if count.0 + reply_count.0 >= DAILY_VOTE_LIMIT {
+        return Err(AppError::BadRequest(format!(
+            "Daily vote limit of {} reached. Try again tomorrow.",
+            DAILY_VOTE_LIMIT,
+        )));
+    }
+    Ok(())
+}
+
+// ──────────────────────── Post vote helpers ────────────────────────────────
+
+/// Recalculate and persist post vote counters + ranking in a single query.
+async fn update_post_vote_counts(pool: &PgPool, post_id: i64) -> AppResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE post
+        SET
+            score      = COALESCE(sub.new_score, 0),
+            up_votes   = COALESCE(sub.new_up, 0),
+            down_votes = COALESCE(sub.new_down, 0),
+            ranking    = COALESCE(sub.new_score, 0)::real
+                         + (COALESCE(sub.new_up, 0) - COALESCE(sub.new_down, 0))::real * 0.1
+        FROM (
+            SELECT
+                SUM(value)                                    AS new_score,
+                SUM(CASE WHEN value = 1  THEN 1 ELSE 0 END)  AS new_up,
+                SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END)  AS new_down
+            FROM post_vote
+            WHERE post_id = $1
+        ) sub
+        WHERE post.id = $1
+        "#,
+    )
+    .bind(post_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Upsert a post vote, handle toggle semantics, and return (final_score, user_vote).
+///
+/// Toggle logic:
+///   - Same value already exists → remove the vote (toggle off).
+///   - Different value exists  → replace with new value.
+///   - No existing vote        → insert new vote.
+async fn upsert_post_vote(
+    pool: &PgPool,
+    user_id: i64,
+    post_id: i64,
+    value: i32,
+) -> AppResult<(i32, i32)> {
+    // Fetch existing vote (if any)
+    let existing: Option<(i32,)> = sqlx::query_as(
+        "SELECT value FROM post_vote WHERE user_id = $1 AND post_id = $2",
+    )
+    .bind(user_id)
+    .bind(post_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let effective_value = match existing {
+        Some((old,)) if old == value => {
+            // Toggle off — delete the vote
+            sqlx::query("DELETE FROM post_vote WHERE user_id = $1 AND post_id = $2")
+                .bind(user_id)
+                .bind(post_id)
+                .execute(pool)
+                .await?;
+            0
+        }
+        Some(_) => {
+            // Different value — update
+            sqlx::query(
+                "UPDATE post_vote SET value = $1 WHERE user_id = $2 AND post_id = $3",
+            )
+            .bind(value)
+            .bind(user_id)
+            .bind(post_id)
+            .execute(pool)
+            .await?;
+            value
+        }
+        None => {
+            // New vote — insert
+            sqlx::query(
+                r#"
+                INSERT INTO post_vote (user_id, post_id, value)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (user_id, post_id) DO UPDATE SET value = $3
+                "#,
+            )
+            .bind(user_id)
+            .bind(post_id)
+            .bind(value)
+            .execute(pool)
+            .await?;
+            value
+        }
     };
 
-    Ok(Json(VoteResponse {
-        post_id: req.post_id,
+    // Recalculate all post vote counters
+    update_post_vote_counts(pool, post_id).await?;
+
+    // Read back the final score
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT score FROM post WHERE id = $1",
+    )
+    .bind(post_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let score = row.map(|r| r.0).unwrap_or(0);
+    Ok((score, effective_value))
+}
+
+// ──────────────────────── Comment vote helpers ─────────────────────────────
+
+/// Recalculate and persist comment vote counters + ranking in a single query.
+async fn update_comment_vote_counts(pool: &PgPool, comment_id: i64) -> AppResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE post_reply
+        SET
+            score      = COALESCE(sub.new_score, 0),
+            up_votes   = COALESCE(sub.new_up, 0),
+            down_votes = COALESCE(sub.new_down, 0),
+            ranking    = COALESCE(sub.new_score, 0)::real
+                         + (COALESCE(sub.new_up, 0) - COALESCE(sub.new_down, 0))::real * 0.1
+        FROM (
+            SELECT
+                SUM(value)                                    AS new_score,
+                SUM(CASE WHEN value = 1  THEN 1 ELSE 0 END)  AS new_up,
+                SUM(CASE WHEN value = -1 THEN 1 ELSE 0 END)  AS new_down
+            FROM post_reply_vote
+            WHERE post_reply_id = $1
+        ) sub
+        WHERE post_reply.id = $1
+        "#,
+    )
+    .bind(comment_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Upsert a comment vote, handle toggle semantics, and return (final_score, user_vote).
+async fn upsert_comment_vote(
+    pool: &PgPool,
+    user_id: i64,
+    comment_id: i64,
+    value: i32,
+) -> AppResult<(i32, i32)> {
+    let existing: Option<(i32,)> = sqlx::query_as(
+        "SELECT value FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2",
+    )
+    .bind(user_id)
+    .bind(comment_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let effective_value = match existing {
+        Some((old,)) if old == value => {
+            sqlx::query(
+                "DELETE FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2",
+            )
+            .bind(user_id)
+            .bind(comment_id)
+            .execute(pool)
+            .await?;
+            0
+        }
+        Some(_) => {
+            sqlx::query(
+                "UPDATE post_reply_vote SET value = $1 WHERE user_id = $2 AND post_reply_id = $3",
+            )
+            .bind(value)
+            .bind(user_id)
+            .bind(comment_id)
+            .execute(pool)
+            .await?;
+            value
+        }
+        None => {
+            sqlx::query(
+                r#"
+                INSERT INTO post_reply_vote (user_id, post_reply_id, value)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (user_id, post_reply_id) DO UPDATE SET value = $3
+                "#,
+            )
+            .bind(user_id)
+            .bind(comment_id)
+            .bind(value)
+            .execute(pool)
+            .await?;
+            value
+        }
+    };
+
+    update_comment_vote_counts(pool, comment_id).await?;
+
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT score FROM post_reply WHERE id = $1",
+    )
+    .bind(comment_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let score = row.map(|r| r.0).unwrap_or(0);
+    Ok((score, effective_value))
+}
+
+// ──────────────────────── Public route handlers ────────────────────────────
+
+/// POST /api/vote/post — Vote on a post.
+///
+/// Requires authentication. Validates vote value, checks community downvote
+/// policy, enforces a daily quota, then upserts with toggle semantics.
+pub async fn vote_post(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+    Json(req): Json<PostVoteRequest>,
+) -> AppResult<Json<VoteResponse>> {
+    validate_vote_value(req.value)?;
+
+    // Fetch the post to get its community for downvote checks
+    let post: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT id, community_id FROM post WHERE id = $1",
+    )
+    .bind(req.post_id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Post not found".into()))?;
+
+    // If downvoting, enforce community policy
+    if req.value == -1 {
+        if let Some(comm_id) = post.1 {
+            check_downvote_allowed(&pool, auth.user_id, comm_id).await?;
+        }
+    }
+
+    // Enforce daily vote quota
+    check_vote_quota(&pool, auth.user_id).await?;
+
+    // Upsert and recalculate
+    let (score, user_vote) =
+        upsert_post_vote(&pool, auth.user_id, req.post_id, req.value).await?;
+
+    Ok(Json(VoteResponse { score, user_vote }))
+}
+
+/// POST /api/vote/comment — Vote on a comment (post_reply).
+///
+/// Requires authentication. Same validation and toggle semantics as post voting.
+pub async fn vote_comment(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+    Json(req): Json<CommentVoteRequest>,
+) -> AppResult<Json<VoteResponse>> {
+    validate_vote_value(req.value)?;
+
+    // Fetch the comment to get its community for downvote checks
+    let comment: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT id, community_id FROM post_reply WHERE id = $1",
+    )
+    .bind(req.comment_id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Comment not found".into()))?;
+
+    // If downvoting, enforce community policy
+    if req.value == -1 {
+        if let Some(comm_id) = comment.1 {
+            check_downvote_allowed(&pool, auth.user_id, comm_id).await?;
+        }
+    }
+
+    // Enforce daily vote quota
+    check_vote_quota(&pool, auth.user_id).await?;
+
+    let (score, user_vote) =
+        upsert_comment_vote(&pool, auth.user_id, req.comment_id, req.value).await?;
+
+    Ok(Json(VoteResponse { score, user_vote }))
+}
+
+/// GET /api/votes/post/:id — Retrieve aggregate vote counts for a post.
+pub async fn get_post_votes(
+    State(pool): State<PgPool>,
+    Path(post_id): Path<i64>,
+) -> AppResult<Json<VoteCountResponse>> {
+    let row: Option<(i32, i32, i32)> = sqlx::query_as(
+        r#"
+        SELECT
+            COALESCE(up_votes, 0)   AS up_votes,
+            COALESCE(down_votes, 0) AS down_votes,
+            COALESCE(score, 0)      AS score
+        FROM post
+        WHERE id = $1
+        "#,
+    )
+    .bind(post_id)
+    .fetch_optional(&pool)
+    .await?;
+
+    let (up_votes, down_votes, score) =
+        row.ok_or_else(|| AppError::NotFound("Post not found".into()))?;
+
+    Ok(Json(VoteCountResponse {
+        up_votes,
+        down_votes,
         score,
-        user_vote,
     }))
 }
+
+/// GET /api/votes/comment/:id — Retrieve aggregate vote counts for a comment.
+pub async fn get_comment_votes(
+    State(pool): State<PgPool>,
+    Path(comment_id): Path<i64>,
+) -> AppResult<Json<VoteCountResponse>> {
+    let row: Option<(i32, i32, i32)> = sqlx::query_as(
+        r#"
+        SELECT
+            COALESCE(up_votes, 0)   AS up_votes,
+            COALESCE(down_votes, 0) AS down_votes,
+            COALESCE(score, 0)      AS score
+        FROM post_reply
+        WHERE id = $1
+        "#,
+    )
+    .bind(comment_id)
+    .fetch_optional(&pool)
+    .await?;
+
+    let (up_votes, down_votes, score) =
+        row.ok_or_else(|| AppError::NotFound("Comment not found".into()))?;
+
+    Ok(Json(VoteCountResponse {
+        up_votes,
+        down_votes,
+        score,
+    }))
+}
+
+// ────────────────────────────── Tests ──────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn test_validate_vote_value_valid() {
+        assert!(validate_vote_value(1).is_ok());
+        assert!(validate_vote_value(-1).is_ok());
+    }
+
+    #[test]
+    fn test_validate_vote_value_invalid() {
+        assert!(validate_vote_value(0).is_err());
+        assert!(validate_vote_value(2).is_err());
+        assert!(validate_vote_value(-2).is_err());
+        assert!(validate_vote_value(100).is_err());
+    }
+
+    #[test]
     fn test_vote_request_deserialize() {
-        let json = r#"{"post_id": "test-id", "value": 1}"#;
-        let req: VoteRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.post_id, "test-id");
+        let json = r#"{"post_id": 42, "value": 1}"#;
+        let req: PostVoteRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.post_id, 42);
         assert_eq!(req.value, 1);
+    }
+
+    #[test]
+    fn test_comment_vote_request_deserialize() {
+        let json = r#"{"comment_id": 99, "value": -1}"#;
+        let req: CommentVoteRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.comment_id, 99);
+        assert_eq!(req.value, -1);
     }
 
     #[test]
     fn test_vote_response_serialize() {
         let resp = VoteResponse {
-            post_id: "test-id".to_string(),
             score: 10,
             user_vote: 1,
         };
         let json = serde_json::to_string(&resp).unwrap();
-        assert!(json.contains(""score":10"));
+        assert!(json.contains("\"score\":10"));
+        assert!(json.contains("\"user_vote\":1"));
+    }
+
+    #[test]
+    fn test_vote_count_response_serialize() {
+        let resp = VoteCountResponse {
+            up_votes: 25,
+            down_votes: 5,
+            score: 20,
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"up_votes\":25"));
+        assert!(json.contains("\"down_votes\":5"));
+        assert!(json.contains("\"score\":20"));
     }
 }

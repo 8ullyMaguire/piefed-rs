@@ -1,97 +1,1317 @@
-use axum::{extract::State, Json};
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
+
+use crate::auth_middleware::{AuthUser, OptionalAuthUser};
+use crate::error::{AppError, AppResult};
+
+// ---------------------------------------------------------------------------
+// Request / Query DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ListCommunitiesQuery {
+    pub sort: Option<String>,   // new | popular | alphabetical
+    pub search: Option<String>,
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreateCommunityRequest {
     pub name: String,
     pub title: String,
     pub description: Option<String>,
+    pub nsfw: Option<bool>,
+    pub topic_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditCommunityRequest {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub rules: Option<String>,
+    pub nsfw: Option<bool>,
+    pub nsfl: Option<bool>,
+    pub content_warning: Option<String>,
+    pub theme: Option<String>,
+    pub local_only: Option<bool>,
+    pub private: Option<bool>,
+    pub restricted_to_mods: Option<bool>,
+    pub new_mods_wanted: Option<bool>,
+    pub searchable: Option<bool>,
+    pub topic_id: Option<Option<i64>>,
+    pub icon_id: Option<Option<i64>>,
+    pub image_id: Option<Option<i64>>,
+    pub default_layout: Option<String>,
+    pub default_post_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListMembersQuery {
+    pub role: Option<i32>,
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BanUserRequest {
+    pub reason: Option<String>,
+    pub banned_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportCommunityRequest {
+    pub reasons: String,
+    pub description: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Response DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct CommunityListResponse {
+    pub communities: Vec<CommunityResponse>,
+    pub total: i64,
 }
 
 #[derive(Debug, Serialize)]
 pub struct CommunityResponse {
-    pub id: String,
+    pub id: i64,
     pub name: String,
     pub title: String,
     pub description: Option<String>,
+    pub icon_id: Option<i64>,
+    pub image_id: Option<i64>,
+    pub owner_id: Option<i64>,
+    pub owner_name: Option<String>,
+    pub subscriptions_count: i32,
+    pub post_count: i32,
+    pub nsfw: bool,
+    pub nsfl: bool,
+    pub rules: Option<String>,
+    pub content_warning: Option<String>,
+    pub theme: Option<String>,
+    pub local_only: bool,
+    pub private: bool,
+    pub restricted_to_mods: bool,
+    pub new_mods_wanted: bool,
+    pub searchable: bool,
+    pub topic_id: Option<i64>,
+    pub created_at: DateTime<Utc>,
+    pub last_active: DateTime<Utc>,
+    pub is_member: Option<bool>,
+    pub user_role: Option<i32>,
+    pub is_blocked: Option<bool>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
 struct CommunityRow {
-    id: String,
+    id: i64,
     name: String,
     title: String,
     description: Option<String>,
+    icon_id: Option<i64>,
+    image_id: Option<i64>,
+    user_id: Option<i64>,
+    subscriptions_count: i32,
+    post_count: i32,
+    nsfw: bool,
+    nsfl: bool,
+    rules: Option<String>,
+    content_warning: Option<String>,
+    theme: Option<String>,
+    local_only: bool,
+    private: bool,
+    encrypted: bool,
+    restricted_to_mods: bool,
+    new_mods_wanted: bool,
+    searchable: bool,
+    topic_id: Option<i64>,
+    created_at: DateTime<Utc>,
+    last_active: DateTime<Utc>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct MemberResponse {
+    pub user_id: i64,
+    pub username: String,
+    pub role: i32,
+    pub joined: DateTime<Utc>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct MemberRow {
+    user_id: i64,
+    username: String,
+    role: i32,
+    joined: DateTime<Utc>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct CountRow {
+    count: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BlockResponse {
+    pub blocked: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SuccessResponse {
+    pub success: bool,
+    pub message: String,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Build the owner name from the user table given an optional user_id.
+async fn fetch_owner_name(pool: &PgPool, user_id: Option<i64>) -> Option<String> {
+    let uid = user_id?;
+    sqlx::query_scalar::<_, String>(r#"SELECT user_name FROM "user" WHERE id = $1"#)
+        .bind(uid)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None)
+}
+
+/// Fetch the full community row by id.
+async fn fetch_community_by_id(pool: &PgPool, id: i64) -> AppResult<CommunityRow> {
+    sqlx::query_as::<_, CommunityRow>(
+        r#"
+        SELECT id, name, title, description, icon_id, image_id, user_id,
+               subscriptions_count, post_count, nsfw, nsfl, rules,
+               content_warning, theme, local_only, private, encrypted,
+               restricted_to_mods, new_mods_wanted, searchable,
+               topic_id, created_at, last_active
+        FROM community
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Community not found".into()))
+}
+
+/// Fetch the full community row by name.
+async fn fetch_community_by_name(pool: &PgPool, name: &str) -> AppResult<CommunityRow> {
+    sqlx::query_as::<_, CommunityRow>(
+        r#"
+        SELECT id, name, title, description, icon_id, image_id, user_id,
+               subscriptions_count, post_count, nsfw, nsfl, rules,
+               content_warning, theme, local_only, private, encrypted,
+               restricted_to_mods, new_mods_wanted, searchable,
+               topic_id, created_at, last_active
+        FROM community
+        WHERE name = $1
+        "#,
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Community not found".into()))
+}
+
+/// Build a CommunityResponse from a CommunityRow, optionally enriching with
+/// member status and block status for an authenticated user.
+async fn build_community_response(
+    pool: &PgPool,
+    row: &CommunityRow,
+    auth: Option<&AuthUser>,
+) -> AppResult<CommunityResponse> {
+    let owner_name = fetch_owner_name(pool, row.user_id).await;
+
+    let (is_member, user_role, is_blocked) = if let Some(user) = auth {
+        let member = sqlx::query_scalar::<_, Option<i32>>(
+            r#"SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2"#,
+        )
+        .bind(user.user_id)
+        .bind(row.id)
+        .fetch_optional(pool)
+        .await?;
+
+        let blocked = sqlx::query_scalar::<_, bool>(
+            r#"SELECT EXISTS(SELECT 1 FROM community_block WHERE user_id = $1 AND community_id = $2)"#,
+        )
+        .bind(user.user_id)
+        .bind(row.id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false);
+
+        (
+            Some(member.is_some()),
+            member.flatten(),
+            Some(blocked),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    Ok(CommunityResponse {
+        id: row.id,
+        name: row.name.clone(),
+        title: row.title.clone(),
+        description: row.description.clone(),
+        icon_id: row.icon_id,
+        image_id: row.image_id,
+        owner_id: row.user_id,
+        owner_name,
+        subscriptions_count: row.subscriptions_count,
+        post_count: row.post_count,
+        nsfw: row.nsfw,
+        nsfl: row.nsfl,
+        rules: row.rules.clone(),
+        content_warning: row.content_warning.clone(),
+        theme: row.theme.clone(),
+        local_only: row.local_only,
+        private: row.private,
+        restricted_to_mods: row.restricted_to_mods,
+        new_mods_wanted: row.new_mods_wanted,
+        searchable: row.searchable,
+        topic_id: row.topic_id,
+        created_at: row.created_at,
+        last_active: row.last_active,
+        is_member,
+        user_role,
+        is_blocked,
+    })
+}
+
+/// Determine a user's role in a community. Returns None if not a member.
+async fn user_role(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<Option<i32>> {
+    let role = sqlx::query_scalar::<_, Option<i32>>(
+        r#"SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2"#,
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(role.flatten())
+}
+
+/// Ensure the user is owner (role=3) or moderator (role >= 2) of the community.
+/// Returns the role on success.
+async fn require_mod_or_owner(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<i32> {
+    let role = user_role(pool, user_id, community_id)
+        .await?
+        .ok_or_else(|| AppError::Forbidden("Forbidden".to_string()))?;
+    if role < 2 {
+        return Err(AppError::Forbidden("Forbidden".to_string()));
+    }
+    Ok(role)
+}
+
+/// Ensure the user is owner (role=3) of the community.
+async fn require_owner(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<()> {
+    let role = user_role(pool, user_id, community_id)
+        .await?
+        .ok_or_else(|| AppError::Forbidden("Forbidden".to_string()))?;
+    if role != 3 {
+        return Err(AppError::Forbidden("Forbidden".to_string()));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 1. GET /api/communities — List communities
+// ---------------------------------------------------------------------------
 pub async fn list(
     State(pool): State<PgPool>,
-) -> Result<Json<Vec<CommunityResponse>>, (axum::http::StatusCode, String)> {
-    let communities = sqlx::query_as::<_, CommunityRow>(
-        r#"
-        SELECT id, name, title, description
-        FROM communities
-        ORDER BY created_at DESC
-        LIMIT 50
-        "#
-    )
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Query(params): Query<ListCommunitiesQuery>,
+) -> AppResult<Json<CommunityListResponse>> {
+    let page = params.page.unwrap_or(1).max(1);
+    let per_page = params.per_page.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1) * per_page;
 
-    Ok(Json(communities.into_iter().map(|c| CommunityResponse {
-        id: c.id,
-        name: c.name,
-        title: c.title,
-        description: c.description,
-    }).collect()))
+    let sort_clause = match params.sort.as_deref() {
+        Some("popular") => "subscriptions_count DESC",
+        Some("alphabetical") => "name ASC",
+        _ => "created_at DESC", // default: new
+    };
+
+    // Count query
+    let count_query = if let Some(ref search) = params.search {
+        let pattern = format!("%{}%", search);
+        sqlx::query_as::<_, CountRow>(
+            r#"SELECT COUNT(*) as count FROM community WHERE name ILIKE $1 AND banned = FALSE AND searchable = TRUE"#,
+        )
+        .bind(&pattern)
+        .fetch_one(&pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, CountRow>(
+            r#"SELECT COUNT(*) as count FROM community WHERE banned = FALSE AND searchable = TRUE"#,
+        )
+        .fetch_one(&pool)
+        .await?
+    };
+
+    // Data query
+    let data_query = if let Some(ref search) = params.search {
+        let _pattern = format!("%{}%", search);
+        format!(
+            r#"
+            SELECT id, name, title, description, icon_id, image_id, user_id,
+                   subscriptions_count, post_count, nsfw, nsfl, rules,
+                   content_warning, theme, local_only, private, encrypted,
+                   restricted_to_mods, new_mods_wanted, searchable,
+                   topic_id, created_at, last_active
+            FROM community
+            WHERE name ILIKE $1 AND banned = FALSE AND searchable = TRUE
+            ORDER BY {sort_clause}
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+    } else {
+        format!(
+            r#"
+            SELECT id, name, title, description, icon_id, image_id, user_id,
+                   subscriptions_count, post_count, nsfw, nsfl, rules,
+                   content_warning, theme, local_only, private, encrypted,
+                   restricted_to_mods, new_mods_wanted, searchable,
+                   topic_id, created_at, last_active
+            FROM community
+            WHERE banned = FALSE AND searchable = TRUE
+            ORDER BY {sort_clause}
+            LIMIT $1 OFFSET $2
+            "#,
+        )
+    };
+
+    let rows: Vec<CommunityRow> = if let Some(ref search) = params.search {
+        let pattern = format!("%{}%", search);
+        sqlx::query_as::<_, CommunityRow>(&data_query)
+            .bind(&pattern)
+            .bind(per_page)
+            .bind(offset)
+            .fetch_all(&pool)
+            .await?
+    } else {
+        sqlx::query_as::<_, CommunityRow>(&data_query)
+            .bind(per_page)
+            .bind(offset)
+            .fetch_all(&pool)
+            .await?
+    };
+
+    let mut communities = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let resp = build_community_response(&pool, row, None).await?;
+        communities.push(resp);
+    }
+
+    Ok(Json(CommunityListResponse {
+        communities,
+        total: count_query.count,
+    }))
 }
 
+// ---------------------------------------------------------------------------
+// 2. GET /api/communities/:name — Get community by name
+// ---------------------------------------------------------------------------
+pub async fn get_by_name(
+    State(pool): State<PgPool>,
+    Path(name): Path<String>,
+    auth: OptionalAuthUser,
+) -> AppResult<Json<CommunityResponse>> {
+    let row = fetch_community_by_name(&pool, &name).await?;
+    let resp = build_community_response(&pool, &row, auth.0.as_ref()).await?;
+    Ok(Json(resp))
+}
+
+// ---------------------------------------------------------------------------
+// 3. POST /api/communities — Create community (REQUIRES AUTH)
+// ---------------------------------------------------------------------------
 pub async fn create(
+    auth_user: AuthUser,
     State(pool): State<PgPool>,
     Json(req): Json<CreateCommunityRequest>,
-) -> Result<Json<CommunityResponse>, (axum::http::StatusCode, String)> {
-    let community = sqlx::query_as::<_, CommunityRow>(
+) -> AppResult<Json<CommunityResponse>> {
+    // Validate name
+    if req.name.len() < 3 || req.name.len() > 255 {
+        return Err(AppError::Validation(
+            "Community name must be 3-255 characters".into(),
+        ));
+    }
+    if req.name.contains(' ') {
+        return Err(AppError::Validation(
+            "Community name must not contain spaces".into(),
+        ));
+    }
+    if req.title.is_empty() {
+        return Err(AppError::Validation(
+            "Community title must not be empty".into(),
+        ));
+    }
+
+    // Check uniqueness
+    let exists = sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS(SELECT 1 FROM community WHERE name = $1)"#,
+    )
+    .bind(&req.name)
+    .fetch_one(&pool)
+    .await?;
+    if exists {
+        return Err(AppError::Conflict("Community name already taken".into()));
+    }
+
+    // Insert community — user_id is the owner
+    let row = sqlx::query_as::<_, CommunityRow>(
         r#"
-        INSERT INTO communities (name, title, description)
-        VALUES ($1, $2, $3)
-        RETURNING id, name, title, description
-        "#
+        INSERT INTO community (name, title, description, nsfw, topic_id, user_id, created_at, last_active)
+        VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+        RETURNING id, name, title, description, icon_id, image_id, user_id,
+                  subscriptions_count, post_count, nsfw, nsfl, rules,
+                  content_warning, theme, local_only, private, encrypted,
+                  restricted_to_mods, new_mods_wanted, searchable,
+                  topic_id, created_at, last_active
+        "#,
     )
     .bind(&req.name)
     .bind(&req.title)
     .bind(&req.description)
+    .bind(req.nsfw.unwrap_or(false))
+    .bind(req.topic_id)
+    .bind(auth_user.user_id)
     .fetch_one(&pool)
     .await
-    .map_err(|e| (axum::http::StatusCode::CONFLICT, e.to_string()))?;
+    .map_err(|e| match &e {
+        sqlx::Error::Database(db_err) => {
+            if db_err.constraint().map(|c| c.contains("unique")).unwrap_or(false) {
+                AppError::Conflict("Community name already taken".into())
+            } else {
+                AppError::Database(e)
+            }
+        }
+        _ => AppError::Database(e),
+    })?;
 
-    Ok(Json(CommunityResponse {
-        id: community.id,
-        name: community.name,
-        title: community.title,
-        description: community.description,
+    // Add creator as owner (role=3) in community_member
+    sqlx::query(
+        r#"
+        INSERT INTO community_member (user_id, community_id, role, joined)
+        VALUES ($1, $2, 3, NOW())
+        "#,
+    )
+    .bind(auth_user.user_id)
+    .bind(row.id)
+    .execute(&pool)
+    .await?;
+
+    // subscriptions_count is already 0 from the default, which is correct
+    // for the initial insert (owner membership is counted via community_member).
+
+    let resp = build_community_response(&pool, &row, Some(&auth_user)).await?;
+    Ok(Json(resp))
+}
+
+// ---------------------------------------------------------------------------
+// 4. PUT /api/communities/:id — Edit community (REQUIRES AUTH, owner or mod)
+// ---------------------------------------------------------------------------
+pub async fn edit(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+    Json(req): Json<EditCommunityRequest>,
+) -> AppResult<Json<CommunityResponse>> {
+    require_mod_or_owner(&pool, auth_user.user_id, id).await?;
+
+    // Build dynamic UPDATE using COALESCE to preserve existing values
+    let row = sqlx::query_as::<_, CommunityRow>(
+        r#"
+        UPDATE community SET
+            title          = COALESCE($2, title),
+            description    = COALESCE($3, description),
+            rules          = COALESCE($4, rules),
+            nsfw           = COALESCE($5, nsfw),
+            nsfl           = COALESCE($6, nsfl),
+            content_warning = COALESCE($7, content_warning),
+            theme          = COALESCE($8, theme),
+            local_only     = COALESCE($9, local_only),
+            private        = COALESCE($10, private),
+            restricted_to_mods = COALESCE($11, restricted_to_mods),
+            new_mods_wanted = COALESCE($12, new_mods_wanted),
+            searchable     = COALESCE($13, searchable),
+            topic_id       = $14,
+            icon_id        = $15,
+            image_id       = $16,
+            default_layout = COALESCE($17, default_layout),
+            default_post_type = COALESCE($18, default_post_type),
+            last_active    = NOW()
+        WHERE id = $1
+        RETURNING id, name, title, description, icon_id, image_id, user_id,
+                  subscriptions_count, post_count, nsfw, nsfl, rules,
+                  content_warning, theme, local_only, private, encrypted,
+                  restricted_to_mods, new_mods_wanted, searchable,
+                  topic_id, created_at, last_active
+        "#,
+    )
+    .bind(id)
+    .bind(&req.title)
+    .bind(&req.description)
+    .bind(&req.rules)
+    .bind(req.nsfw)
+    .bind(req.nsfl)
+    .bind(&req.content_warning)
+    .bind(&req.theme)
+    .bind(req.local_only)
+    .bind(req.private)
+    .bind(req.restricted_to_mods)
+    .bind(req.new_mods_wanted)
+    .bind(req.searchable)
+    .bind(req.topic_id)
+    .bind(req.icon_id)
+    .bind(req.image_id)
+    .bind(&req.default_layout)
+    .bind(&req.default_post_type)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Community not found".into()))?;
+
+    let resp = build_community_response(&pool, &row, Some(&auth_user)).await?;
+    Ok(Json(resp))
+}
+
+// ---------------------------------------------------------------------------
+// 5. DELETE /api/communities/:id — Delete community (REQUIRES AUTH, owner)
+// ---------------------------------------------------------------------------
+pub async fn delete_community(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<SuccessResponse>> {
+    require_owner(&pool, auth_user.user_id, id).await?;
+
+    // Check if community has posts — soft delete if so
+    let post_count = sqlx::query_scalar::<_, i32>(
+        r#"SELECT post_count FROM community WHERE id = $1"#,
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await?
+    .unwrap_or(0);
+
+    if post_count > 0 {
+        // Soft delete: mark as banned/deleted, keep data for archival
+        sqlx::query(
+            r#"
+            UPDATE community
+            SET banned = TRUE,
+                searchable = FALSE,
+                name = name || '_deleted_' || EXTRACT(EPOCH FROM NOW())::BIGINT,
+                last_active = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    } else {
+        // Hard delete: no content to preserve
+        sqlx::query(r#"DELETE FROM community WHERE id = $1"#)
+            .bind(id)
+            .execute(&pool)
+            .await?;
+    }
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "Community deleted".into(),
     }))
 }
 
+// ---------------------------------------------------------------------------
+// 6. POST /api/communities/:id/join — Join community (REQUIRES AUTH)
+// ---------------------------------------------------------------------------
+pub async fn join(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<SuccessResponse>> {
+    // Verify community exists and is not banned
+    let community = sqlx::query_as::<_, CommunityRow>(
+        r#"
+        SELECT id, name, title, description, icon_id, image_id, user_id,
+               subscriptions_count, post_count, nsfw, nsfl, rules,
+               content_warning, theme, local_only, private, encrypted,
+               restricted_to_mods, new_mods_wanted, searchable,
+               topic_id, created_at, last_active
+        FROM community
+        WHERE id = $1 AND banned = FALSE
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Community not found".into()))?;
+
+    // Check if already a member
+    let already_member = sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS(SELECT 1 FROM community_member WHERE user_id = $1 AND community_id = $2)"#,
+    )
+    .bind(auth_user.user_id)
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+
+    if already_member {
+        return Err(AppError::Conflict("Already a member of this community".into()));
+    }
+
+    // Check if banned
+    let ban = sqlx::query(
+        r#"
+        SELECT banned_until FROM community_ban
+        WHERE user_id = $1 AND community_id = $2
+        "#,
+    )
+    .bind(auth_user.user_id)
+    .bind(id)
+    .fetch_optional(&pool)
+    .await?;
+
+    if let Some(ban_row) = ban {
+        // Check if ban has expired
+        let banned_until: Option<DateTime<Utc>> = ban_row.get("banned_until");
+        match banned_until {
+            Some(until) if until > Utc::now() => {
+                return Err(AppError::Forbidden("Forbidden".to_string()));
+            }
+            None => {
+                // Permanent ban
+                return Err(AppError::Forbidden("Forbidden".to_string()));
+            }
+            _ => {
+                // Ban expired — clean it up
+                sqlx::query(
+                    r#"DELETE FROM community_ban WHERE user_id = $1 AND community_id = $2"#,
+                )
+                .bind(auth_user.user_id)
+                .bind(id)
+                .execute(&pool)
+                .await?;
+            }
+        }
+    }
+
+    // Check invitation mode: invitations=0 means open, >0 means invite-only
+    if community.private || community.encrypted {
+        return Err(AppError::Forbidden("Forbidden".to_string()));
+    }
+
+    // Insert membership with role=1 (member)
+    sqlx::query(
+        r#"
+        INSERT INTO community_member (user_id, community_id, role, joined)
+        VALUES ($1, $2, 1, NOW())
+        ON CONFLICT (user_id, community_id) DO NOTHING
+        "#,
+    )
+    .bind(auth_user.user_id)
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    // Increment subscriptions_count
+    sqlx::query(
+        r#"UPDATE community SET subscriptions_count = subscriptions_count + 1 WHERE id = $1"#,
+    )
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "Joined community".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 7. POST /api/communities/:id/leave — Leave community (REQUIRES AUTH)
+// ---------------------------------------------------------------------------
+pub async fn leave(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<SuccessResponse>> {
+    // Verify community exists
+    fetch_community_by_id(&pool, id).await?;
+
+    // Check membership
+    let membership = sqlx::query(
+        r#"SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2"#,
+    )
+    .bind(auth_user.user_id)
+    .bind(id)
+    .fetch_optional(&pool)
+    .await?;
+
+    let role = match membership {
+        Some(row) => row.get::<i32, _>("role"),
+        None => {
+            return Err(AppError::BadRequest(
+                "You are not a member of this community".into(),
+            ));
+        }
+    };
+
+    // Owners cannot leave — they must transfer ownership or delete
+    if role == 3 {
+        return Err(AppError::BadRequest(
+            "Community owners cannot leave. Transfer ownership or delete the community.".into(),
+        ));
+    }
+
+    // Remove membership
+    sqlx::query(
+        r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#,
+    )
+    .bind(auth_user.user_id)
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    // Decrement subscriptions_count (clamp to 0)
+    sqlx::query(
+        r#"
+        UPDATE community
+        SET subscriptions_count = GREATEST(subscriptions_count - 1, 0)
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "Left community".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 8. GET /api/communities/:id/members — List community members
+// ---------------------------------------------------------------------------
+pub async fn members(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+    Query(params): Query<ListMembersQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    // Verify community exists
+    fetch_community_by_id(&pool, id).await?;
+
+    let page = params.page.unwrap_or(1).max(1);
+    let per_page = params.per_page.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1) * per_page;
+
+    let members: Vec<MemberRow> = if let Some(role) = params.role {
+        sqlx::query_as::<_, MemberRow>(
+            r#"
+            SELECT cm.user_id, u.user_name as username, cm.role, cm.joined
+            FROM community_member cm
+            JOIN "user" u ON u.id = cm.user_id
+            WHERE cm.community_id = $1 AND cm.role = $2
+            ORDER BY cm.joined DESC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(id)
+        .bind(role)
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, MemberRow>(
+            r#"
+            SELECT cm.user_id, u.user_name as username, cm.role, cm.joined
+            FROM community_member cm
+            JOIN "user" u ON u.id = cm.user_id
+            WHERE cm.community_id = $1
+            ORDER BY cm.joined DESC
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(id)
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await?
+    };
+
+    let total: i64 = if let Some(role) = params.role {
+        sqlx::query_scalar::<_, i64>(
+            r#"SELECT COUNT(*) FROM community_member WHERE community_id = $1 AND role = $2"#,
+        )
+        .bind(id)
+        .bind(role)
+        .fetch_one(&pool)
+        .await?
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            r#"SELECT COUNT(*) FROM community_member WHERE community_id = $1"#,
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?
+    };
+
+    let member_list: Vec<MemberResponse> = members
+        .into_iter()
+        .map(|m| MemberResponse {
+            user_id: m.user_id,
+            username: m.username,
+            role: m.role,
+            joined: m.joined,
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "members": member_list,
+        "total": total,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// 9. POST /api/communities/:id/moderators/add/:user_id — Add moderator
+// ---------------------------------------------------------------------------
+pub async fn add_moderator(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((id, target_user_id)): Path<(i64, i64)>,
+) -> AppResult<Json<SuccessResponse>> {
+    require_owner(&pool, auth_user.user_id, id).await?;
+
+    // Verify target is a member
+    let existing = sqlx::query_scalar::<_, Option<i32>>(
+        r#"SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2"#,
+    )
+    .bind(target_user_id)
+    .bind(id)
+    .fetch_optional(&pool)
+    .await?;
+
+    match existing {
+        Some(_) => {
+            // Update to mod role
+            sqlx::query(
+                r#"UPDATE community_member SET role = 2 WHERE user_id = $1 AND community_id = $2"#,
+            )
+            .bind(target_user_id)
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        }
+        None => {
+            // Add as mod directly
+            sqlx::query(
+                r#"
+                INSERT INTO community_member (user_id, community_id, role, joined)
+                VALUES ($1, $2, 2, NOW())
+                "#,
+            )
+            .bind(target_user_id)
+            .bind(id)
+            .execute(&pool)
+            .await?;
+
+            // Increment subscription count since they're now a member too
+            sqlx::query(
+                r#"UPDATE community SET subscriptions_count = subscriptions_count + 1 WHERE id = $1"#,
+            )
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        }
+    }
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "Moderator added".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 10. POST /api/communities/:id/moderators/remove/:user_id — Remove moderator
+// ---------------------------------------------------------------------------
+pub async fn remove_moderator(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((id, target_user_id)): Path<(i64, i64)>,
+) -> AppResult<Json<SuccessResponse>> {
+    require_owner(&pool, auth_user.user_id, id).await?;
+
+    // Verify target is currently a mod
+    let role = sqlx::query_scalar::<_, Option<i32>>(
+        r#"SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2"#,
+    )
+    .bind(target_user_id)
+    .bind(id)
+    .fetch_optional(&pool)
+    .await?
+    .flatten()
+    .ok_or_else(|| AppError::NotFound("User is not a member of this community".into()))?;
+
+    if role == 3 {
+        return Err(AppError::BadRequest(
+            "Cannot remove owner's moderator status".into(),
+        ));
+    }
+
+    // Demote to member
+    sqlx::query(
+        r#"UPDATE community_member SET role = 1 WHERE user_id = $1 AND community_id = $2"#,
+    )
+    .bind(target_user_id)
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "Moderator removed".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 11. POST /api/communities/:id/ban/:user_id — Ban user from community
+// ---------------------------------------------------------------------------
+pub async fn ban_user(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((id, target_user_id)): Path<(i64, i64)>,
+    Json(req): Json<BanUserRequest>,
+) -> AppResult<Json<SuccessResponse>> {
+    require_mod_or_owner(&pool, auth_user.user_id, id).await?;
+
+    // Cannot ban yourself
+    if target_user_id == auth_user.user_id {
+        return Err(AppError::BadRequest("Cannot ban yourself".into()));
+    }
+
+    // Cannot ban the owner
+    let target_role = user_role(&pool, target_user_id, id).await?;
+    if target_role == Some(3) {
+        return Err(AppError::BadRequest("Cannot ban the community owner".into()));
+    }
+
+    // Check if already banned
+    let already_banned = sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS(SELECT 1 FROM community_ban WHERE user_id = $1 AND community_id = $2)"#,
+    )
+    .bind(target_user_id)
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+
+    if already_banned {
+        return Err(AppError::Conflict("User is already banned from this community".into()));
+    }
+
+    // Insert ban
+    sqlx::query(
+        r#"
+        INSERT INTO community_ban (user_id, community_id, banned_until, initiator_id, reason, created_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
+        "#,
+    )
+    .bind(target_user_id)
+    .bind(id)
+    .bind(req.banned_until)
+    .bind(auth_user.user_id)
+    .bind(&req.reason)
+    .execute(&pool)
+    .await?;
+
+    // Remove from community_member
+    let deleted = sqlx::query(
+        r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#,
+    )
+    .bind(target_user_id)
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    // Decrement subscription count if they were a member
+    if deleted.rows_affected() > 0 {
+        sqlx::query(
+            r#"
+            UPDATE community
+            SET subscriptions_count = GREATEST(subscriptions_count - 1, 0)
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    }
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "User banned from community".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 12. POST /api/communities/:id/unban/:user_id — Unban user
+// ---------------------------------------------------------------------------
+pub async fn unban_user(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((id, target_user_id)): Path<(i64, i64)>,
+) -> AppResult<Json<SuccessResponse>> {
+    require_mod_or_owner(&pool, auth_user.user_id, id).await?;
+
+    let deleted = sqlx::query(
+        r#"DELETE FROM community_ban WHERE user_id = $1 AND community_id = $2"#,
+    )
+    .bind(target_user_id)
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    if deleted.rows_affected() == 0 {
+        return Err(AppError::NotFound("User is not banned from this community".into()));
+    }
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "User unbanned from community".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 13. POST /api/communities/:id/block — Block/unblock community
+// ---------------------------------------------------------------------------
+pub async fn toggle_block(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<BlockResponse>> {
+    // Verify community exists
+    fetch_community_by_id(&pool, id).await?;
+
+    let existing = sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS(SELECT 1 FROM community_block WHERE user_id = $1 AND community_id = $2)"#,
+    )
+    .bind(auth_user.user_id)
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+
+    if existing {
+        // Remove block
+        sqlx::query(
+            r#"DELETE FROM community_block WHERE user_id = $1 AND community_id = $2"#,
+        )
+        .bind(auth_user.user_id)
+        .bind(id)
+        .execute(&pool)
+        .await?;
+
+        Ok(Json(BlockResponse { blocked: false }))
+    } else {
+        // Add block
+        sqlx::query(
+            r#"
+            INSERT INTO community_block (user_id, community_id, created_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (user_id, community_id) DO NOTHING
+            "#,
+        )
+        .bind(auth_user.user_id)
+        .bind(id)
+        .execute(&pool)
+        .await?;
+
+        // Also remove membership if they were a member
+        let was_member = sqlx::query(
+            r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#,
+        )
+        .bind(auth_user.user_id)
+        .bind(id)
+        .execute(&pool)
+        .await?;
+
+        if was_member.rows_affected() > 0 {
+            sqlx::query(
+                r#"
+                UPDATE community
+                SET subscriptions_count = GREATEST(subscriptions_count - 1, 0)
+                WHERE id = $1
+                "#,
+            )
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        }
+
+        Ok(Json(BlockResponse { blocked: true }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. POST /api/communities/:id/report — Report community
+// ---------------------------------------------------------------------------
+pub async fn report_community(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+    Json(req): Json<ReportCommunityRequest>,
+) -> AppResult<Json<SuccessResponse>> {
+    // Verify community exists
+    fetch_community_by_id(&pool, id).await?;
+
+    // Validate inputs
+    if req.reasons.trim().is_empty() {
+        return Err(AppError::Validation("Report reasons must not be empty".into()));
+    }
+
+    // Check for duplicate report by same user in last 24 hours
+    let duplicate = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM report
+            WHERE reporter_id = $1
+              AND suspect_community_id = $2
+              AND type = 3
+              AND created_at > NOW() - INTERVAL '24 hours'
+        )
+        "#,
+    )
+    .bind(auth_user.user_id)
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+
+    if duplicate {
+        return Err(AppError::Conflict(
+            "You have already reported this community recently".into(),
+        ));
+    }
+
+    // Insert report with type=3 (community report)
+    sqlx::query(
+        r#"
+        INSERT INTO report (reasons, description, type, reporter_id, suspect_community_id, status, created_at, updated)
+        VALUES ($1, $2, 3, $3, $4, 0, NOW(), NOW())
+        "#,
+    )
+    .bind(&req.reasons)
+    .bind(&req.description)
+    .bind(auth_user.user_id)
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "Community reported".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_create_request_deserialize() {
-        let json = r#"{"name": "test", "title": "Test Community", "description": "A test"}"#;
+        let json = r#"{"name": "test-community", "title": "Test Community", "description": "A test"}"#;
         let req: CreateCommunityRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.name, "test");
+        assert_eq!(req.name, "test-community");
         assert_eq!(req.title, "Test Community");
         assert_eq!(req.description, Some("A test".to_string()));
+        assert_eq!(req.nsfw, None);
+        assert_eq!(req.topic_id, None);
     }
 
     #[test]
-    fn test_create_request_without_description() {
-        let json = r#"{"name": "test", "title": "Test Community"}"#;
+    fn test_create_request_minimal() {
+        let json = r#"{"name": "my-community", "title": "My Community"}"#;
         let req: CreateCommunityRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.name, "test");
+        assert_eq!(req.name, "my-community");
         assert_eq!(req.description, None);
+    }
+
+    #[test]
+    fn test_edit_request_partial() {
+        let json = r#"{"title": "Updated Title", "nsfw": true}"#;
+        let req: EditCommunityRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.title, Some("Updated Title".to_string()));
+        assert_eq!(req.nsfw, Some(true));
+        assert_eq!(req.description, None);
+    }
+
+    #[test]
+    fn test_list_query_defaults() {
+        let q: ListCommunitiesQuery = serde_json::from_str("{}").unwrap();
+        assert!(q.sort.is_none());
+        assert!(q.search.is_none());
+        assert!(q.page.is_none());
+        assert!(q.per_page.is_none());
+    }
+
+    #[test]
+    fn test_ban_request() {
+        let json = r#"{"reason": "Spamming", "banned_until": null}"#;
+        let req: BanUserRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.reason, Some("Spamming".to_string()));
+        assert!(req.banned_until.is_none());
+    }
+
+    #[test]
+    fn test_report_request() {
+        let json = r#"{"reasons": "Rule violation", "description": "Posting spam"}"#;
+        let req: ReportCommunityRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.reasons, "Rule violation");
+        assert_eq!(req.description, Some("Posting spam".to_string()));
+    }
+
+    #[test]
+    fn test_success_response_serialize() {
+        let resp = SuccessResponse {
+            success: true,
+            message: "Done".into(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("success"));
+        assert!(json.contains("Done"));
+    }
+
+    #[test]
+    fn test_block_response_serialize() {
+        let resp = BlockResponse { blocked: true };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("blocked"));
+    }
+
+    #[test]
+    fn test_list_members_query_deserialize() {
+        let q: ListMembersQuery = serde_json::from_str(r#"{"role": 2, "page": 2, "per_page": 10}"#)
+            .unwrap();
+        assert_eq!(q.role, Some(2));
+        assert_eq!(q.page, Some(2));
+        assert_eq!(q.per_page, Some(10));
     }
 }

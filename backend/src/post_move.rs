@@ -1,71 +1,129 @@
-use axum::{extract::State, Json};
-use serde::{Deserialize, Serialize};
+use axum::extract::{Path, State};
+use axum::Json;
+use serde::Deserialize;
 use sqlx::PgPool;
+
+use crate::auth_middleware::AuthUser;
+use crate::error::{AppError, AppResult};
+
+// ---------------------------------------------------------------------------
+// Request type
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct MovePostRequest {
-    pub post_id: String,
-    pub to_community_id: String,
-    pub moderator_id: Option<String>,
+    /// The community to move the post into
+    pub target_community_id: i64,
 }
 
-#[derive(Debug, Serialize)]
-pub struct MovePostResponse {
-    pub post_id: String,
-    pub from_community_id: String,
-    pub to_community_id: String,
-    pub moved: bool,
+// ---------------------------------------------------------------------------
+// Helper: check moderator status (role >= 2 means mod or owner)
+// ---------------------------------------------------------------------------
+
+async fn require_community_mod(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<()> {
+    let role = sqlx::query_scalar::<_, i32>(
+        "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_optional(pool)
+    .await?;
+
+    match role {
+        Some(r) if r >= 2 => Ok(()),
+        _ => Err(AppError::Forbidden("Forbidden".to_string())),
+    }
 }
+
+// ---------------------------------------------------------------------------
+// POST /api/posts/:id/move — Move a post to another community
+// ---------------------------------------------------------------------------
 
 pub async fn move_post(
     State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(post_id): Path<i64>,
     Json(req): Json<MovePostRequest>,
-) -> Result<Json<MovePostResponse>, (axum::http::StatusCode, String)> {
-    // Get current community
-    let from_community_id = sqlx::query_scalar::<_, String>(
-        r#"SELECT community_id FROM posts WHERE id = $1"#
+) -> AppResult<Json<serde_json::Value>> {
+    // 1. Fetch the post to find its current community
+    let post = sqlx::query_as::<_, (i64, i64, String)>(
+        r#"
+        SELECT id, community_id, title
+        FROM post
+        WHERE id = $1 AND deleted = FALSE
+        "#,
     )
-    .bind(&req.post_id)
+    .bind(post_id)
     .fetch_optional(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .ok_or((axum::http::StatusCode::NOT_FOUND, "Post not found".to_string()))?;
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Post {} not found", post_id)))?;
 
-    if from_community_id == req.to_community_id {
-        return Err((axum::http::StatusCode::BAD_REQUEST, "Already in that community".to_string()));
+    let post_id_fetched = post.0;
+    let source_community_id = post.1;
+    let _title = post.2;
+
+    // 2. Validate target community exists and is different
+    let target_exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)",
+    )
+    .bind(req.target_community_id)
+    .fetch_one(&pool)
+    .await?;
+
+    if !target_exists {
+        return Err(AppError::NotFound(format!(
+            "Target community {} not found",
+            req.target_community_id
+        )));
     }
 
-    // Move the post
-    sqlx::query(
-        r#"UPDATE posts SET community_id = $1, updated_at = NOW() WHERE id = $2"#
-    )
-    .bind(&req.to_community_id)
-    .bind(&req.post_id)
-    .execute(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if source_community_id == req.target_community_id {
+        return Err(AppError::BadRequest(
+            "Post is already in the target community".into(),
+        ));
+    }
 
-    // Log the move
+    // 3. Require moderator of BOTH source and target communities
+    require_community_mod(&pool, auth.user_id, source_community_id).await?;
+    require_community_mod(&pool, auth.user_id, req.target_community_id).await?;
+
+    // 4. Move the post
+    sqlx::query("UPDATE post SET community_id = $1 WHERE id = $2")
+        .bind(req.target_community_id)
+        .bind(post_id_fetched)
+        .execute(&pool)
+        .await?;
+
+    // 5. Log the action in mod_log
     sqlx::query(
         r#"
-        INSERT INTO mod_log (action, target_type, target_id, reason, moderator_id)
-        VALUES ('move_post', 'post', $1, $2, $3)
-        "#
+        INSERT INTO mod_log (action, post_id, community_id, user_id, reason, created_at)
+        VALUES ('move_post', $1, $2, $3, $4, NOW())
+        "#,
     )
-    .bind(&req.post_id)
-    .bind(format!("Moved to community {}", req.to_community_id))
-    .bind(&req.moderator_id.clone().unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string()))
+    .bind(post_id_fetched)
+    .bind(req.target_community_id)
+    .bind(auth.user_id)
+    .bind(format!(
+        "Moved from community {} to community {}",
+        source_community_id, req.target_community_id
+    ))
     .execute(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .await?;
 
-    Ok(Json(MovePostResponse {
-        post_id: req.post_id,
-        from_community_id,
-        to_community_id: req.to_community_id,
-        moved: true,
-    }))
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "message": format!("Post {} moved to community {}", post_id_fetched, req.target_community_id)
+    })))
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -73,9 +131,15 @@ mod tests {
 
     #[test]
     fn test_move_request_deserialize() {
-        let json = r#"{"post_id": "abc", "to_community_id": "def"}"#;
+        let json = r#"{"target_community_id": 42}"#;
         let req: MovePostRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.post_id, "abc");
-        assert_eq!(req.to_community_id, "def");
+        assert_eq!(req.target_community_id, 42);
+    }
+
+    #[test]
+    fn test_move_request_missing_field() {
+        let json = r#"{}"#;
+        let result = serde_json::from_str::<MovePostRequest>(json);
+        assert!(result.is_err());
     }
 }

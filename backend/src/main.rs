@@ -7,13 +7,16 @@ use tracing_subscriber;
 use serde_json::{json, Value};
 
 mod activitypub;
+mod admin;
 mod auth;
+mod auth_middleware;
 mod chat;
 mod comment;
 mod community;
 mod community_settings;
 mod config;
 pub mod db;
+mod error;
 mod event;
 mod favorite;
 mod hashtag;
@@ -40,7 +43,7 @@ async fn main() {
     dotenvy::dotenv().ok();
 
     let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://localhost/pyfedi".to_string());
+        .unwrap_or_else(|_| "postgres://localhost/piefed".to_string());
 
     let pool = PgPoolOptions::new()
         .max_connections(5)
@@ -63,77 +66,249 @@ async fn main() {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let chat_state = chat::new_chat_state();
-
-    let api_routes = Router::new()
-        .route("/health", get(health))
-        .route("/auth/register", axum_post(auth::register))
-        .route("/auth/login", axum_post(auth::login))
-        .route("/communities", get(community::list))
-        .route("/communities", axum_post(community::create))
-        .route("/communities/{id}/settings", get(community_settings::get_settings))
-        .route("/communities/{id}/settings", axum_post(community_settings::update_settings))
-        .route("/posts", get(post::list))
-        .route("/posts", axum_post(post::create))
-        .route("/posts/move", axum_post(post_move::move_post))
-        .route("/vote", axum_post(voting::vote))
-        .route("/comments", get(comment::list))
-        .route("/comments", axum_post(comment::create))
-        .route("/reactions", axum_post(reaction::react))
-        .route("/reactions", get(reaction::list))
-        .route("/polls", axum_post(poll::create))
-        .route("/polls/vote", axum_post(poll::vote))
-        .route("/hashtags/trending", get(hashtag::trending))
-        .route("/hashtags/search", get(hashtag::search))
-        .route("/search", get(search::search))
-        .route("/tags", get(tag::list))
-        .route("/tags", axum_post(tag::create))
-        .route("/events", get(event::list))
-        .route("/events", axum_post(event::create))
-        .route("/media", axum_post(media::upload))
-        .route("/media", get(media::list))
-        .route("/video", axum_post(video::upload))
-        .route("/notifications", get(notification::list))
-        .route("/notifications/{id}/read", axum_post(notification::mark_read))
-        .route("/notifications/read-all", axum_post(notification::mark_all_read))
-        .route("/settings", get(user_settings::get_settings))
-        .route("/settings", axum_post(user_settings::update_settings))
-        .route("/modlog", get(modlog::list))
-        .route("/admin/instance/block", axum_post(instance::block))
-        .route("/admin/instance/unblock/{domain}", get(instance::unblock))
-        .route("/admin/instance/blocks", get(instance::list_blocks))
-        .route("/user/{username}", get(profile::get_profile))
-        .route("/user/{username}/follow", axum_post(profile::follow))
-        .route("/user/{username}/unfollow", axum_post(profile::unfollow))
-        .route("/user/settings/profile", axum_post(profile::update_profile))
-        .route("/favorites", axum_post(favorite::toggle_favorite))
-        .route("/favorites", get(favorite::list_favorites))
-        .route("/posts/schedule", axum_post(scheduled_post::schedule))
-        .route("/posts/scheduled", get(scheduled_post::list_scheduled))
-        .route("/posts/scheduled/{id}/cancel", axum_post(scheduled_post::cancel_scheduled))
+    // ── Auth routes ──────────────────────────────────────────────
+    let auth_routes = Router::new()
+        .route("/register", axum_post(auth::register))
+        .route("/login", axum_post(auth::login))
+        .route("/me", get(auth::me))
         .with_state(pool.clone());
 
-    let ap_routes = Router::new()
-        .route("/user/{username}", get(activitypub::actor))
-        .route("/community/{name}", get(activitypub::community_actor))
-        .route("/.well-known/webfinger", get(activitypub::webfinger))
+    // ── Post routes ──────────────────────────────────────────────
+    let post_routes = Router::new()
+        .route("", get(post::list_posts))
+        .route("", axum_post(post::create_post))
+        .route("/{id}", get(post::get_post))
+        .route("/{id}", axum_post(post::edit_post))
+        .route("/{id}", axum::routing::delete(post::delete_post))
+        .route("/{id}/lock/{mode}", axum_post(post::lock_post))
+        .route("/{id}/feature/{mode}", axum_post(post::feature_post))
+        .route("/{id}/pin/{mode}", axum_post(post::pin_post))
+        .route("/{id}/hide/{mode}", axum_post(post::hide_post))
+        .route("/{id}/bookmark", axum_post(post::toggle_bookmark))
+        .route("/{id}/translate", axum_post(post::translate_post))
+        .route("/{id}/cross-posts", get(post::cross_posts))
+        .route("/move", axum_post(post_move::move_post))
+        .route("/schedule", axum_post(scheduled_post::schedule))
+        .route("/scheduled", get(scheduled_post::list_scheduled))
+        .route("/scheduled/{id}/cancel", axum_post(scheduled_post::cancel_scheduled))
         .with_state(pool.clone());
 
-    let rss_routes = Router::new()
-        .route("/community/{name}/rss", get(rss::community_feed))
+    // ── Comment routes ───────────────────────────────────────────
+    let comment_routes = Router::new()
+        .route("", get(comment::list_comments))
+        .route("", axum_post(comment::create_comment))
+        .route("/{id}", get(comment::get_comment))
+        .route("/{id}", axum_post(comment::edit_comment))
+        .route("/{id}", axum::routing::delete(comment::delete_comment))
+        .route("/{id}/lock/{mode}", axum_post(comment::lock_comment))
+        .route("/{id}/distinguish", axum_post(comment::distinguish_comment))
+        .route("/{id}/answer/{mode}", axum_post(comment::mark_answer))
+        .route("/{id}/bookmark", axum_post(comment::toggle_bookmark))
+        .route("/{id}/report", axum_post(comment::report_comment))
         .with_state(pool.clone());
 
+    // ── Community routes ─────────────────────────────────────────
+    let community_routes = Router::new()
+        .route("", get(community::list))
+        .route("", axum_post(community::create))
+        .route("/{name}", get(community::get_by_name))
+        .route("/{id}", axum_post(community::edit))
+        .route("/{id}", axum::routing::delete(community::delete_community))
+        .route("/{id}/join", axum_post(community::join))
+        .route("/{id}/leave", axum_post(community::leave))
+        .route("/{id}/members", get(community::members))
+        .route("/{id}/moderators/add/{user_id}", axum_post(community::add_moderator))
+        .route("/{id}/moderators/remove/{user_id}", axum_post(community::remove_moderator))
+        .route("/{id}/ban/{user_id}", axum_post(community::ban_user))
+        .route("/{id}/unban/{user_id}", axum_post(community::unban_user))
+        .route("/{id}/block", axum_post(community::toggle_block))
+        .route("/{id}/report", axum_post(community::report_community))
+        .route("/{id}/settings", get(community_settings::get_settings))
+        .route("/{id}/settings", axum_post(community_settings::update_settings))
+        .with_state(pool.clone());
+
+    // ── Vote routes ──────────────────────────────────────────────
+    let vote_routes = Router::new()
+        .route("/post", axum_post(voting::vote_post))
+        .route("/comment", axum_post(voting::vote_comment))
+        .route("/post/{id}", get(voting::get_post_votes))
+        .route("/comment/{id}", get(voting::get_comment_votes))
+        .with_state(pool.clone());
+
+    // ── User/Profile routes ──────────────────────────────────────
+    let user_routes = Router::new()
+        .route("/users/{username}", get(profile::get_profile))
+        .route("/users/{username}/follow", axum_post(profile::follow_user))
+        .route("/users/{username}/unfollow", axum_post(profile::unfollow_user))
+        .route("/users/{username}/followers", get(profile::list_followers))
+        .route("/users/{username}/following", get(profile::list_following))
+        .route("/users/{username}/block", axum_post(profile::block_user))
+        .route("/users/{username}/report", axum_post(profile::report_user))
+        .route("/users/me/profile", axum_post(profile::update_profile))
+        .route("/users/me/settings", get(profile::get_settings))
+        .route("/users/me/settings", axum_post(profile::update_settings))
+        .route("/users/me/avatar", axum_post(profile::upload_avatar))
+        .route("/users/me/cover", axum_post(profile::upload_cover))
+        .with_state(pool.clone());
+
+    // ── Notification routes ──────────────────────────────────────
+    let notification_routes = Router::new()
+        .route("", get(notification::list_notifications))
+        .route("/{id}/read", axum_post(notification::mark_read))
+        .route("/read-all", axum_post(notification::mark_all_read))
+        .route("/unread-count", get(notification::unread_count))
+        .route("/preferences", axum_post(notification::update_preferences))
+        .with_state(pool.clone());
+
+    // ── Reaction routes ──────────────────────────────────────────
+    let reaction_routes = Router::new()
+        .route("", axum_post(reaction::react))
+        .route("/{target_type}/{id}", get(reaction::get_reactions))
+        .with_state(pool.clone());
+
+    // ── Poll routes ──────────────────────────────────────────────
+    let poll_routes = Router::new()
+        .route("", axum_post(poll::create))
+        .route("/vote", axum_post(poll::vote))
+        .route("/{post_id}", get(poll::get_poll_results))
+        .with_state(pool.clone());
+
+    // ── Favorite routes ──────────────────────────────────────────
+    let favorite_routes = Router::new()
+        .route("", axum_post(favorite::toggle_favorite))
+        .route("", get(favorite::list_favorites))
+        .with_state(pool.clone());
+
+    // ── Tag routes ───────────────────────────────────────────────
+    let tag_routes = Router::new()
+        .route("", get(tag::list))
+        .route("", axum_post(tag::create))
+        .route("/{name}/posts", get(tag::get_posts))
+        .with_state(pool.clone());
+
+    // ── Event routes ─────────────────────────────────────────────
+    let event_routes = Router::new()
+        .route("", get(event::list))
+        .route("", axum_post(event::create))
+        .with_state(pool.clone());
+
+    // ── Search routes ────────────────────────────────────────────
+    let search_routes = Router::new()
+        .route("", get(search::search))
+        .route("/suggest", get(search::suggest))
+        .with_state(pool.clone());
+
+    // ── Chat routes ──────────────────────────────────────────────
     let chat_routes = Router::new()
         .route("/ws", get(chat::ws_handler))
         .route("/conversations", axum_post(chat::create_conversation))
-        .route("/messages", axum_post(chat::send_message))
-        .route("/messages/{conversation_id}", get(chat::list_messages))
-        .with_state(chat_state);
+        .route("/conversations", get(chat::list_conversations))
+        .route("/conversations/{id}", get(chat::get_conversation_messages))
+        .route("/conversations/{id}/messages", axum_post(chat::send_message))
+        .route("/conversations/{id}/leave", axum_post(chat::leave_conversation))
+        .with_state(pool.clone());
 
+    // ── Media routes ─────────────────────────────────────────────
+    let media_routes = Router::new()
+        .route("", axum_post(media::upload))
+        .route("", get(media::list_media))
+        .route("/{id}", axum::routing::delete(media::delete_media))
+        .route("/community", axum_post(media::upload_community_media))
+        .with_state(pool.clone());
+
+    // ── Video routes ─────────────────────────────────────────────
+    let video_routes = Router::new()
+        .route("", axum_post(video::upload))
+        .with_state(pool.clone());
+
+    // ── Modlog routes ────────────────────────────────────────────
+    let modlog_routes = Router::new()
+        .route("", get(modlog::list))
+        .route("/{id}", get(modlog::get_entry))
+        .with_state(pool.clone());
+
+    // ── Admin routes ─────────────────────────────────────────────
+    let admin_routes = Router::new()
+        .route("/settings", get(admin::get_settings))
+        .route("/settings", axum_post(admin::update_settings))
+        .route("/users", get(admin::list_users))
+        .route("/users/{id}/ban", axum_post(admin::ban_user))
+        .route("/users/{id}/role", axum_post(admin::change_role))
+        .route("/users/{id}", axum::routing::delete(admin::delete_user))
+        .route("/reports", get(admin::list_reports))
+        .route("/reports/{id}/resolve", axum_post(admin::resolve_report))
+        .route("/communities", get(admin::list_communities))
+        .route("/communities/{id}", axum::routing::delete(admin::delete_community))
+        .route("/instances", get(admin::list_instances))
+        .route("/instances/{id}/trust", axum_post(admin::trust_instance))
+        .route("/registration/approve/{id}", axum_post(admin::approve_registration))
+        .route("/registration/deny/{id}", axum_post(admin::deny_registration))
+        .with_state(pool.clone());
+
+    // ── Instance/Federation routes ───────────────────────────────
+    let instance_routes = Router::new()
+        .route("", get(instance::list_instances))
+        .route("/{domain}", get(instance::get_instance))
+        .route("/{domain}/block", axum_post(instance::block_instance))
+        .route("/{domain}/unblock", axum_post(instance::unblock_instance))
+        .route("/blocks", get(instance::list_blocked_instances))
+        .with_state(pool.clone());
+
+    // ── Hashtag routes ───────────────────────────────────────────
+    let hashtag_routes = Router::new()
+        .route("/trending", get(hashtag::trending))
+        .route("/search", get(hashtag::search))
+        .with_state(pool.clone());
+
+    // ── User settings routes ─────────────────────────────────────
+    let user_settings_routes = Router::new()
+        .route("", get(user_settings::get_settings))
+        .route("", axum_post(user_settings::update_settings))
+        .with_state(pool.clone());
+
+    // ── ActivityPub routes ───────────────────────────────────────
+    let ap_routes = Router::new()
+        .route("/u/{username}", get(activitypub::actor))
+        .route("/c/{name}", get(activitypub::community_actor))
+        .route("/.well-known/webfinger", get(activitypub::webfinger))
+        .with_state(pool.clone());
+
+    // ── RSS routes ───────────────────────────────────────────────
+    let rss_routes = Router::new()
+        .route("/community/{name}", get(rss::community_feed))
+        .route("/user/{username}", get(rss::user_feed))
+        .with_state(pool.clone());
+
+    // ── Assemble API routes ──────────────────────────────────────
+    let api_routes = Router::new()
+        .route("/health", get(health))
+        .nest("/auth", auth_routes)
+        .nest("/posts", post_routes)
+        .nest("/comments", comment_routes)
+        .nest("/communities", community_routes)
+        .nest("/votes", vote_routes)
+        .nest("/api", user_routes)
+        .nest("/notifications", notification_routes)
+        .nest("/reactions", reaction_routes)
+        .nest("/polls", poll_routes)
+        .nest("/favorites", favorite_routes)
+        .nest("/tags", tag_routes)
+        .nest("/events", event_routes)
+        .nest("/search", search_routes)
+        .nest("/chat", chat_routes)
+        .nest("/media", media_routes)
+        .nest("/video", video_routes)
+        .nest("/modlog", modlog_routes)
+        .nest("/admin", admin_routes)
+        .nest("/instances", instance_routes)
+        .nest("/hashtags", hashtag_routes)
+        .nest("/settings", user_settings_routes)
+        .with_state(pool.clone());
+
+    // ── Assemble full app ────────────────────────────────────────
     let app = Router::new()
         .route("/", get(hello))
         .nest("/api", api_routes)
-        .nest("/api/chat", chat_routes)
         .merge(ap_routes)
         .merge(rss_routes)
         .layer(cors)
@@ -144,20 +319,20 @@ async fn main() {
         .parse()
         .expect("PORT must be a valid u16");
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    tracing::info!("Server running on {}", addr);
+    tracing::info!("PieFed-RS server running on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
 
 async fn hello() -> &'static str {
-    "Hello from FerrisFeed!"
+    "Hello from PieFed-RS!"
 }
 
 async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
         "version": "1.7.0",
-        "name": "FerrisFeed"
+        "name": "PieFed-RS"
     }))
 }
 

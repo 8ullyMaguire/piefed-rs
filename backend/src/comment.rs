@@ -1,113 +1,1098 @@
-use axum::{extract::State, Json};
+use axum::{extract::{State, Path, Query}, Json};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use chrono::{DateTime, Utc};
+use crate::auth_middleware::AuthUser;
+use crate::error::{AppError, AppResult};
+
+// ---------------------------------------------------------------------------
+// Request / Response types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ListCommentsQuery {
+    pub post_id: i64,
+    pub sort: Option<String>,     // "new" | "top" | "old" (default "new")
+    pub page: Option<i64>,        // 1-based page
+    pub per_page: Option<i64>,    // max 100
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreateCommentRequest {
-    pub post_id: String,
+    pub post_id: i64,
     pub body: String,
-    pub parent_id: Option<String>,
-    pub author_id: Option<String>,
+    pub parent_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditCommentRequest {
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportCommentRequest {
+    pub reasons: String,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct CommentResponse {
-    pub id: String,
-    pub post_id: String,
+    pub id: i64,
+    pub post_id: i64,
+    pub user_id: i64,
+    pub username: String,
     pub body: String,
-    pub author_id: String,
-    pub parent_id: Option<String>,
-    pub score: i64,
+    pub parent_id: Option<i64>,
+    pub root_id: Option<i64>,
+    pub depth: i32,
+    pub score: i32,
+    pub up_votes: i32,
+    pub down_votes: i32,
+    pub child_count: i32,
+    pub distinguished: bool,
+    pub answer: bool,
+    pub deleted: bool,
+    pub deleted_by: Option<i64>,
+    pub replies_enabled: bool,
+    pub edited_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct CommentListResponse {
+    pub comments: Vec<CommentResponse>,
+    pub total: i64,
+    pub page: i64,
+    pub per_page: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommentWithPostResponse {
+    pub comment: CommentResponse,
+    pub post: PostInfo,
+    pub parent_chain: Vec<CommentResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PostInfo {
+    pub id: i64,
+    pub title: String,
+    pub body: Option<String>,
+    pub community_id: i64,
+    pub user_id: i64,
+    pub reply_count: i32,
+    pub comments_enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BookmarkResponse {
+    pub bookmarked: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SuccessResponse {
+    pub success: bool,
+    pub message: String,
+}
+
+// ---------------------------------------------------------------------------
+// Internal row types for sqlx
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, sqlx::FromRow)]
 struct CommentRow {
-    id: String,
-    post_id: String,
+    id: i64,
+    post_id: i64,
+    user_id: i64,
+    community_id: i64,
     body: String,
-    author_id: String,
-    parent_id: Option<String>,
-    score: i64,
+    parent_id: Option<i64>,
+    root_id: Option<i64>,
+    depth: i32,
+    score: i32,
+    up_votes: i32,
+    down_votes: i32,
+    child_count: i32,
+    distinguished: bool,
+    answer: bool,
+    deleted: bool,
+    deleted_by: Option<i64>,
+    replies_enabled: bool,
+    edited_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
 }
 
-pub async fn list(
-    State(pool): State<PgPool>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Result<Json<Vec<CommentResponse>>, (axum::http::StatusCode, String)> {
-    let post_id = params.get("post_id")
-        .ok_or((axum::http::StatusCode::BAD_REQUEST, "Missing post_id".to_string()))?;
-
-    let comments = sqlx::query_as::<_, CommentRow>(
-        r#"SELECT id, post_id, body, author_id, parent_id, 0::bigint as score, created_at FROM comments WHERE post_id = $1 ORDER BY created_at ASC"#
-    )
-    .bind(post_id)
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(comments.into_iter().map(|c| CommentResponse {
-        id: c.id,
-        post_id: c.post_id,
-        body: c.body,
-        author_id: c.author_id,
-        parent_id: c.parent_id,
-        score: c.score,
-        created_at: c.created_at,
-    }).collect()))
+#[derive(Debug, sqlx::FromRow)]
+struct PostInfoRow {
+    id: i64,
+    title: String,
+    body: Option<String>,
+    community_id: i64,
+    user_id: i64,
+    reply_count: i32,
+    comments_enabled: bool,
 }
 
-pub async fn create(
-    State(pool): State<PgPool>,
-    Json(req): Json<CreateCommentRequest>,
-) -> Result<Json<CommentResponse>, (axum::http::StatusCode, String)> {
-    let author_id = req.author_id.unwrap_or_else(|| "00000000-0000-0000-0000-000000000001".to_string());
+#[derive(Debug, sqlx::FromRow)]
+struct CountRow {
+    count: i64,
+}
 
-    let comment = sqlx::query_as::<_, CommentRow>(
+#[derive(Debug, sqlx::FromRow)]
+struct BoolRow {
+    exists: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Helper: build CommentResponse from a CommentRow + username
+// ---------------------------------------------------------------------------
+
+fn row_to_response(row: &CommentRow, username: &str) -> CommentResponse {
+    CommentResponse {
+        id: row.id,
+        post_id: row.post_id,
+        user_id: row.user_id,
+        username: username.to_string(),
+        body: if row.deleted { "[deleted]".to_string() } else { row.body.clone() },
+        parent_id: row.parent_id,
+        root_id: row.root_id,
+        depth: row.depth,
+        score: row.score,
+        up_votes: row.up_votes,
+        down_votes: row.down_votes,
+        child_count: row.child_count,
+        distinguished: row.distinguished,
+        answer: row.answer,
+        deleted: row.deleted,
+        deleted_by: row.deleted_by,
+        replies_enabled: row.replies_enabled,
+        edited_at: row.edited_at,
+        created_at: row.created_at,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper: fetch a single comment with its username
+// ---------------------------------------------------------------------------
+
+async fn fetch_comment_with_username(
+    pool: &PgPool,
+    comment_id: i64,
+) -> AppResult<(CommentRow, String)> {
+    let row = sqlx::query_as::<_, CommentRow>(
         r#"
-        INSERT INTO comments (post_id, body, author_id, parent_id)
-        VALUES ($1, $2, $3, $4)
-        RETURNING id, post_id, body, author_id, parent_id, 0::bigint as score, created_at
+        SELECT id, post_id, user_id, community_id, body, parent_id, root_id, depth,
+               score, up_votes, down_votes, child_count,
+               distinguished, answer, deleted, deleted_by,
+               replies_enabled, edited_at, created_at
+        FROM post_reply
+        WHERE id = $1
         "#
     )
-    .bind(&req.post_id)
-    .bind(&req.body)
-    .bind(&author_id)
-    .bind(&req.parent_id)
-    .fetch_one(&pool)
-    .await
-    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .bind(comment_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Comment not found".to_string()))?;
 
-    Ok(Json(CommentResponse {
-        id: comment.id,
-        post_id: comment.post_id,
-        body: comment.body,
-        author_id: comment.author_id,
-        parent_id: comment.parent_id,
-        score: comment.score,
-        created_at: comment.created_at,
+    let username: (String,) = sqlx::query_as(
+        r#"SELECT COALESCE(user_name, '[deleted]') FROM "user" WHERE id = $1"#
+    )
+    .bind(row.user_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(("[deleted]".to_string(),));
+
+    Ok((row, username.0))
+}
+
+// ---------------------------------------------------------------------------
+// Helper: check if user is moderator of the community
+// ---------------------------------------------------------------------------
+
+async fn is_community_mod(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<bool> {
+    let row = sqlx::query_as::<_, BoolRow>(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM community_member
+            WHERE user_id = $1 AND community_id = $2 AND role >= 2
+        ) OR EXISTS(
+            SELECT 1 FROM community WHERE id = $2 AND user_id = $1
+        ) as exists
+        "#
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row.exists)
+}
+
+// ---------------------------------------------------------------------------
+// Helper: check if user is banned from the community
+// ---------------------------------------------------------------------------
+
+async fn is_community_banned(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<bool> {
+    let row = sqlx::query_as::<_, BoolRow>(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM community_ban
+            WHERE user_id = $1
+              AND community_id = $2
+              AND (banned_until IS NULL OR banned_until > NOW())
+        ) as exists
+        "#
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row.exists)
+}
+
+// ---------------------------------------------------------------------------
+// Helper: check mod status via post -> community join
+// ---------------------------------------------------------------------------
+
+async fn is_community_mod_by_post(
+    pool: &PgPool,
+    user_id: i64,
+    post_id: i64,
+) -> AppResult<bool> {
+    let row = sqlx::query_as::<_, BoolRow>(
+        r#"
+        SELECT EXISTS(
+            SELECT 1
+            FROM post p
+            JOIN community c ON p.community_id = c.id
+            WHERE p.id = $1
+              AND (
+                  c.user_id = $2
+                  OR EXISTS (
+                      SELECT 1 FROM community_member
+                      WHERE user_id = $2
+                        AND community_id = p.community_id
+                        AND role >= 2
+                  )
+              )
+        ) as exists
+        "#
+    )
+    .bind(post_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row.exists)
+}
+
+// ---------------------------------------------------------------------------
+// 1. GET /api/comments — List comments for a post with threading
+// ---------------------------------------------------------------------------
+
+pub async fn list_comments(
+    State(pool): State<PgPool>,
+    Query(params): Query<ListCommentsQuery>,
+) -> AppResult<Json<CommentListResponse>> {
+    let page = params.page.unwrap_or(1).max(1);
+    let per_page = params.per_page.unwrap_or(50).min(100).max(1);
+    let offset = (page - 1) * per_page;
+
+    // Determine sort order
+    let order_clause = match params.sort.as_deref() {
+        Some("top") => "ORDER BY score DESC, created_at ASC",
+        Some("old") => "ORDER BY created_at ASC",
+        _ => "ORDER BY created_at DESC", // "new" or default
+    };
+
+    // Count total comments for this post
+    let total: i64 = sqlx::query_as::<_, CountRow>(
+        "SELECT COUNT(*) as count FROM post_reply WHERE post_id = $1"
+    )
+    .bind(params.post_id)
+    .fetch_one(&pool)
+    .await?
+    .count;
+
+    // Fetch comments with author usernames
+    let sql = format!(
+        r#"
+        SELECT pr.id, pr.post_id, pr.user_id, pr.community_id, pr.body,
+               pr.parent_id, pr.root_id, pr.depth,
+               pr.score, pr.up_votes, pr.down_votes, pr.child_count,
+               pr.distinguished, pr.answer, pr.deleted, pr.deleted_by,
+               pr.replies_enabled, pr.edited_at, pr.created_at
+        FROM post_reply pr
+        WHERE pr.post_id = $1
+        {}
+        LIMIT $2 OFFSET $3
+        "#,
+        order_clause
+    );
+
+    let rows = sqlx::query_as::<_, CommentRow>(&sql)
+        .bind(params.post_id)
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(&pool)
+    .await?;
+
+    // Batch-fetch usernames for all unique user_ids in the result
+    let user_ids: Vec<i64> = rows.iter().map(|r| r.user_id).collect();
+    let username_map = if user_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let usernames: Vec<(i64, String)> = sqlx::query_as(
+            r#"SELECT id, COALESCE(user_name, '[deleted]') FROM "user" WHERE id = ANY($1)"#
+        )
+        .bind(&user_ids)
+        .fetch_all(&pool)
+        .await?;
+        usernames.into_iter().collect()
+    };
+
+    let comments: Vec<CommentResponse> = rows.iter().map(|row| {
+        let username = username_map.get(&row.user_id)
+            .cloned()
+            .unwrap_or_else(|| "[deleted]".to_string());
+        row_to_response(row, &username)
+    }).collect();
+
+    Ok(Json(CommentListResponse {
+        comments,
+        total,
+        page,
+        per_page,
     }))
 }
+
+// ---------------------------------------------------------------------------
+// 2. GET /api/comments/:id — Get single comment with context
+// ---------------------------------------------------------------------------
+
+pub async fn get_comment(
+    State(pool): State<PgPool>,
+    Path(comment_id): Path<i64>,
+) -> AppResult<Json<CommentWithPostResponse>> {
+    let (row, username) = fetch_comment_with_username(&pool, comment_id).await?;
+    let comment = row_to_response(&row, &username);
+
+    // Fetch the parent post info
+    let post_row = sqlx::query_as::<_, PostInfoRow>(
+        r#"
+        SELECT id, title, body, community_id, user_id, reply_count, comments_enabled
+        FROM post
+        WHERE id = $1
+        "#
+    )
+    .bind(row.post_id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Parent post not found".to_string()))?;
+
+    let post = PostInfo {
+        id: post_row.id,
+        title: post_row.title,
+        body: post_row.body,
+        community_id: post_row.community_id,
+        user_id: post_row.user_id,
+        reply_count: post_row.reply_count,
+        comments_enabled: post_row.comments_enabled,
+    };
+
+    // Build parent comment chain (walk up from this comment's parent to root)
+    let mut parent_chain: Vec<CommentResponse> = Vec::new();
+    let mut current_parent_id = row.parent_id;
+
+    while let Some(pid) = current_parent_id {
+        match fetch_comment_with_username(&pool, pid).await {
+            Ok((parent_row, parent_username)) => {
+                current_parent_id = parent_row.parent_id;
+                parent_chain.push(row_to_response(&parent_row, &parent_username));
+            }
+            Err(_) => break,
+        }
+    }
+
+    parent_chain.reverse(); // Root-first order
+
+    Ok(Json(CommentWithPostResponse {
+        comment,
+        post,
+        parent_chain,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 3. POST /api/comments — Create comment (REQUIRES AUTH)
+// ---------------------------------------------------------------------------
+
+pub async fn create_comment(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(req): Json<CreateCommentRequest>,
+) -> AppResult<Json<CommentResponse>> {
+    // Validate body is not empty
+    let trimmed = req.body.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("Comment body cannot be empty".to_string()));
+    }
+    if trimmed.len() > 10_000 {
+        return Err(AppError::Validation("Comment body exceeds 10000 characters".to_string()));
+    }
+
+    // Fetch the post to validate it exists and is not locked
+    let post = sqlx::query_as::<_, PostInfoRow>(
+        r#"
+        SELECT id, title, body, community_id, user_id, reply_count, comments_enabled
+        FROM post
+        WHERE id = $1 AND deleted = FALSE
+        "#
+    )
+    .bind(req.post_id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Post not found or has been deleted".to_string()))?;
+
+    if !post.comments_enabled {
+        return Err(AppError::Forbidden("Comments are disabled on this post".to_string()));
+    }
+
+    // Check if user is banned from comments globally
+    let user_banned: bool = sqlx::query_as::<_, BoolRow>(
+        r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND (banned = TRUE OR ban_comments = TRUE)) as exists"#
+    )
+    .bind(auth.user_id)
+    .fetch_one(&pool)
+    .await?
+    .exists;
+
+    if user_banned {
+        return Err(AppError::Forbidden("You are banned from posting comments".to_string()));
+    }
+
+    // Check if user is banned from this community
+    if is_community_banned(&pool, auth.user_id, post.community_id).await? {
+        return Err(AppError::Forbidden("You are banned from this community".to_string()));
+    }
+
+    // Determine threading fields
+    let (parent_id, root_id, depth, path) = if let Some(parent_id_val) = req.parent_id {
+        // Fetch parent comment to validate it belongs to same post and get its threading info
+        let parent = sqlx::query_as::<_, CommentRow>(
+            r#"
+            SELECT id, post_id, user_id, community_id, body, parent_id, root_id, depth,
+                   score, up_votes, down_votes, child_count,
+                   distinguished, answer, deleted, deleted_by,
+                   replies_enabled, edited_at, created_at
+            FROM post_reply
+            WHERE id = $1 AND post_id = $2
+            "#
+        )
+        .bind(parent_id_val)
+        .bind(req.post_id)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound(
+            "Parent comment not found or does not belong to this post".to_string(),
+        ))?;
+
+        if parent.deleted {
+            return Err(AppError::BadRequest("Cannot reply to a deleted comment".to_string()));
+        }
+        if !parent.replies_enabled {
+            return Err(AppError::Forbidden("Replies are disabled on this comment".to_string()));
+        }
+
+        let new_depth = parent.depth + 1;
+        let root = parent.root_id.unwrap_or(parent.id);
+
+        // Build path: parent's path + parent.id
+        let new_path: Vec<i64> = sqlx::query_scalar::<_, Vec<Option<i64>>>(
+            r#"SELECT COALESCE(path, ARRAY[]::bigint[]) || $1::bigint FROM post_reply WHERE id = $2"#
+        )
+        .bind(parent.id)
+        .bind(parent.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect();
+
+        (Some(parent_id_val), Some(root), new_depth, new_path)
+    } else {
+        // Top-level comment
+        (None, None, 0, vec![])
+    };
+
+    // Insert the comment
+    let row = sqlx::query_as::<_, CommentRow>(
+        r#"
+        INSERT INTO post_reply (
+            user_id, post_id, community_id, parent_id, root_id,
+            depth, path, body, body_html, created_at, posted_at
+        )
+        VALUES (
+            $1, $2, $3, $4, $5,
+            $6, $7, $8, $9, NOW(), NOW()
+        )
+        RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
+                  score, up_votes, down_votes, child_count,
+                  distinguished, answer, deleted, deleted_by,
+                  replies_enabled, edited_at, created_at
+        "#
+    )
+    .bind(auth.user_id)
+    .bind(req.post_id)
+    .bind(post.community_id)
+    .bind(parent_id)
+    .bind(root_id)
+    .bind(depth)
+    .bind(&path)
+    .bind(trimmed)
+    .bind(None::<String>) // body_html will be generated later by a worker
+    .fetch_one(&pool)
+    .await?;
+
+    // Update parent comment's child_count if this is a reply
+    if let Some(pid) = parent_id {
+        sqlx::query(
+            "UPDATE post_reply SET child_count = child_count + 1 WHERE id = $1"
+        )
+        .bind(pid)
+        .execute(&pool)
+        .await?;
+    }
+
+    // Increment reply_count on the post
+    sqlx::query(
+        "UPDATE post SET reply_count = reply_count + 1, last_active = NOW() WHERE id = $1"
+    )
+    .bind(req.post_id)
+    .execute(&pool)
+    .await?;
+
+    // Update community post_reply_count
+    sqlx::query(
+        "UPDATE community SET post_reply_count = post_reply_count + 1 WHERE id = $1"
+    )
+    .bind(post.community_id)
+    .execute(&pool)
+    .await?;
+
+    // Update user's post_reply_count
+    sqlx::query(
+        r#"UPDATE "user" SET post_reply_count = post_reply_count + 1 WHERE id = $1"#
+    )
+    .bind(auth.user_id)
+    .execute(&pool)
+    .await?;
+
+    let response = row_to_response(&row, &auth.username);
+
+    Ok(Json(response))
+}
+
+// ---------------------------------------------------------------------------
+// 4. PUT /api/comments/:id — Edit comment (REQUIRES AUTH, must be author)
+// ---------------------------------------------------------------------------
+
+pub async fn edit_comment(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(comment_id): Path<i64>,
+    Json(req): Json<EditCommentRequest>,
+) -> AppResult<Json<CommentResponse>> {
+    let trimmed = req.body.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("Comment body cannot be empty".to_string()));
+    }
+    if trimmed.len() > 10_000 {
+        return Err(AppError::Validation("Comment body exceeds 10000 characters".to_string()));
+    }
+
+    // Fetch the existing comment
+    let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
+
+    // Must be the author
+    if existing.user_id != auth.user_id {
+        return Err(AppError::Forbidden("You can only edit your own comments".to_string()));
+    }
+
+    // Cannot edit deleted comments
+    if existing.deleted {
+        return Err(AppError::BadRequest("Cannot edit a deleted comment".to_string()));
+    }
+
+    // Update the comment
+    let row = sqlx::query_as::<_, CommentRow>(
+        r#"
+        UPDATE post_reply
+        SET body = $1, edited_at = NOW()
+        WHERE id = $2
+        RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
+                  score, up_votes, down_votes, child_count,
+                  distinguished, answer, deleted, deleted_by,
+                  replies_enabled, edited_at, created_at
+        "#
+    )
+    .bind(trimmed)
+    .bind(comment_id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Comment not found".to_string()))?;
+
+    let response = row_to_response(&row, &auth.username);
+
+    Ok(Json(response))
+}
+
+// ---------------------------------------------------------------------------
+// 5. DELETE /api/comments/:id — Soft delete comment (REQUIRES AUTH)
+// ---------------------------------------------------------------------------
+
+pub async fn delete_comment(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(comment_id): Path<i64>,
+) -> AppResult<Json<SuccessResponse>> {
+    let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
+
+    if existing.deleted {
+        return Err(AppError::BadRequest("Comment is already deleted".to_string()));
+    }
+
+    // Must be author or moderator
+    let is_author = existing.user_id == auth.user_id;
+    let is_mod = if is_author {
+        false
+    } else {
+        is_community_mod(&pool, auth.user_id, existing.community_id).await?
+            || is_community_mod_by_post(&pool, auth.user_id, existing.post_id).await?
+    };
+
+    if !is_author && !is_mod {
+        return Err(AppError::Forbidden(
+            "You can only delete your own comments or must be a moderator".to_string(),
+        ));
+    }
+
+    // Soft delete
+    sqlx::query(
+        r#"
+        UPDATE post_reply
+        SET deleted = TRUE, deleted_by = $1
+        WHERE id = $2
+        "#
+    )
+    .bind(auth.user_id)
+    .bind(comment_id)
+    .execute(&pool)
+    .await?;
+
+    // Decrement reply_count on the post
+    sqlx::query(
+        "UPDATE post SET reply_count = GREATEST(reply_count - 1, 0) WHERE id = $1"
+    )
+    .bind(existing.post_id)
+    .execute(&pool)
+    .await?;
+
+    // Decrement community post_reply_count
+    sqlx::query(
+        "UPDATE community SET post_reply_count = GREATEST(post_reply_count - 1, 0) WHERE id = $1"
+    )
+    .bind(existing.community_id)
+    .execute(&pool)
+    .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "Comment deleted".to_string(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 6. POST /api/comments/:id/lock/:mode — Lock/unlock comment replies
+// ---------------------------------------------------------------------------
+
+pub async fn lock_comment(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path((comment_id, mode)): Path<(i64, String)>,
+) -> AppResult<Json<SuccessResponse>> {
+    let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
+
+    // Must be moderator of the community
+    if !is_community_mod_by_post(&pool, auth.user_id, existing.post_id).await? {
+        return Err(AppError::Forbidden("Only moderators can lock comments".to_string()));
+    }
+
+    let enable = match mode.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => {
+            return Err(AppError::Validation(
+                "Mode must be 'on' or 'off'".to_string(),
+            ));
+        }
+    };
+
+    sqlx::query("UPDATE post_reply SET replies_enabled = $1 WHERE id = $2")
+        .bind(enable)
+        .bind(comment_id)
+        .execute(&pool)
+        .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: if enable {
+            "Comment replies unlocked".to_string()
+        } else {
+            "Comment replies locked".to_string()
+        },
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 7. POST /api/comments/:id/distinguish — Distinguish/comment as mod
+// ---------------------------------------------------------------------------
+
+pub async fn distinguish_comment(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(comment_id): Path<i64>,
+) -> AppResult<Json<SuccessResponse>> {
+    let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
+
+    // Must be moderator of the community
+    if !is_community_mod_by_post(&pool, auth.user_id, existing.post_id).await? {
+        return Err(AppError::Forbidden(
+            "Only moderators can distinguish comments".to_string(),
+        ));
+    }
+
+    let new_distinguished = !existing.distinguished;
+
+    sqlx::query("UPDATE post_reply SET distinguished = $1 WHERE id = $2")
+        .bind(new_distinguished)
+        .bind(comment_id)
+        .execute(&pool)
+        .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: if new_distinguished {
+            "Comment distinguished as moderator".to_string()
+        } else {
+            "Comment undistinguished".to_string()
+        },
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 8. POST /api/comments/:id/answer/:mode — Mark/unmark best answer
+// ---------------------------------------------------------------------------
+
+pub async fn mark_answer(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path((comment_id, mode)): Path<(i64, String)>,
+) -> AppResult<Json<SuccessResponse>> {
+    let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
+
+    // Must be the post author
+    let post_user_id: Option<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM post WHERE id = $1"
+    )
+    .bind(existing.post_id)
+    .fetch_optional(&pool)
+    .await?;
+
+    let post_user_id = post_user_id
+        .ok_or_else(|| AppError::NotFound("Post not found".to_string()))?;
+
+    if post_user_id != auth.user_id {
+        return Err(AppError::Forbidden(
+            "Only the post author can mark best answers".to_string(),
+        ));
+    }
+
+    // Check that the community has question_answer enabled
+    let qa_enabled: bool = sqlx::query_scalar(
+        r#"
+        SELECT c.question_answer
+        FROM post p
+        JOIN community c ON p.community_id = c.id
+        WHERE p.id = $1
+        "#
+    )
+    .bind(existing.post_id)
+    .fetch_optional(&pool)
+    .await?
+    .unwrap_or(false);
+
+    if !qa_enabled {
+        return Err(AppError::BadRequest(
+            "This community does not have question/answer enabled".to_string(),
+        ));
+    }
+
+    let new_answer = match mode.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => {
+            return Err(AppError::Validation(
+                "Mode must be 'on' or 'off'".to_string(),
+            ));
+        }
+    };
+
+    sqlx::query("UPDATE post_reply SET answer = $1 WHERE id = $2")
+        .bind(new_answer)
+        .bind(comment_id)
+        .execute(&pool)
+        .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: if new_answer {
+            "Comment marked as best answer".to_string()
+        } else {
+            "Comment unmarked as best answer".to_string()
+        },
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 9. POST /api/comments/:id/bookmark — Toggle bookmark
+// ---------------------------------------------------------------------------
+
+pub async fn toggle_bookmark(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(comment_id): Path<i64>,
+) -> AppResult<Json<BookmarkResponse>> {
+    // Verify comment exists
+    let _ = fetch_comment_with_username(&pool, comment_id).await?;
+
+    // Check if bookmark already exists
+    let existing: Option<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT post_reply_id FROM post_reply_bookmark
+        WHERE user_id = $1 AND post_reply_id = $2
+        "#
+    )
+    .bind(auth.user_id)
+    .bind(comment_id)
+    .fetch_optional(&pool)
+    .await?;
+
+    let bookmarked = if existing.is_some() {
+        // Remove bookmark
+        sqlx::query(
+            "DELETE FROM post_reply_bookmark WHERE user_id = $1 AND post_reply_id = $2"
+        )
+        .bind(auth.user_id)
+        .bind(comment_id)
+        .execute(&pool)
+        .await?;
+        false
+    } else {
+        // Add bookmark
+        sqlx::query(
+            "INSERT INTO post_reply_bookmark (user_id, post_reply_id, created_at) VALUES ($1, $2, NOW())"
+        )
+        .bind(auth.user_id)
+        .bind(comment_id)
+        .execute(&pool)
+        .await?;
+        true
+    };
+
+    Ok(Json(BookmarkResponse { bookmarked }))
+}
+
+// ---------------------------------------------------------------------------
+// 10. POST /api/comments/:id/report — Report comment
+// ---------------------------------------------------------------------------
+
+pub async fn report_comment(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(comment_id): Path<i64>,
+    Json(req): Json<ReportCommentRequest>,
+) -> AppResult<Json<SuccessResponse>> {
+    let reasons = req.reasons.trim();
+    if reasons.is_empty() {
+        return Err(AppError::Validation("Report reasons cannot be empty".to_string()));
+    }
+
+    // Fetch comment to get community_id and user_id
+    let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
+
+    // Check for duplicate report by same user
+    let dup = sqlx::query_as::<_, CountRow>(
+        r#"
+        SELECT COUNT(*) as count FROM report
+        WHERE reporter_id = $1
+          AND suspect_post_reply_id = $2
+          AND type = 2
+          AND status = 0
+        "#
+    )
+    .bind(auth.user_id)
+    .bind(comment_id)
+    .fetch_one(&pool)
+    .await?;
+
+    if dup.count > 0 {
+        return Err(AppError::Conflict(
+            "You have already reported this comment".to_string(),
+        ));
+    }
+
+    // Truncate description to max 256 chars
+    let description = req.description.map(|d| {
+        if d.len() > 256 { d[..256].to_string() } else { d }
+    });
+
+    // Insert report with type=2 (comment report)
+    sqlx::query(
+        r#"
+        INSERT INTO report (
+            reasons, description, type, reporter_id,
+            suspect_post_reply_id, suspect_user_id,
+            suspect_community_id, in_community_id,
+            created_at, updated
+        )
+        VALUES ($1, $2, 2, $3, $4, $5, $6, $7, NOW(), NOW())
+        "#
+    )
+    .bind(reasons)
+    .bind(description)
+    .bind(auth.user_id)
+    .bind(comment_id)
+    .bind(existing.user_id)
+    .bind(existing.community_id)
+    .bind(existing.community_id)
+    .execute(&pool)
+    .await?;
+
+    // Increment reports counter on the comment
+    sqlx::query("UPDATE post_reply SET reports = reports + 1 WHERE id = $1")
+        .bind(comment_id)
+        .execute(&pool)
+        .await?;
+
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: "Comment reported successfully".to_string(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_comment_request_deserialize() {
-        let json = r#"{"post_id": "test-id", "body": "Great post!"}"#;
+    fn test_create_comment_request_deserialize() {
+        let json = r#"{"post_id": 42, "body": "Great post!"}"#;
         let req: CreateCommentRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.post_id, "test-id");
+        assert_eq!(req.post_id, 42);
         assert_eq!(req.body, "Great post!");
         assert_eq!(req.parent_id, None);
     }
 
     #[test]
-    fn test_comment_request_with_parent() {
-        let json = r#"{"post_id": "test-id", "body": "Reply", "parent_id": "parent-id"}"#;
+    fn test_create_comment_request_with_parent() {
+        let json = r#"{"post_id": 42, "body": "Reply", "parent_id": 7}"#;
         let req: CreateCommentRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.parent_id, Some("parent-id".to_string()));
+        assert_eq!(req.parent_id, Some(7));
+    }
+
+    #[test]
+    fn test_edit_comment_request_deserialize() {
+        let json = r#"{"body": "Edited body"}"#;
+        let req: EditCommentRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.body, "Edited body");
+    }
+
+    #[test]
+    fn test_report_comment_request_deserialize() {
+        let json = r#"{"reasons": "spam", "description": "This is spam"}"#;
+        let req: ReportCommentRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.reasons, "spam");
+        assert_eq!(req.description, Some("This is spam".to_string()));
+    }
+
+    #[test]
+    fn test_list_comments_query_deserialize() {
+        let json = r#"{"post_id": 42, "sort": "top", "page": 2, "per_page": 25}"#;
+        let req: ListCommentsQuery = serde_json::from_str(json).unwrap();
+        assert_eq!(req.post_id, 42);
+        assert_eq!(req.sort, Some("top".to_string()));
+        assert_eq!(req.page, Some(2));
+        assert_eq!(req.per_page, Some(25));
+    }
+
+    #[test]
+    fn test_comment_response_serializes() {
+        let resp = CommentResponse {
+            id: 1,
+            post_id: 10,
+            user_id: 5,
+            username: "testuser".to_string(),
+            body: "Hello world".to_string(),
+            parent_id: None,
+            root_id: None,
+            depth: 0,
+            score: 10,
+            up_votes: 12,
+            down_votes: 2,
+            child_count: 3,
+            distinguished: false,
+            answer: false,
+            deleted: false,
+            deleted_by: None,
+            replies_enabled: true,
+            edited_at: None,
+            created_at: Utc::now(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"username\":\"testuser\""));
+        assert!(json.contains("\"distinguished\":false"));
+        assert!(json.contains("\"answer\":false"));
+    }
+
+    #[test]
+    fn test_success_response_serializes() {
+        let resp = SuccessResponse {
+            success: true,
+            message: "Done".to_string(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"success\":true"));
+    }
+
+    #[test]
+    fn test_bookmark_response_serializes() {
+        let resp = BookmarkResponse { bookmarked: true };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"bookmarked\":true"));
     }
 }
