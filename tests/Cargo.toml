@@ -20,3 +20,7 @@ path = "integration/ap_federation_tests.rs"
 [[test]]
 name = "unit_tests"
 path = "unit/api_tests.rs"
+
+[[test]]
+name = "auth_hardening_tests"
+path = "integration/auth_hardening_tests.rs"

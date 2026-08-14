@@ -1,10 +1,12 @@
 use axum::{
-    extract::FromRequestParts,
+    extract::{FromRef, FromRequestParts},
     http::request::Parts,
 };
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use openssl::hash::{hash, MessageDigest};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 
 use crate::error::AppError;
 
@@ -39,18 +41,52 @@ fn jwt_secret() -> String {
     })
 }
 
+/// SHA-256 hex digest of a raw token string. Used to identify tokens in the
+/// `revoked_token` table without storing the raw JWT.
+pub fn token_hash(token: &str) -> String {
+    let digest = hash(MessageDigest::sha256(), token.as_bytes())
+        .expect("sha256 digest of token");
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Check whether a token (by its hash) has been revoked.
+pub async fn is_token_revoked(pool: &PgPool, token: &str) -> Result<bool, AppError> {
+    let hash = token_hash(token);
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM revoked_token WHERE token_hash = $1)",
+    )
+    .bind(&hash)
+    .fetch_one(pool)
+    .await?;
+    Ok(revoked)
+}
+
+/// Revoke a token by inserting its hash into `revoked_token`.
+pub async fn revoke_token(pool: &PgPool, user_id: i64, token: &str) -> Result<(), AppError> {
+    let hash = token_hash(token);
+    sqlx::query(
+        "INSERT INTO revoked_token (token_hash, user_id, revoked_at) VALUES ($1, $2, NOW())
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&hash)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub fn create_token(user_id: i64, username: &str) -> Result<String, AppError> {
     let secret = jwt_secret();
     let now = Utc::now();
     let expires = now + chrono::Duration::hours(24);
-    
+
     let claims = Claims {
         sub: user_id,
         username: username.to_string(),
         iat: now.timestamp() as usize,
         exp: expires.timestamp() as usize,
     };
-    
+
     encode(
         &Header::default(),
         &claims,
@@ -67,48 +103,58 @@ pub fn verify_token(token: &str) -> Result<Claims, AppError> {
         &Validation::default(),
     )
     .map_err(|_| AppError::InvalidToken)?;
-    
+
     Ok(token_data.claims)
 }
 
-// Axum extractor — gets AuthUser from request
-// Works with both Authorization: Bearer <token> header AND session cookie
+/// Extract the raw Bearer token from the Authorization header, if present.
+fn bearer_token(parts: &Parts) -> Option<String> {
+    if let Some(auth_header) = parts.headers.get("authorization") {
+        if let Ok(auth_str) = auth_header.to_str() {
+            if let Some(token) = auth_str.strip_prefix("Bearer ") {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+// Axum extractor — gets AuthUser from request.
+// Validates the JWT and rejects tokens that have been revoked via logout.
 impl<S> FromRequestParts<S> for AuthUser
 where
     S: Send + Sync,
+    PgPool: FromRef<S>,
 {
     type Rejection = AppError;
-    
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        // Try Bearer token from Authorization header
-        if let Some(auth_header) = parts.headers.get("authorization") {
-            if let Ok(auth_str) = auth_header.to_str() {
-                if let Some(token) = auth_str.strip_prefix("Bearer ") {
-                    let claims = verify_token(token)?;
-                    return Ok(AuthUser::from_claims(&claims));
-                }
-            }
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let token = bearer_token(parts).ok_or(AppError::Unauthorized)?;
+        let claims = verify_token(&token)?;
+        let pool: PgPool = PgPool::from_ref(state);
+        if is_token_revoked(&pool, &token).await? {
+            return Err(AppError::Unauthorized);
         }
-        
-        // Try session cookie (tower-sessions)
-        // For now, fall back to header-only auth
-        Err(AppError::Unauthorized)
+        Ok(AuthUser::from_claims(&claims))
     }
 }
 
-// Optional auth — returns None if no token, Some if valid
+// Optional auth — returns None if no token or revoked token, Some if valid.
+// Never fails: used on public routes where auth is optional.
 pub struct OptionalAuthUser(pub Option<AuthUser>);
 
 impl<S> FromRequestParts<S> for OptionalAuthUser
 where
     S: Send + Sync,
+    PgPool: FromRef<S>,
 {
     type Rejection = AppError;
-    
+
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         match AuthUser::from_request_parts(parts, state).await {
             Ok(user) => Ok(OptionalAuthUser(Some(user))),
             Err(AppError::Unauthorized) => Ok(OptionalAuthUser(None)),
+            Err(AppError::InvalidToken) => Ok(OptionalAuthUser(None)),
             Err(e) => Err(e),
         }
     }
