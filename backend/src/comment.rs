@@ -600,6 +600,9 @@ pub async fn create_comment(
 
     let response = row_to_response(&row, &auth.username);
 
+    // ── ActivityPub: enqueue a Create activity for the comment ──
+    crate::activitypub::enqueue_comment_create(&pool, auth.user_id, row.id).await?;
+
     Ok(Json(response))
 }
 

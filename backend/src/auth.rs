@@ -101,7 +101,10 @@ pub async fn register(
     })?;
     
     let token = create_token(user.id, &user.username)?;
-    
+
+    // ── ActivityPub: provision a keypair + AP identity for the new user ──
+    crate::activitypub::provision_local_actor(&pool, "user", user.id).await?;
+
     Ok(Json(AuthResponse {
         user_id: user.id,
         username: user.username,
@@ -133,9 +136,12 @@ pub async fn login(
     if !valid {
         return Err(AppError::Unauthorized);
     }
-    
+
     let token = create_token(user.id, &user.username)?;
-    
+
+    // ── ActivityPub: provision a keypair + AP identity for the user ──
+    crate::activitypub::provision_local_actor(&pool, "user", user.id).await?;
+
     Ok(Json(AuthResponse {
         user_id: user.id,
         username: user.username,

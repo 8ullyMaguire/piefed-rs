@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 use axum::{routing::{get, post as axum_post}, Router, Json};
 use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
@@ -18,6 +19,8 @@ mod community_settings;
 mod config;
 pub mod db;
 mod error;
+mod http_signature;
+mod send_queue;
 mod event;
 mod favorite;
 mod hashtag;

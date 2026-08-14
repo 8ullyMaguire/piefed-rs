@@ -745,6 +745,19 @@ pub async fn follow_user(
         .await?;
     }
 
+    // ── ActivityPub: send Follow activity to the target's inbox ──
+    let target_ap_url: Option<String> = sqlx::query_scalar(
+        "SELECT ap_public_url FROM \"user\" WHERE id = $1",
+    )
+    .bind(target)
+    .fetch_optional(&pool)
+    .await?;
+    if let Some(target_ap_url) = target_ap_url {
+        if !target_ap_url.is_empty() {
+            crate::activitypub::enqueue_follow(&pool, auth.user_id, &target_ap_url).await?;
+        }
+    }
+
     Ok(Json(FollowUserResponse {
         status: "ok".to_string(),
         following: true,
@@ -754,7 +767,6 @@ pub async fn follow_user(
 // ---------------------------------------------------------------------------
 // 6. POST /api/users/:username/unfollow — Unfollow user
 // ---------------------------------------------------------------------------
-
 pub async fn unfollow_user(
     State(pool): State<PgPool>,
     auth: AuthUser,

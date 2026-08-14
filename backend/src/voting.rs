@@ -373,6 +373,9 @@ pub async fn vote_post(
     let (score, user_vote) =
         upsert_post_vote(&pool, auth.user_id, req.post_id, req.value).await?;
 
+    // ── ActivityPub: propagate the vote as a Like/Undo-Like activity ──
+    crate::activitypub::enqueue_post_vote(&pool, auth.user_id, req.post_id, req.value).await?;
+
     Ok(Json(VoteResponse { score, user_vote }))
 }
 
@@ -407,6 +410,9 @@ pub async fn vote_comment(
 
     let (score, user_vote) =
         upsert_comment_vote(&pool, auth.user_id, req.comment_id, req.value).await?;
+
+    // ── ActivityPub: propagate the vote as a Like/Undo-Like activity ──
+    crate::activitypub::enqueue_comment_vote(&pool, auth.user_id, req.comment_id, req.value).await?;
 
     Ok(Json(VoteResponse { score, user_vote }))
 }

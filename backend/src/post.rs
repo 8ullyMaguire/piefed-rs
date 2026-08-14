@@ -469,6 +469,10 @@ pub async fn create_post(
 
     // Fetch the full post with joined names for the response
     let full_post = fetch_post(&pool, post.id).await?;
+
+    // ── ActivityPub: enqueue a Create activity to the author's followers ──
+    crate::activitypub::enqueue_post_create(&pool, auth.user_id, post.id).await?;
+
     Ok(Json(full_post))
 }
 
