@@ -24,3 +24,7 @@ path = "unit/api_tests.rs"
 [[test]]
 name = "auth_hardening_tests"
 path = "integration/auth_hardening_tests.rs"
+
+[[test]]
+name = "t1_ftd_tests"
+path = "integration/t1_ftd_tests.rs"

@@ -23,6 +23,7 @@ mod http_signature;
 mod send_queue;
 mod event;
 mod favorite;
+mod feed;
 mod hashtag;
 mod instance;
 mod media;
@@ -37,6 +38,8 @@ mod rss;
 mod scheduled_post;
 mod search;
 mod tag;
+mod topic;
+mod domain;
 mod user_settings;
 mod video;
 mod voting;
@@ -300,6 +303,9 @@ async fn main() {
         .nest("/instances", instance_routes)
         .nest("/hashtags", hashtag_routes)
         .nest("/settings", user_settings_routes)
+        .nest("/feeds", feed::router())
+        .nest("/topics", topic::router())
+        .nest("/domains", domain::router())
         .with_state(pool.clone());
 
     // ── Assemble full app ────────────────────────────────────────
