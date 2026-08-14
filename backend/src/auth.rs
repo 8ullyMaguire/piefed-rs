@@ -1,12 +1,14 @@
-use axum::{extract::State, Json};
+use axum::{extract::State, http::HeaderMap, Json};
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
+use chrono::Utc;
+use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::auth_middleware::{create_token, AuthUser};
+use crate::auth_middleware::{create_token, revoke_token, AuthUser};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +45,33 @@ pub struct LoginUserRow {
     pub banned: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct EmailRequest {
+    pub email: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub token: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyEmailRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResetTokenResponse {
+    pub message: String,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MessageResponse {
+    pub message: String,
+}
+
 fn hash_password(password: &str) -> Result<String, AppError> {
     let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
@@ -60,6 +89,10 @@ fn verify_password(password: &str, hash: &str) -> Result<bool, AppError> {
         .is_ok())
 }
 
+fn jwt_secret() -> String {
+    std::env::var("JWT_SECRET").unwrap_or_else(|_| "dev-secret-change-me-in-production".to_string())
+}
+
 pub async fn register(
     State(pool): State<PgPool>,
     Json(req): Json<RegisterRequest>,
@@ -74,15 +107,15 @@ pub async fn register(
     if !req.email.contains('@') {
         return Err(AppError::Validation("Invalid email address".into()));
     }
-    
+
     let password_hash = hash_password(&req.password)?;
-    
+
     let user = sqlx::query_as::<_, UserRow>(
         r#"
         INSERT INTO "user" (user_name, email, password_hash, created, last_seen)
         VALUES ($1, $2, $3, NOW(), NOW())
         RETURNING id, user_name as username
-        "#
+        "#,
     )
     .bind(&req.username)
     .bind(&req.email)
@@ -99,7 +132,7 @@ pub async fn register(
         }
         _ => AppError::Database(e),
     })?;
-    
+
     let token = create_token(user.id, &user.username)?;
 
     // ── ActivityPub: provision a keypair + AP identity for the new user ──
@@ -121,17 +154,17 @@ pub async fn login(
         SELECT id, user_name as username, password_hash, banned
         FROM "user"
         WHERE user_name = $1
-        "#
+        "#,
     )
     .bind(&req.username)
     .fetch_optional(&pool)
     .await?
     .ok_or_else(|| AppError::Unauthorized)?;
-    
+
     if user.banned {
         return Err(AppError::Forbidden("Forbidden".to_string()));
     }
-    
+
     let valid = verify_password(&req.password, &user.password_hash)?;
     if !valid {
         return Err(AppError::Unauthorized);
@@ -155,17 +188,200 @@ pub async fn me(
     State(pool): State<PgPool>,
 ) -> AppResult<Json<serde_json::Value>> {
     let user = sqlx::query_as::<_, UserRow>(
-        r#"SELECT id, user_name as username FROM "user" WHERE id = $1"#
+        r#"SELECT id, user_name as username FROM "user" WHERE id = $1"#,
     )
     .bind(auth_user.user_id)
     .fetch_optional(&pool)
     .await?
     .ok_or_else(|| AppError::NotFound("User not found".into()))?;
-    
+
     Ok(Json(serde_json::json!({
         "user_id": user.id,
         "username": user.username,
     })))
+}
+
+/// POST /api/auth/logout — revoke the presented Bearer token.
+/// The token is added to `revoked_token`; AuthUser rejects it on subsequent requests.
+pub async fn logout(
+    auth_user: AuthUser,
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+) -> AppResult<Json<MessageResponse>> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or(AppError::Unauthorized)?;
+
+    revoke_token(&pool, auth_user.user_id, token).await?;
+
+    Ok(Json(MessageResponse {
+        message: "Logged out".into(),
+    }))
+}
+
+/// POST /api/auth/reset-password-request — generate a signed reset token for the user
+/// with the given email. Always returns a generic success message (no user enumeration),
+/// but includes the token in the response when the user exists (dev/email-less port).
+pub async fn reset_password_request(
+    State(pool): State<PgPool>,
+    Json(req): Json<EmailRequest>,
+) -> AppResult<Json<ResetTokenResponse>> {
+    let email = req.email.trim().to_lowercase();
+    if !email.contains('@') {
+        return Err(AppError::Validation("Invalid email address".into()));
+    }
+
+    let user = sqlx::query_as::<_, UserRow>(
+        r#"SELECT id, user_name as username FROM "user" WHERE LOWER(email) = $1 AND deleted = FALSE"#,
+    )
+    .bind(&email)
+    .fetch_optional(&pool)
+    .await?;
+
+    let Some(user) = user else {
+        return Ok(Json(ResetTokenResponse {
+            message: "If an account with that email exists, a reset link has been sent".into(),
+            token: None,
+        }));
+    };
+
+    let secret = jwt_secret();
+    let now = Utc::now().timestamp() as usize;
+    let expires = now + 600; // 10 minutes
+
+    let claims = serde_json::json!({
+        "reset_password": user.id,
+        "exp": expires,
+        "iat": now,
+    });
+
+    let token = encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to create reset token: {}", e)))?;
+
+    Ok(Json(ResetTokenResponse {
+        message: "If an account with that email exists, a reset link has been sent".into(),
+        token: Some(token),
+    }))
+}
+
+/// POST /api/auth/reset-password — validate the reset token and set a new password.
+pub async fn reset_password(
+    State(pool): State<PgPool>,
+    Json(req): Json<ResetPasswordRequest>,
+) -> AppResult<Json<MessageResponse>> {
+    if req.new_password.len() < 8 {
+        return Err(AppError::Validation("Password must be at least 8 characters".into()));
+    }
+
+    let secret = jwt_secret();
+    let data = decode::<serde_json::Value>(
+        &req.token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::default(),
+    )
+    .map_err(|_| AppError::BadRequest("Invalid or expired reset token".into()))?;
+
+    let user_id = data.claims.get("reset_password").and_then(|v| v.as_i64());
+    let Some(user_id) = user_id else {
+        return Err(AppError::BadRequest("Invalid or expired reset token".into()));
+    };
+
+    // Confirm the user still exists
+    let exists = sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND deleted = FALSE)"#,
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    if !exists {
+        return Err(AppError::BadRequest("Invalid or expired reset token".into()));
+    }
+
+    let password_hash = hash_password(&req.new_password)?;
+    sqlx::query(r#"UPDATE "user" SET password_hash = $1 WHERE id = $2"#)
+        .bind(&password_hash)
+        .bind(user_id)
+        .execute(&pool)
+        .await?;
+
+    Ok(Json(MessageResponse {
+        message: "Password has been reset".into(),
+    }))
+}
+
+/// POST /api/auth/verify-email-request — set a verification token on the user's
+/// account (mimics sending a verification email; token returned for dev/testing).
+pub async fn verify_email_request(
+    State(pool): State<PgPool>,
+    Json(req): Json<EmailRequest>,
+) -> AppResult<Json<ResetTokenResponse>> {
+    let email = req.email.trim().to_lowercase();
+    if !email.contains('@') {
+        return Err(AppError::Validation("Invalid email address".into()));
+    }
+
+    let user = sqlx::query_as::<_, UserRow>(
+        r#"SELECT id, user_name as username FROM "user" WHERE LOWER(email) = $1 AND deleted = FALSE"#,
+    )
+    .bind(&email)
+    .fetch_optional(&pool)
+    .await?;
+
+    let Some(user) = user else {
+        return Ok(Json(ResetTokenResponse {
+            message: "If an account with that email exists, a verification link has been sent".into(),
+            token: None,
+        }));
+    };
+
+    let token = uuid::Uuid::new_v4().to_string();
+    sqlx::query(r#"UPDATE "user" SET verification_token = $1 WHERE id = $2"#)
+        .bind(&token)
+        .bind(user.id)
+        .execute(&pool)
+        .await?;
+
+    Ok(Json(ResetTokenResponse {
+        message: "If an account with that email exists, a verification link has been sent".into(),
+        token: Some(token),
+    }))
+}
+
+/// POST /api/auth/verify-email — validate the verification token and mark the
+/// user's email as verified.
+pub async fn verify_email(
+    State(pool): State<PgPool>,
+    Json(req): Json<VerifyEmailRequest>,
+) -> AppResult<Json<MessageResponse>> {
+    let token = req.token.trim();
+    if token.is_empty() {
+        return Err(AppError::BadRequest("Verification token is required".into()));
+    }
+
+    let user = sqlx::query_as::<_, UserRow>(
+        r#"SELECT id, user_name as username FROM "user" WHERE verification_token = $1"#,
+    )
+    .bind(token)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::BadRequest("Invalid verification token".into()))?;
+
+    sqlx::query(
+        r#"UPDATE "user" SET verified = TRUE, verification_token = NULL WHERE id = $1"#,
+    )
+    .bind(user.id)
+    .execute(&pool)
+    .await?;
+
+    Ok(Json(MessageResponse {
+        message: "Email verified".into(),
+    }))
 }
 
 #[cfg(test)]

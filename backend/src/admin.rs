@@ -42,6 +42,14 @@ pub struct PaginationParams {
     pub per_page: Option<i64>,
 }
 
+impl PaginationParams {
+    pub fn offset_limit(&self) -> (i64, i64) {
+        let per_page = self.per_page.unwrap_or(25).min(100);
+        let page = self.page.unwrap_or(1).max(1);
+        ((page - 1) * per_page, per_page)
+    }
+}
+
 
 
 // ===========================================================================

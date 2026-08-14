@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn test_rfc2822_format() {
-        use chrono::TimeZone;
+        use chrono::{TimeZone, Utc};
         let dt = Utc.with_ymd_and_hms(2025, 6, 15, 12, 30, 0).unwrap();
         let s = rfc2822(dt);
         assert!(s.contains("Sun, 15 Jun 2025"));

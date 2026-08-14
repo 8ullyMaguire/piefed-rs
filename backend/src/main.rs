@@ -66,6 +66,11 @@ async fn main() {
     let auth_routes = Router::new()
         .route("/register", axum_post(auth::register))
         .route("/login", axum_post(auth::login))
+        .route("/logout", axum_post(auth::logout))
+        .route("/reset-password-request", axum_post(auth::reset_password_request))
+        .route("/reset-password", axum_post(auth::reset_password))
+        .route("/verify-email-request", axum_post(auth::verify_email_request))
+        .route("/verify-email", axum_post(auth::verify_email))
         .route("/me", get(auth::me))
         .with_state(pool.clone());
 
