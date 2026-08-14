@@ -91,7 +91,7 @@ pub async fn register(
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(db_err) => {
-            if db_err.constraint().map(|c| c.contains("unique")).unwrap_or(false) {
+            if db_err.code().as_deref() == Some("23505") {
                 AppError::Conflict("Username or email already exists".into())
             } else {
                 AppError::Database(e)

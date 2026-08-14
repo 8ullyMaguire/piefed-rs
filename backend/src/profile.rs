@@ -37,7 +37,7 @@ pub struct PublicProfileResponse {
     pub cover_url: Option<String>,
     pub post_count: i32,
     pub reply_count: i32,
-    pub reputation: f64,
+    pub reputation: f32,
     pub created: DateTime<Utc>,
     pub num_followers: i32,
     pub num_following: i32,
@@ -163,7 +163,7 @@ pub struct UserSettingsResponse {
     pub allow_community_themes: bool,
     pub finished_onboarding: bool,
     pub unread_notifications: i32,
-    pub reputation: f64,
+    pub reputation: f32,
     pub post_count: i32,
     pub reply_count: i32,
     pub num_followers: i32,
@@ -236,7 +236,7 @@ struct ProfileRow {
     cover_id: Option<i64>,
     post_count: i32,
     post_reply_count: i32,
-    reputation: f64,
+    reputation: f32,
     created: DateTime<Utc>,
     num_followers: i32,
     num_following: i32,
@@ -288,7 +288,7 @@ struct SettingsRow {
     allow_community_themes: bool,
     finished_onboarding: bool,
     unread_notifications: i32,
-    reputation: f64,
+    reputation: f32,
     post_count: i32,
     post_reply_count: i32,
     num_followers: i32,
@@ -356,7 +356,7 @@ pub async fn get_profile(
     // Determine if the authenticated user is following this profile user
     let is_following = match &maybe_user {
         Some(auth) => {
-            let exists: Option<(i64,)> = sqlx::query_as(
+            let exists: Option<(i32,)> = sqlx::query_as(
                 r#"
                 SELECT 1 FROM user_follower
                 WHERE user_id = $1 AND follower_id = $2
@@ -712,11 +712,18 @@ pub async fn follow_user(
         // Increment follower/following counts
         sqlx::query(
             r#"
-            UPDATE "user" SET num_followers = num_followers + 1 WHERE id = $1;
-            UPDATE "user" SET num_following = num_following + 1 WHERE id = $2;
+            UPDATE "user" SET num_followers = num_followers + 1 WHERE id = $1
             "#,
         )
         .bind(target)
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE "user" SET num_following = num_following + 1 WHERE id = $1
+            "#,
+        )
         .bind(auth.user_id)
         .execute(&pool)
         .await?;
@@ -733,7 +740,7 @@ pub async fn follow_user(
         .bind(format!("{} followed you", auth.username))
         .bind(format!("/user/{}", auth.username))
         .bind(7) // follow notification type
-        .bind("follow")
+        .bind(0) // follow subtype
         .execute(&pool)
         .await?;
     }

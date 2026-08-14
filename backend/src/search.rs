@@ -96,7 +96,7 @@ pub async fn search(
     let per_page: i64 = params.per_page.unwrap_or(20).min(100);
     let offset = (page - 1) * per_page;
 
-    let ts_query = format!("plainto_tsquery('english', '{}')", 
+    let ts_query = format!("plainto_tsquery('simple', '{}')", 
         params.q.replace('\'', "''"));
 
     let search_all = search_type == "all";
@@ -117,7 +117,7 @@ pub async fn search(
         .await
         .unwrap_or(0);
 
-        let rows: Vec<(i64, String, Option<String>, Option<String>, i64, i64, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(&format!(
+        let rows: Vec<(i64, String, Option<String>, Option<String>, i32, i32, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(&format!(
             "SELECT p.id, p.title, p.url, p.body, p.score, p.reply_count, \
              c.name as community_name, u.user_name as author_name, p.created_at \
              FROM post p \
@@ -142,8 +142,8 @@ pub async fn search(
                     title,
                     url,
                     body,
-                    score,
-                    reply_count,
+                    score: score.into(),
+                    reply_count: reply_count.into(),
                     community_name,
                     author_name,
                     created_at,
@@ -164,7 +164,7 @@ pub async fn search(
         .await
         .unwrap_or(0);
 
-        let rows: Vec<(i64, String, i64, String, String, i64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(&format!(
+        let rows: Vec<(i64, String, i64, String, String, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(&format!(
             "SELECT pr.id, pr.body, pr.post_id, p.title as post_title, \
              u.user_name as author_name, pr.score, pr.created_at \
              FROM post_reply pr \
@@ -190,7 +190,7 @@ pub async fn search(
                     post_id,
                     post_title,
                     author_name,
-                    score,
+                    score: score.into(),
                     created_at,
                 }
             })
@@ -209,7 +209,7 @@ pub async fn search(
         .await
         .unwrap_or(0);
 
-        let rows: Vec<(i64, String, String, Option<String>, i64, i64)> = sqlx::query_as(&format!(
+        let rows: Vec<(i64, String, String, Option<String>, i32, i32)> = sqlx::query_as(&format!(
             "SELECT id, name, title, description, post_count, subscriptions_count \
              FROM community \
              WHERE search_vector @@ {tsq} AND banned = FALSE \
@@ -231,8 +231,8 @@ pub async fn search(
                     name,
                     title,
                     description,
-                    post_count,
-                    subscriptions_count,
+                    post_count: post_count.into(),
+                    subscriptions_count: subscriptions_count.into(),
                 }
             })
             .collect();
@@ -250,7 +250,7 @@ pub async fn search(
         .await
         .unwrap_or(0);
 
-        let rows: Vec<(i64, String, Option<String>, Option<String>, i64)> = sqlx::query_as(&format!(
+        let rows: Vec<(i64, String, Option<String>, Option<String>, i32)> = sqlx::query_as(&format!(
             "SELECT id, user_name, title, about, post_count \
              FROM \"user\" \
              WHERE search_vector @@ {tsq} AND banned = FALSE AND deleted = FALSE \
@@ -271,7 +271,7 @@ pub async fn search(
                 user_name,
                 title,
                 about,
-                post_count,
+                post_count: post_count.into(),
             })
             .collect();
     }

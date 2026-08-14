@@ -68,8 +68,8 @@ async fn main() {
 
     // ── Post routes ──────────────────────────────────────────────
     let post_routes = Router::new()
-        .route("", get(post::list_posts))
-        .route("", axum_post(post::create_post))
+        .route("/", get(post::list_posts))
+        .route("/", axum_post(post::create_post))
         .route("/{id}", get(post::get_post))
         .route("/{id}", axum_post(post::edit_post))
         .route("/{id}", axum::routing::delete(post::delete_post))
@@ -88,8 +88,8 @@ async fn main() {
 
     // ── Comment routes ───────────────────────────────────────────
     let comment_routes = Router::new()
-        .route("", get(comment::list_comments))
-        .route("", axum_post(comment::create_comment))
+        .route("/", get(comment::list_comments))
+        .route("/", axum_post(comment::create_comment))
         .route("/{id}", get(comment::get_comment))
         .route("/{id}", axum_post(comment::edit_comment))
         .route("/{id}", axum::routing::delete(comment::delete_comment))
@@ -102,9 +102,9 @@ async fn main() {
 
     // ── Community routes ─────────────────────────────────────────
     let community_routes = Router::new()
-        .route("", get(community::list))
-        .route("", axum_post(community::create))
-        .route("/{name}", get(community::get_by_name))
+        .route("/", get(community::list))
+        .route("/", axum_post(community::create))
+        .route("/by-name/{name}", get(community::get_by_name))
         .route("/{id}", axum_post(community::edit))
         .route("/{id}", axum::routing::delete(community::delete_community))
         .route("/{id}/join", axum_post(community::join))
@@ -146,7 +146,7 @@ async fn main() {
 
     // ── Notification routes ──────────────────────────────────────
     let notification_routes = Router::new()
-        .route("", get(notification::list_notifications))
+        .route("/", get(notification::list_notifications))
         .route("/{id}/read", axum_post(notification::mark_read))
         .route("/read-all", axum_post(notification::mark_all_read))
         .route("/unread-count", get(notification::unread_count))
@@ -155,39 +155,39 @@ async fn main() {
 
     // ── Reaction routes ──────────────────────────────────────────
     let reaction_routes = Router::new()
-        .route("", axum_post(reaction::react))
+        .route("/", axum_post(reaction::react))
         .route("/{target_type}/{id}", get(reaction::get_reactions))
         .with_state(pool.clone());
 
     // ── Poll routes ──────────────────────────────────────────────
     let poll_routes = Router::new()
-        .route("", axum_post(poll::create))
+        .route("/", axum_post(poll::create))
         .route("/vote", axum_post(poll::vote))
         .route("/{post_id}", get(poll::get_poll_results))
         .with_state(pool.clone());
 
     // ── Favorite routes ──────────────────────────────────────────
     let favorite_routes = Router::new()
-        .route("", axum_post(favorite::toggle_favorite))
-        .route("", get(favorite::list_favorites))
+        .route("/", axum_post(favorite::toggle_favorite))
+        .route("/", get(favorite::list_favorites))
         .with_state(pool.clone());
 
     // ── Tag routes ───────────────────────────────────────────────
     let tag_routes = Router::new()
-        .route("", get(tag::list))
-        .route("", axum_post(tag::create))
+        .route("/", get(tag::list))
+        .route("/", axum_post(tag::create))
         .route("/{name}/posts", get(tag::get_posts))
         .with_state(pool.clone());
 
     // ── Event routes ─────────────────────────────────────────────
     let event_routes = Router::new()
-        .route("", get(event::list))
-        .route("", axum_post(event::create))
+        .route("/", get(event::list))
+        .route("/", axum_post(event::create))
         .with_state(pool.clone());
 
     // ── Search routes ────────────────────────────────────────────
     let search_routes = Router::new()
-        .route("", get(search::search))
+        .route("/", get(search::search))
         .route("/suggest", get(search::suggest))
         .with_state(pool.clone());
 
@@ -203,20 +203,20 @@ async fn main() {
 
     // ── Media routes ─────────────────────────────────────────────
     let media_routes = Router::new()
-        .route("", axum_post(media::upload))
-        .route("", get(media::list_media))
+        .route("/", axum_post(media::upload))
+        .route("/", get(media::list_media))
         .route("/{id}", axum::routing::delete(media::delete_media))
         .route("/community", axum_post(media::upload_community_media))
         .with_state(pool.clone());
 
     // ── Video routes ─────────────────────────────────────────────
     let video_routes = Router::new()
-        .route("", axum_post(video::upload))
+        .route("/", axum_post(video::upload))
         .with_state(pool.clone());
 
     // ── Modlog routes ────────────────────────────────────────────
     let modlog_routes = Router::new()
-        .route("", get(modlog::list))
+        .route("/", get(modlog::list))
         .route("/{id}", get(modlog::get_entry))
         .with_state(pool.clone());
 
@@ -240,7 +240,7 @@ async fn main() {
 
     // ── Instance/Federation routes ───────────────────────────────
     let instance_routes = Router::new()
-        .route("", get(instance::list_instances))
+        .route("/", get(instance::list_instances))
         .route("/{domain}", get(instance::get_instance))
         .route("/{domain}/block", axum_post(instance::block_instance))
         .route("/{domain}/unblock", axum_post(instance::unblock_instance))
@@ -255,8 +255,8 @@ async fn main() {
 
     // ── User settings routes ─────────────────────────────────────
     let user_settings_routes = Router::new()
-        .route("", get(user_settings::get_settings))
-        .route("", axum_post(user_settings::update_settings))
+        .route("/", get(user_settings::get_settings))
+        .route("/", axum_post(user_settings::update_settings))
         .with_state(pool.clone());
 
     // ── ActivityPub routes ───────────────────────────────────────
@@ -275,8 +275,8 @@ async fn main() {
         .nest("/posts", post_routes)
         .nest("/comments", comment_routes)
         .nest("/communities", community_routes)
+        .merge(user_routes)
         .nest("/votes", vote_routes)
-        .nest("/api", user_routes)
         .nest("/notifications", notification_routes)
         .nest("/reactions", reaction_routes)
         .nest("/polls", poll_routes)

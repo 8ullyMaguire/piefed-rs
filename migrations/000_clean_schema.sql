@@ -346,10 +346,10 @@ CREATE TABLE file (
 -- 29. user — Platform users
 CREATE TABLE "user" (
     id                          BIGSERIAL PRIMARY KEY,
-    user_name                   TEXT NOT NULL,
+    user_name                   TEXT NOT NULL UNIQUE,
     alt_user_name               TEXT,
     title                       TEXT,
-    email                       TEXT,
+    email                       TEXT UNIQUE,
     password_hash               TEXT,
     verified                    BOOLEAN DEFAULT FALSE,
     verification_token          TEXT,
@@ -455,8 +455,6 @@ ALTER TABLE chat_message ADD CONSTRAINT fk_chat_message_user_id
     FOREIGN KEY (user_id) REFERENCES "user"(id) ON DELETE SET NULL;
 ALTER TABLE conversation_member ADD CONSTRAINT fk_conversation_member_user_id
     FOREIGN KEY (user_id) REFERENCES "user"(id) ON DELETE CASCADE;
-ALTER TABLE community_flair ADD CONSTRAINT fk_community_flair_community_id
-    FOREIGN KEY (community_id) REFERENCES community(id) ON DELETE SET NULL;
 ALTER TABLE community_flair_block ADD CONSTRAINT fk_community_flair_block_user_id
     FOREIGN KEY (user_id) REFERENCES "user"(id) ON DELETE CASCADE;
 ALTER TABLE user_registration ADD CONSTRAINT fk_user_registration_approved_by_id
@@ -1461,7 +1459,8 @@ CREATE INDEX idx_mod_log_created_at ON mod_log (created_at);
 -- --- IP ban indexes ---
 CREATE INDEX idx_ip_ban_ip_address ON ip_ban (ip_address);
 CREATE INDEX idx_ip_ban_user_id ON ip_ban (user_id);
-CREATE INDEX idx_ip_ban_active ON ip_ban (ip_address, expires_at) WHERE expires_at IS NULL OR expires_at > NOW();
+-- NOTE: cannot use NOW() in a partial-index predicate (volatile); index the columns directly
+CREATE INDEX idx_ip_ban_active ON ip_ban (ip_address, expires_at);
 
 -- --- Filter indexes ---
 CREATE INDEX idx_filter_user_id ON filter (user_id);

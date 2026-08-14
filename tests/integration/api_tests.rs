@@ -432,7 +432,7 @@ async fn test_get_community_by_name() {
     let comm_name = comm["name"].as_str().unwrap();
 
     let resp = client
-        .get(&format!("{}/api/communities/{}", BASE_URL, comm_name))
+        .get(&format!("{}/api/communities/by-name/{}", BASE_URL, comm_name))
         .send()
         .await
         .unwrap();

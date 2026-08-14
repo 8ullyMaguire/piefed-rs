@@ -55,7 +55,7 @@ pub struct PostResponse {
     pub instance_sticky: bool,
     pub deleted: bool,
     pub ai_generated: bool,
-    pub r#type: i32,
+    pub r#type: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,7 +67,7 @@ pub struct CreatePostRequest {
     pub nsfw: Option<bool>,
     pub language_id: Option<i64>,
     #[serde(rename = "type")]
-    pub post_type: Option<i32>,
+    pub post_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,7 +410,7 @@ pub async fn create_post(
     require_not_banned(&pool, auth.user_id, req.community_id).await?;
 
     let slug = slugify(&req.title);
-    let post_type = req.post_type.unwrap_or(2);
+    let post_type = req.post_type.unwrap_or_else(|| "link".to_string());
     let nsfw = req.nsfw.unwrap_or(false);
 
     let post = sqlx::query_as::<_, PostResponse>(
@@ -418,12 +418,14 @@ pub async fn create_post(
         INSERT INTO post (
             user_id, community_id, title, slug, body, url,
             nsfw, language_id, type, comments_enabled, deleted,
-            created_at, posted_at, score, up_votes, down_votes, reply_count
+            created_at, posted_at, score, up_votes, down_votes, reply_count,
+            search_vector
         )
         VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, TRUE, FALSE,
-            NOW(), NOW(), 0, 0, 0, 0
+            NOW(), NOW(), 0, 0, 0, 0,
+            to_tsvector('simple', $3 || ' ' || COALESCE($5, ''))
         )
         RETURNING
             id,

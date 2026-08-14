@@ -89,6 +89,10 @@ impl Config {
 mod tests {
     use super::*;
     use std::env;
+    use std::sync::Mutex;
+
+    /// Serializes env-var mutations across tests (env is process-global).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Helper to set env vars for tests and clean up afterwards.
     struct EnvGuard(Vec<String>);
@@ -112,6 +116,7 @@ mod tests {
 
     #[test]
     fn test_config_from_env_all_set() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::set(&[
             ("DATABASE_URL", "postgres://user:pass@host/db"),
             ("JWT_SECRET", "super-secret-key"),
@@ -132,6 +137,7 @@ mod tests {
 
     #[test]
     fn test_config_redis_optional() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::set(&[
             ("DATABASE_URL", "postgres://localhost/test"),
             ("JWT_SECRET", "test-secret"),
@@ -144,6 +150,7 @@ mod tests {
 
     #[test]
     fn test_config_empty_redis_is_none() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::set(&[
             ("DATABASE_URL", "postgres://localhost/test"),
             ("JWT_SECRET", "test-secret"),
@@ -156,6 +163,7 @@ mod tests {
 
     #[test]
     fn test_config_defaults() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::set(&[
             ("DATABASE_URL", "postgres://localhost/test"),
             ("JWT_SECRET", "test-secret"),
@@ -172,6 +180,7 @@ mod tests {
 
     #[test]
     fn test_config_missing_database_url_fails() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::set(&[("JWT_SECRET", "test-secret")]);
         env::remove_var("DATABASE_URL");
 
@@ -180,6 +189,7 @@ mod tests {
 
     #[test]
     fn test_config_missing_jwt_secret_fails() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::set(&[("DATABASE_URL", "postgres://localhost/test")]);
         env::remove_var("JWT_SECRET");
 
