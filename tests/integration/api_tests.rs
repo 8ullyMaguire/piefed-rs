@@ -400,7 +400,7 @@ async fn test_create_community() {
 #[tokio::test]
 async fn test_list_communities() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "listcomm");
+    let (_username, _user_id, token) = register_login(&client, "listcomm").await;
     // Create at least one community
     create_community_with_token(&client, &token, "listcomm").await;
 
@@ -427,7 +427,7 @@ async fn test_list_communities() {
 #[tokio::test]
 async fn test_get_community_by_name() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "getcomm");
+    let (_username, _user_id, token) = register_login(&client, "getcomm").await;
     let comm = create_community_with_token(&client, &token, "getcomm").await;
     let comm_name = comm["name"].as_str().unwrap();
 
@@ -446,12 +446,12 @@ async fn test_get_community_by_name() {
 async fn test_join_community() {
     let client = reqwest::Client::new();
     // User A creates community
-    let (_a_name, _a_id, token_a) = register_login(&client, "commjoin_a");
+    let (_a_name, _a_id, token_a) = register_login(&client, "commjoin_a").await;
     let comm = create_community_with_token(&client, &token_a, "commjoin").await;
     let comm_id = extract_id(&comm, "id");
 
     // User B joins the community
-    let (_b_name, _b_id, token_b) = register_login(&client, "commjoin_b");
+    let (_b_name, _b_id, token_b) = register_login(&client, "commjoin_b").await;
     let resp = client
         .post(&format!(
             "{}/api/communities/{}/join",
@@ -470,12 +470,12 @@ async fn test_join_community() {
 async fn test_leave_community() {
     let client = reqwest::Client::new();
     // User A creates community
-    let (_a_name, _a_id, token_a) = register_login(&client, "commleave_a");
+    let (_a_name, _a_id, token_a) = register_login(&client, "commleave_a").await;
     let comm = create_community_with_token(&client, &token_a, "commleave").await;
     let comm_id = extract_id(&comm, "id");
 
     // User B joins
-    let (_b_name, _b_id, token_b) = register_login(&client, "commleave_b");
+    let (_b_name, _b_id, token_b) = register_login(&client, "commleave_b").await;
     client
         .post(&format!(
             "{}/api/communities/{}/join",
@@ -508,7 +508,7 @@ async fn test_leave_community() {
 #[tokio::test]
 async fn test_create_post() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "postcreator");
+    let (_username, _user_id, token) = register_login(&client, "postcreator").await;
     let comm = create_community_with_token(&client, &token, "postcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -535,7 +535,7 @@ async fn test_create_post() {
 #[tokio::test]
 async fn test_list_posts() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "listposts");
+    let (_username, _user_id, token) = register_login(&client, "listposts").await;
     let comm = create_community_with_token(&client, &token, "listpostscomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -561,7 +561,7 @@ async fn test_list_posts() {
 #[tokio::test]
 async fn test_get_post() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "getpost");
+    let (_username, _user_id, token) = register_login(&client, "getpost").await;
     let comm = create_community_with_token(&client, &token, "getpostcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -583,7 +583,7 @@ async fn test_get_post() {
 #[tokio::test]
 async fn test_edit_post() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "editpost");
+    let (_username, _user_id, token) = register_login(&client, "editpost").await;
     let comm = create_community_with_token(&client, &token, "editpostcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -610,7 +610,7 @@ async fn test_edit_post() {
 #[tokio::test]
 async fn test_delete_post() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "delpost");
+    let (_username, _user_id, token) = register_login(&client, "delpost").await;
     let comm = create_community_with_token(&client, &token, "delpostcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -643,7 +643,7 @@ async fn test_delete_post() {
 #[tokio::test]
 async fn test_create_comment() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "commcreator");
+    let (_username, _user_id, token) = register_login(&client, "commcreator").await;
     let comm = create_community_with_token(&client, &token, "commentcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -671,7 +671,7 @@ async fn test_create_comment() {
 #[tokio::test]
 async fn test_list_comments() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "listcomment");
+    let (_username, _user_id, token) = register_login(&client, "listcomment").await;
     let comm = create_community_with_token(&client, &token, "listcommentcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -706,7 +706,7 @@ async fn test_list_comments() {
 #[tokio::test]
 async fn test_edit_comment() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "editcmt");
+    let (_username, _user_id, token) = register_login(&client, "editcmt").await;
     let comm = create_community_with_token(&client, &token, "editcmtcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -732,7 +732,7 @@ async fn test_edit_comment() {
 #[tokio::test]
 async fn test_delete_comment() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "delcmt");
+    let (_username, _user_id, token) = register_login(&client, "delcmt").await;
     let comm = create_community_with_token(&client, &token, "delcmtcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -760,7 +760,7 @@ async fn test_delete_comment() {
 #[tokio::test]
 async fn test_vote_post() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "voteauthor");
+    let (_username, _user_id, token) = register_login(&client, "voteauthor").await;
     let comm = create_community_with_token(&client, &token, "votecomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -797,7 +797,7 @@ async fn test_vote_post() {
 #[tokio::test]
 async fn test_vote_comment() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "votecmtauthor");
+    let (_username, _user_id, token) = register_login(&client, "votecmtauthor").await;
     let comm = create_community_with_token(&client, &token, "votecmtcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -841,7 +841,7 @@ async fn test_vote_comment() {
 #[tokio::test]
 async fn test_notifications_empty() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "notifempty");
+    let (_username, _user_id, token) = register_login(&client, "notifempty").await;
 
     let resp = client
         .get(&format!("{}/api/notifications", BASE_URL))
@@ -865,7 +865,7 @@ async fn test_notifications_empty() {
 #[tokio::test]
 async fn test_mark_all_read() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "markread");
+    let (_username, _user_id, token) = register_login(&client, "markread").await;
 
     // Mark all as read (even if empty, should succeed)
     let resp = client
@@ -897,7 +897,7 @@ async fn test_mark_all_read() {
 #[tokio::test]
 async fn test_search_posts() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "searchauthor");
+    let (_username, _user_id, token) = register_login(&client, "searchauthor").await;
     let comm = create_community_with_token(&client, &token, "searchcomm").await;
     let comm_id = extract_id(&comm, "id");
 
@@ -962,7 +962,7 @@ async fn test_search_posts() {
 #[tokio::test]
 async fn test_get_profile() {
     let client = reqwest::Client::new();
-    let (username, _user_id, token) = register_login(&client, "profileuser");
+    let (username, _user_id, token) = register_login(&client, "profileuser").await;
 
     let resp = client
         .get(&format!("{}/api/users/{}", BASE_URL, username))
@@ -995,8 +995,8 @@ async fn test_get_profile() {
 async fn test_follow_user() {
     let client = reqwest::Client::new();
     // User A follows User B
-    let (_a_name, _a_id, token_a) = register_login(&client, "follow_a");
-    let (b_name, _b_id, _token_b) = register_login(&client, "follow_b");
+    let (_a_name, _a_id, token_a) = register_login(&client, "follow_a").await;
+    let (b_name, _b_id, _token_b) = register_login(&client, "follow_b").await;
 
     let resp = client
         .post(&format!(
@@ -1030,7 +1030,7 @@ async fn test_follow_user() {
 #[tokio::test]
 async fn test_admin_settings_require_admin() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "nonadmin");
+    let (_username, _user_id, token) = register_login(&client, "nonadmin").await;
 
     // A regular user should NOT be able to access admin settings
     let resp = client
@@ -1072,7 +1072,7 @@ async fn test_register_duplicate_username() {
         .post(&format!("{}/api/auth/register", BASE_URL))
         .json(&json!({
             "username": &name,
-            "email": format!("other@test.com", name),
+            "email": format!("other@test.com{}", name),
             "password": "pass123456"
         }))
         .send()
@@ -1151,7 +1151,7 @@ async fn test_notification_list_requires_auth() {
 #[tokio::test]
 async fn test_follow_user_not_found() {
     let client = reqwest::Client::new();
-    let (_username, _user_id, token) = register_login(&client, "follownotfound");
+    let (_username, _user_id, token) = register_login(&client, "follownotfound").await;
     let resp = client
         .post(&format!(
             "{}/api/users/{}/follow",
@@ -1191,7 +1191,7 @@ async fn test_full_lifecycle_create_post_comment_vote() {
     let client = reqwest::Client::new();
 
     // 1. Create user
-    let (_username, _user_id, token) = register_login(&client, "lifecycle");
+    let (_username, _user_id, token) = register_login(&client, "lifecycle").await;
 
     // 2. Create community
     let comm = create_community_with_token(&client, &token, "lifecyclecomm").await;
