@@ -519,6 +519,9 @@ pub async fn create(
     // subscriptions_count is already 0 from the default, which is correct
     // for the initial insert (owner membership is counted via community_member).
 
+    // ── ActivityPub: provision a keypair + AP identity for the new community ──
+    crate::activitypub::provision_local_actor(&pool, "community", row.id).await?;
+
     let resp = build_community_response(&pool, &row, Some(&auth_user)).await?;
     Ok(Json(resp))
 }

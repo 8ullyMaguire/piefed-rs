@@ -318,6 +318,14 @@ CREATE TABLE send_queue (
     batch_id                BIGINT REFERENCES activity_batch(id) ON DELETE SET NULL
 );
 
+-- ap_key — per-actor ActivityPub signing keypairs (RSA-2048)
+CREATE TABLE ap_key (
+    actor_url               TEXT PRIMARY KEY,
+    private_key             TEXT NOT NULL,
+    public_key              TEXT NOT NULL,
+    created_at              TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- =====================================================================
 -- Phase 3: File table (needed before user/community)
 -- =====================================================================
