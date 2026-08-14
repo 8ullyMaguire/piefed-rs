@@ -773,6 +773,7 @@ dependencies = [
  "base64",
  "chrono",
  "dotenvy",
+ "futures-util",
  "jsonwebtoken",
  "openssl",
  "rand 0.8.7",
@@ -816,6 +817,7 @@ version = "0.1.0"
 dependencies = [
  "reqwest",
  "serde_json",
+ "sqlx",
  "tokio",
 ]
 

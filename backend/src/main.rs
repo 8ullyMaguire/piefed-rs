@@ -153,13 +153,7 @@ async fn main() {
         .with_state(pool.clone());
 
     // ── Notification routes ──────────────────────────────────────
-    let notification_routes = Router::new()
-        .route("/", get(notification::list_notifications))
-        .route("/{id}/read", axum_post(notification::mark_read))
-        .route("/read-all", axum_post(notification::mark_all_read))
-        .route("/unread-count", get(notification::unread_count))
-        .route("/preferences", axum_post(notification::update_preferences))
-        .with_state(pool.clone());
+    let notification_routes = notification::router();
 
     // ── Reaction routes ──────────────────────────────────────────
     let reaction_routes = Router::new()
@@ -200,14 +194,7 @@ async fn main() {
         .with_state(pool.clone());
 
     // ── Chat routes ──────────────────────────────────────────────
-    let chat_routes = Router::new()
-        .route("/ws", get(chat::ws_handler))
-        .route("/conversations", axum_post(chat::create_conversation))
-        .route("/conversations", get(chat::list_conversations))
-        .route("/conversations/{id}", get(chat::get_conversation_messages))
-        .route("/conversations/{id}/messages", axum_post(chat::send_message))
-        .route("/conversations/{id}/leave", axum_post(chat::leave_conversation))
-        .with_state(pool.clone());
+    let chat_routes = chat::router();
 
     // ── Media routes ─────────────────────────────────────────────
     let media_routes = Router::new()
