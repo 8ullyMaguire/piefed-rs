@@ -29,3 +29,7 @@ path = "integration/auth_hardening_tests.rs"
 [[test]]
 name = "t1_nc_tests"
 path = "integration/t1_nc_tests.rs"
+
+[[test]]
+name = "t1_ftd_tests"
+path = "integration/t1_ftd_tests.rs"
