@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 
 mod activitypub;
 mod admin;
+mod alpha_site_comm;
+mod alpha_user_reply;
 mod auth;
 mod auth_middleware;
 mod chat;
@@ -26,6 +28,7 @@ mod favorite;
 mod feed;
 mod hashtag;
 mod instance;
+mod lemmy_compat;
 mod media;
 mod modlog;
 mod notification;
@@ -292,6 +295,8 @@ async fn main() {
         .nest("/instances", instance_routes)
         .nest("/hashtags", hashtag_routes)
         .nest("/settings", user_settings_routes)
+        .nest("/alpha", alpha_site_comm::router())
+        .nest("/alpha", alpha_user_reply::router())
         .nest("/feeds", feed::router())
         .nest("/topics", topic::router())
         .nest("/domains", domain::router())
@@ -304,6 +309,7 @@ async fn main() {
     // ── Assemble full app ────────────────────────────────────────
     let app = Router::new()
         .nest("/api", api_routes)
+        .merge(lemmy_compat::router())
         .merge(ap_routes)
         .merge(rss_routes)
         .fallback_service(get(
