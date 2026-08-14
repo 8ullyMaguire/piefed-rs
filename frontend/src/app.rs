@@ -1,22 +1,18 @@
 use leptos::prelude::*;
 use leptos_meta::*;
-use leptos_router::*;
+use leptos_router::components::*;
+use leptos_router::path;
 
 #[component]
 pub fn App() -> impl IntoView {
     view! {
-        <Html lang="en" />
-        <Head>
-            <title>"PieFed-RS"</title>
-            <meta charset="UTF-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        </Head>
+        <Title text="PieFed-RS" />
         <Router>
             <main>
-                <Routes>
-                    <Route path=|| "/" view=HomePage />
-                    <Route path=|| "/about" view=AboutPage />
-                    <Route path=|| "/*any" view=NotFound />
+                <Routes fallback=|| view! { <NotFound /> }>
+                    <Route path=path!("/") view=HomePage />
+                    <Route path=path!("/about") view=AboutPage />
+                    <Route path=path!("/*any") view=NotFound />
                 </Routes>
             </main>
         </Router>

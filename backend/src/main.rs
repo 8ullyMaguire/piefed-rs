@@ -296,10 +296,14 @@ async fn main() {
 
     // ── Assemble full app ────────────────────────────────────────
     let app = Router::new()
-        .route("/", get(hello))
         .nest("/api", api_routes)
         .merge(ap_routes)
         .merge(rss_routes)
+        .fallback_service(get(
+            |uri: axum::http::Uri| async move {
+                serve_frontend(uri).await
+            },
+        ))
         .with_state(pool)
         .layer(CorsLayer::new()
             .allow_origin(Any)
@@ -316,8 +320,54 @@ async fn main() {
     axum::serve(listener, app.into_make_service()).await.unwrap();
 }
 
-async fn hello() -> &'static str {
-    "Hello from PieFed-RS!"
+/// Serve the built frontend (Leptos CSR output) from `frontend/dist`,
+/// falling back to `index.html` for client-side routes.
+async fn serve_frontend(uri: axum::http::Uri) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let dist = std::path::Path::new("frontend/dist");
+    let path = uri.path().trim_start_matches('/');
+
+    if path.is_empty() {
+        // Root -> index.html
+        return serve_file(dist.join("index.html")).await.into_response();
+    }
+
+    let file = dist.join(path);
+    if file.is_file() {
+        return serve_file(file).await.into_response();
+    }
+
+    // SPA fallback: any unknown path serves index.html
+    serve_file(dist.join("index.html")).await.into_response()
+}
+
+async fn serve_file(path: std::path::PathBuf) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use axum::http::{header, StatusCode};
+
+    if let Ok(body) = tokio::fs::read_to_string(&path).await {
+        let content_type = match path.extension().and_then(|e| e.to_str()) {
+            Some("html") => "text/html; charset=utf-8",
+            Some("js") => "application/javascript",
+            Some("css") => "text/css",
+            Some("wasm") => "application/wasm",
+            _ => "application/octet-stream",
+        };
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, content_type)],
+            body,
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/plain")],
+        "Not found",
+    )
+        .into_response()
 }
 
 async fn health() -> Json<Value> {
