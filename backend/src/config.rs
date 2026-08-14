@@ -198,6 +198,7 @@ mod tests {
 
     #[test]
     fn test_config_rejects_default_jwt_secret() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let _guard = EnvGuard::set(&[
             ("DATABASE_URL", "postgres://localhost/test"),
             ("JWT_SECRET", "change-me-in-production"),
