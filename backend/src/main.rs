@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 mod activitypub;
 mod admin;
 mod alpha_site_comm;
+mod alpha_user_reply;
 mod auth;
 mod auth_middleware;
 mod chat;
@@ -293,6 +294,7 @@ async fn main() {
         .nest("/hashtags", hashtag_routes)
         .nest("/settings", user_settings_routes)
         .nest("/alpha", alpha_site_comm::router())
+        .nest("/alpha", alpha_user_reply::router())
         .nest("/feeds", feed::router())
         .nest("/topics", topic::router())
         .nest("/domains", domain::router())
