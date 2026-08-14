@@ -1,5 +1,8 @@
-use axum::extract::{Path, Query, State};
-use axum::Json;
+use axum::{
+    extract::{Path, Query, State},
+    routing::{delete, get, put},
+    Json, Router,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use chrono::{DateTime, Utc};
@@ -299,6 +302,276 @@ pub async fn update_preferences(
     }
 
     Ok(Json(SuccessResponse { success: true }))
+}
+
+// ──────────────────────────── Tier 1 depth endpoints ───────────────────────
+
+/// Notification types known to the platform (mirrors pyfedi constants.py).
+/// Used for per-type preference lists and unread-by-type counts.
+pub const NOTIFICATION_TYPES: &[i32] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 20, 40, 41,
+];
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NotificationTypeState {
+    pub notif_type: i32,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PreferencesResponse {
+    pub email_notifications: bool,
+    pub types: Vec<NotificationTypeState>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PreferencesUpdateRequest {
+    /// Per-type toggles to apply (missing types are left unchanged).
+    pub types: Vec<NotificationTypeState>,
+    /// Whether the user wants email notifications for unread items.
+    #[serde(default)]
+    pub email_notifications: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GotoResponse {
+    pub url: String,
+    pub notif_type: Option<i32>,
+    pub subtype: Option<i32>,
+    pub targets: Option<JsonValue>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnreadByTypeItem {
+    pub notif_type: i32,
+    pub count: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnreadByTypeResponse {
+    pub unread: Vec<UnreadByTypeItem>,
+    pub total: i64,
+}
+
+/// DELETE /api/notifications/{id} — Delete a single notification.
+///
+/// Only the owning user may delete their own notification.
+pub async fn delete_notification(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+    Path(notif_id): Path<i64>,
+) -> AppResult<Json<SuccessResponse>> {
+    let result = sqlx::query(
+        "DELETE FROM notification WHERE id = $1 AND user_id = $2",
+    )
+    .bind(notif_id)
+    .bind(auth.user_id)
+    .execute(&pool)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound(
+            "Notification not found or not owned by you".into(),
+        ));
+    }
+
+    Ok(Json(SuccessResponse { success: true }))
+}
+
+/// GET /api/notifications/{id}/goto — Fetch the target of a notification and
+/// mark it as read (mirrors pyfedi `/notification/<id>/goto`).
+///
+/// Returns the target URL plus type/subtype/targets metadata so the client can
+/// navigate to the referenced content.
+pub async fn goto_notification(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+    Path(notif_id): Path<i64>,
+) -> AppResult<Json<GotoResponse>> {
+    let row: Option<(
+        String,
+        Option<i32>,
+        Option<i32>,
+        Option<JsonValue>,
+        bool,
+    )> = sqlx::query_as(
+        r#"
+        SELECT COALESCE(url, ''), notif_type, subtype, targets, read
+        FROM notification
+        WHERE id = $1 AND user_id = $2
+        "#,
+    )
+    .bind(notif_id)
+    .bind(auth.user_id)
+    .fetch_optional(&pool)
+    .await?;
+
+    let (url, notif_type, subtype, targets, was_read) = row.ok_or_else(|| {
+        AppError::NotFound("Notification not found or not owned by you".into())
+    })?;
+
+    if !was_read {
+        sqlx::query("UPDATE notification SET read = TRUE WHERE id = $1")
+            .bind(notif_id)
+            .execute(&pool)
+            .await?;
+    }
+
+    Ok(Json(GotoResponse {
+        url,
+        notif_type,
+        subtype,
+        targets,
+    }))
+}
+
+/// GET /api/notifications/preferences — Return per-type notification
+/// preferences plus the email-notifications flag.
+///
+/// A type is "enabled" when a global `notification_subscription` row exists
+/// for that type (community_id/post_id/topic_id/feed_id all NULL). The
+/// email flag is stored on the user record (`email_unread`).
+pub async fn get_preferences(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+) -> AppResult<Json<PreferencesResponse>> {
+    let enabled: Vec<i32> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT notif_type
+        FROM notification_subscription
+        WHERE user_id = $1
+          AND notif_type IS NOT NULL
+          AND community_id IS NULL
+          AND post_id IS NULL
+          AND topic_id IS NULL
+          AND feed_id IS NULL
+        "#,
+    )
+    .bind(auth.user_id)
+    .fetch_all(&pool)
+    .await?;
+
+    let email_notifications: bool = sqlx::query_scalar(
+        "SELECT COALESCE(email_unread, FALSE) FROM \"user\" WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let types = NOTIFICATION_TYPES
+        .iter()
+        .map(|t| NotificationTypeState {
+            notif_type: *t,
+            enabled: enabled.contains(t),
+        })
+        .collect();
+
+    Ok(Json(PreferencesResponse {
+        email_notifications,
+        types,
+    }))
+}
+
+/// PUT /api/notifications/preferences — Update per-type notification
+/// preferences and optionally the email-notifications flag.
+///
+/// Body: { "types": [{ "notif_type": 7, "enabled": true }, ...], "email_notifications": true }
+/// Missing types are left unchanged.
+pub async fn put_preferences(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+    Json(req): Json<PreferencesUpdateRequest>,
+) -> AppResult<Json<PreferencesResponse>> {
+    for state in &req.types {
+        if !NOTIFICATION_TYPES.contains(&state.notif_type) {
+            return Err(AppError::Validation(format!(
+                "Unknown notification type {}",
+                state.notif_type
+            )));
+        }
+        if state.enabled {
+            sqlx::query(
+                r#"
+                INSERT INTO notification_subscription (user_id, notif_type)
+                VALUES ($1, $2)
+                ON CONFLICT DO NOTHING
+                "#,
+            )
+            .bind(auth.user_id)
+            .bind(state.notif_type)
+            .execute(&pool)
+            .await?;
+        } else {
+            sqlx::query(
+                r#"
+                DELETE FROM notification_subscription
+                WHERE user_id = $1
+                  AND notif_type = $2
+                  AND community_id IS NULL
+                  AND post_id IS NULL
+                  AND topic_id IS NULL
+                  AND feed_id IS NULL
+                "#,
+            )
+            .bind(auth.user_id)
+            .bind(state.notif_type)
+            .execute(&pool)
+            .await?;
+        }
+    }
+
+    if let Some(email) = req.email_notifications {
+        sqlx::query("UPDATE \"user\" SET email_unread = $1 WHERE id = $2")
+            .bind(email)
+            .bind(auth.user_id)
+            .execute(&pool)
+            .await?;
+    }
+
+    get_preferences(auth, State(pool)).await
+}
+
+/// GET /api/notifications/unread-by-type — Count of unread notifications
+/// grouped by notification type, plus the total.
+pub async fn unread_by_type(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+) -> AppResult<Json<UnreadByTypeResponse>> {
+    let rows: Vec<(Option<i32>, i64)> = sqlx::query_as(
+        r#"
+        SELECT notif_type, COUNT(*)
+        FROM notification
+        WHERE user_id = $1 AND read = FALSE
+        GROUP BY notif_type
+        "#,
+    )
+    .bind(auth.user_id)
+    .fetch_all(&pool)
+    .await?;
+
+    let total: i64 = rows.iter().map(|(_, c)| c).sum();
+
+    let unread = rows
+        .into_iter()
+        .filter_map(|(t, c)| t.map(|notif_type| UnreadByTypeItem { notif_type, count: c }))
+        .collect();
+
+    Ok(Json(UnreadByTypeResponse { unread, total }))
+}
+
+/// Assemble the notification routes. Call from main.rs with
+/// `api_routes.merge(notification::router().with_state(pool.clone()))`.
+pub fn router() -> Router<PgPool> {
+    Router::new()
+        .route("/", get(list_notifications))
+        .route("/{id}/read", axum::routing::post(mark_read))
+        .route("/read-all", axum::routing::post(mark_all_read))
+        .route("/unread-count", get(unread_count))
+        .route("/unread-by-type", get(unread_by_type))
+        .route("/preferences", get(get_preferences))
+        .route("/preferences", put(put_preferences))
+        .route("/{id}/goto", get(goto_notification))
+        .route("/{id}", delete(delete_notification))
 }
 
 // ────────────────────────────── Tests ──────────────────────────────────────
