@@ -26,6 +26,7 @@ mod favorite;
 mod feed;
 mod hashtag;
 mod instance;
+mod lemmy_compat;
 mod media;
 mod modlog;
 mod notification;
@@ -298,6 +299,7 @@ async fn main() {
     // ── Assemble full app ────────────────────────────────────────
     let app = Router::new()
         .nest("/api", api_routes)
+        .merge(lemmy_compat::router())
         .merge(ap_routes)
         .merge(rss_routes)
         .fallback_service(get(
