@@ -46,6 +46,8 @@ mod domain;
 mod user_settings;
 mod video;
 mod voting;
+mod private_message;
+mod alpha_post_pm;
 
 #[tokio::main]
 async fn main() {
@@ -298,6 +300,10 @@ async fn main() {
         .nest("/feeds", feed::router())
         .nest("/topics", topic::router())
         .nest("/domains", domain::router())
+        .nest(
+            "/alpha",
+            alpha_post_pm::router().nest("/private_message", private_message::router()),
+        )
         .with_state(pool.clone());
 
     // ── Assemble full app ────────────────────────────────────────

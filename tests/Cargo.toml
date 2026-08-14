@@ -5,7 +5,7 @@ edition = "2021"
 description = "Integration tests for FerrisFeed"
 
 [dependencies]
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "multipart"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "macros"] }
@@ -33,6 +33,10 @@ path = "integration/t1_nc_tests.rs"
 [[test]]
 name = "t1_ftd_tests"
 path = "integration/t1_ftd_tests.rs"
+
+[[test]]
+name = "t2_alpha_post_pm_tests"
+path = "integration/t2_alpha_post_pm_tests.rs"
 
 [[test]]
 name = "t2_v3_tests"

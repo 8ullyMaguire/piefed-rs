@@ -970,8 +970,8 @@ async fn user_register(
     let hash = hash_password(&password)?;
     let row = sqlx::query(
         r#"
-        INSERT INTO "user" (user_name, password_hash, email, created, local, banned)
-        VALUES ($1, $2, $3, NOW(), TRUE, FALSE)
+        INSERT INTO "user" (user_name, password_hash, email, created, banned)
+        VALUES ($1, $2, $3, NOW(), FALSE)
         RETURNING id, user_name
         "#,
     )
