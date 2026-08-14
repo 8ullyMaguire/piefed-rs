@@ -41,3 +41,7 @@ path = "integration/t2_v3_tests.rs"
 [[test]]
 name = "t2_alpha_site_comm_tests"
 path = "integration/t2_alpha_site_comm_tests.rs"
+
+[[test]]
+name = "t2_alpha_user_reply_tests"
+path = "integration/t2_alpha_user_reply_tests.rs"
