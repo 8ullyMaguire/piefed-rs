@@ -1,0 +1,277 @@
+# PieFed (pyfedi) → PieFed-RS Parity Matrix
+
+> **Purpose**: First-step survey for the multi-session Python→Rust port effort. Maps what upstream
+> pyfedi (Flask, codeberg.org/rimu/pyfedi) has vs what the Rust/Axum port `piefed-rs` implements,
+> per tagged release milestone.
+>
+> **Generated**: 2026-08-14 · **Survey only** — no source modified.
+>
+> **Sources**:
+> - Upstream: `/path/to/pyfedi` @ `v1.7.8` (74 v1.x tags; junk tags `v1.7.10`/`v1.7.91` ignored)
+> - Port: `/path/to/piefed-rs` (Axum backend `backend/src/*.rs`, 32 files; Leptos CSR skeleton `frontend/`; 81-table schema `migrations/000_clean_schema.sql`)
+
+---
+
+## 0. Executive Summary
+
+| Metric | pyfedi (upstream) | piefed-rs (port) |
+|---|---|---|
+| Web framework | Flask 3 + Jinja templates | Axum 0.8 (API-only; no HTML rendering) |
+| Route modules | 16 blueprint modules + `api/alpha` (131 documented API routes) | 30 backend modules (incl. helpers) |
+| HTTP routes | ~576 route decorators (~486 unique HTML/AP + ~131 API-alpha) | ~125 leaf route registrations (~107 unique paths) |
+| Backend LOC | ~60K (incl. 268 Alembic migrations) | ~13.9K Rust |
+| DB tables | ~89 (across 268 migrations) | 81 (single clean-schema migration) |
+| Frontend | Full server-rendered Jinja UI + themes | Leptos CSR skeleton (67 LOC) + Photon (SvelteKit) reference |
+| Tests | extensive pytest suite | 34 integration tests (backend) |
+
+**Headline gaps**: (1) ActivityPub federation is **stub-only** (actors + webfinger + nodeinfo + echo inbox — no outbox, no federation processing, no send queue); (2) the **entire HTML UI layer** is absent (Rust port is API-only; frontend is a placeholder); (3) **whole feature areas missing**: feeds (RSS ingestion/Fetcher), topics, domains, wiki, filters, bookmarks list, passkeys, OAuth (Google/Mastodon/Discord), email/notifications pipeline, newsletters, NNTP, plugins, LDAP, translation, admin CMS/emoji/blocked-images, moderation detail surfaces; (4) **schema drift** on secondary tables (flair, event, chat, modlog, scheduled_post); (5) **no auth on 39 handlers** that should require it; (6) chat WebSocket is an **echo server**, not real messaging.
+
+---
+
+## 1. Feature-Area Parity Table
+
+Status legend: ✅ implemented · 🟡 partial (subset of upstream behavior) · 🟠 stub (plausible but hollow) · ❌ missing
+
+| # | Feature area | pyfedi module(s) | piefed-rs module(s) | Status | Notes |
+|---|---|---|---|---|---|
+| 1 | Auth (register/login/logout, sessions) | `auth` | `auth.rs`, `auth_middleware.rs` | 🟡 | JWT (24h) instead of Flask sessions; **no logout, no CSRF, no email verification, no onboarding, no rate-limit pages** |
+| 2 | OAuth / external login (Google, Mastodon, Discord) | `auth/oauth_util.py` | — | ❌ | 11 routes in pyfedi; none in port |
+| 3 | Passkeys | `auth/passkeys.py` | — | ❌ | `passkey` table exists in schema but **zero code refs** |
+| 4 | LDAP login | `ldap_utils.py` | — | ❌ | `/test_ldap`, `/test_ldap_login` only in pyfedi |
+| 5 | Communities (CRUD, join/leave, mods, bans, blocks) | `community` | `community.rs`, `community_settings.rs` | ✅ | Covers join/leave/members/mods/ban/unban/block/report/settings. Missing: wiki, invite tokens, rate feature, flairs, membership page, theme toggle, remote fixup |
+| 6 | Community wiki | `community` (wiki routes) | — | ❌ | 9 wiki routes + `community_wiki_page`/`_revision` tables exist in schema but unused |
+| 7 | Community flairs | `community` + `api/alpha` | — (schema table only) | ❌ | `community_flair` schema **diverges** from pyfedi (name/icon/colour vs flair/text_color/background_color/blur_images) |
+| 8 | Posts (CRUD, sort, bookmarks, cross-posts, move) | `post` | `post.rs`, `post_move.rs`, `scheduled_post.rs` | 🟡 | CRUD + lock/feature/pin/hide/bookmark/cross-posts/move/schedule present. Missing: embeds/oembed, ical, AI-check, source view, lazy replies, share-to-Mastodon, reminder, sticky/instance_sticky, post teaser translate |
+| 9 | Comments (CRUD, answers, distinguish, bookmarks) | `post` (comment routes) | `comment.rs` | 🟡 | CRUD + lock/distinguish/mark-answer/bookmark/report. Missing: collapse, inline reply ajax, emoji reactions on comments, source swap, voting-activity, comment reminders |
+| 10 | Voting (posts & comments, emoji votes) | `post` | `voting.rs` | 🟡 | Post/comment vote + vote lists + ranking recalc. Missing: emoji vote paths (`/{vote_direction}/{federate}/{emoji}`), vote quota, federate flag |
+| 11 | Polls | `post` (`poll/*`) | `poll.rs` | ✅ | create/vote/results |
+| 12 | Reactions (emoji) | `post` (`emoji_*`) | `reaction.rs` | 🟡 | react + get; pyfedi ties reactions to post/comment/teaser context with emoji list menus |
+| 13 | Favorites / bookmarks | `user` (`/bookmarks`) | `favorite.rs`, `post.rs` toggle_bookmark | 🟡 | toggle + list favorites; **no bookmarks/comments page, no bookmark lists by type** |
+| 14 | Search | `search`, `api/alpha misc` | `search.rs` | 🟡 | basic search + suggest; no resolve_object, no remote post retrieval, no community-id/sort params honored |
+| 15 | Tags | `tag` | `tag.rs`, `hashtag.rs` | 🟡 | CRUD + posts by tag + trending hashtags; missing tag feeds, tag cloud, banned tags, tag formatting |
+| 16 | Topics | `topic` | — (schema table only) | ❌ | 6 routes; topic table exists but no code |
+| 17 | Feeds (curated RSS ingestion, Fetcher) | `feed` | — (schema tables only) | ❌ | 14 routes; `feed`/`feed_item` tables exist but **no code uses them** |
+| 18 | RSS output | `feed`, `topic`, `tag`, `main` | `rss.rs` | 🟡 | community + user RSS only; no tag/topic/feed RSS, mislabeled content-type |
+| 19 | Domains | `domain` | — (schema table only) | ❌ | 9 routes; `domain`/`domain_block` tables exist but no code |
+| 20 | Instance management / federation lists | `instance`, `admin` | `instance.rs`, `admin.rs` (instances) | 🟡 | list/get/block/unblock/trust; missing instance people/posts pages, offline instance creation, allowlist mode |
+| 21 | Modlog | `main` (`/modlog`) | `modlog.rs` | 🟡 | list + entry; missing admin/community moderation workflows, modlog search suggestions |
+| 22 | Reports & moderation | `admin`, `community`, `post` | `admin.rs` (reports), `community.rs` (report) | 🟡 | admin list/resolve + community report; missing per-module report workflows, escalate/ignore, report pages, report lists per type |
+| 23 | Admin dashboard | `admin` | `admin.rs` | 🟡 | settings/users/ban/role/reports/communities/instances/registration. Missing: topics, CMS pages, emoji admin, blocked images, federation tools (preload/remote-scan/ban-lists), newsletters, permissions, masquerade, activity replay, user edit/resend email, blocked image purge |
+| 24 | User profiles & settings | `user` | `profile.rs`, `user_settings.rs` | 🟡 | profile + settings + avatar/cover + follow/block/report; missing: user notes, filters UI, blocked lists pages, import/export settings, notifications page, read-posts page, hidden posts (table exists, unused), user files (schema table missing), OAuth connect, flair unblock |
+| 25 | Notifications | `user` | `notification.rs` | 🟡 | list/read/unread/all-read/unread-count/preferences; missing: goto/delete single, email notifications, notification state per type |
+| 26 | Scheduled posts | `user` (`/scheduled_posts`) | `scheduled_post.rs` | 🟡 | schedule/list/cancel; missing scheduled post editing UI |
+| 27 | Chat / private messages | `chat` | `chat.rs` | 🟡 | REST conversations + **echo-only WebSocket**; missing: message HTML/encryption/delete/report, ban-from-mod, instance block from chat, blocked/denied pages, refresh-conversation |
+| 28 | Media uploads | `api/alpha upload`, `user` files | `media.rs`, `video.rs` | 🟡 | upload/list/delete + community media + video; missing: user file manager, image delete by id, remote media handling, S3 support |
+| 29 | Events | — (community events) | `event.rs` | 🟡 | event CRUD; missing event attendance/join-mode/fees/tickets (schema drift: 14 event columns missing) |
+| 30 | ActivityPub federation | `activitypub` | `activitypub.rs` | 🟠 | **Stub**: actor + community actor + webfinger + nodeinfo + inbox (echo/limited). **No outbox, no follow/unfollow/accept, no send queue, no signature verification, no AP object rendering (posts/comments), no featured, no moderators/followers collections, no host-meta, no `/api/v3` Lemmy-compat, no bridgy-fed** |
+| 31 | API (Lemmy-compatible `/api/v3` & `/api/v1` Mastodon) | `activitypub`, `api/alpha` | — | ❌ | pyfedi exposes `/api/v1/instance`, `/api/v3/site`, `/api/v3/federated_instances`, `/api/is_ip_banned`, `/api/is_email_banned`; none in port |
+| 32 | API `/api/alpha` (flask-smorest, 131 routes) | `api/alpha` | — (partial: `/api/posts`, `/api/comments`, …) | ❌ | **No port of the documented API surface at all** — port invented its own REST layout instead |
+| 33 | NNTP bridge | `nntp` | — | ❌ | Standalone server (`run_nntp.py`), no HTTP routes |
+| 34 | Email (outbound, verification, newsletters, digests) | `email.py` | — | ❌ | no SMTP, no verify-email tokens, no resend, no newsletter |
+| 35 | Translation / i18n | `translation.py`, `translations/` | `post.rs` translate (stub) | ❌ | LibreTranslate integration missing; `translate_post` returns literal `[Translation to X not implemented]` |
+| 36 | Markdown extras (code highlighting, YouTube embeds, spoilers, image gallery) | `markdown_extras.py` | — | ❌ | |
+| 37 | Plugins (hook system) | `plugins/` | — | ❌ | |
+| 38 | Inoculation (anti-cult links block) | `inoculation.py` | — | ❌ | site setting exists in schema? no code |
+| 39 | Dev tools (`/dev/tools`, perf test) | `dev`, `main` (`/test_*`, `/perf_test`) | — | ❌ | |
+| 40 | Frontend / HTML UI | `templates/` (Jinja, themes) | `frontend/` Leptos CSR skeleton (67 LOC) | ❌ | SPA fallback serves `index.html`; no real UI |
+| 41 | Background jobs (Celery, cron, send queue, maintenance) | `app/shared/tasks`, `send_queue.sh`, `weekly.sh` | — | ❌ | `send_queue`/`cron_job_log` tables exist; no workers |
+| 42 | Rate limiting | `app` (flask-limiter) | — | ❌ | |
+| 43 | Caching (Redis) | `app` (redis cache) | — | ❌ | config has REDIS_URL; no usage |
+| 44 | Security (CSRF, HSTS, security.txt, robots, sitemap) | `main` | — | ❌ | |
+
+---
+
+## 2. Per-Release Feature Introductions (pyfedi v1.0.0 → v1.7.8)
+
+Commit counts per range (from `git log --oneline <a>..<b>`):
+
+| Release | Commits | Notable new features / modules / routes |
+|---|---|---|
+| **v1.1.0** | 884 | OAuth suite (**Google + Mastodon + Discord** login/connect/authorize/callback — 11 routes); plugin hook system (`app/plugins/`); LDAP utils; admin `create_offline_instance`; community owner make/remove; post lazy replies + inline reply AJAX + flair get; comment vote federation; notification read/unread; scheduled posts page; `/health`, `/test_ip`, `/test_ldap`; tag community page; AP `/f/<actor>/<feed_owner>` |
+| **v1.2.0** | 433 | Explore page + menus; `rsl.xml`; content-warning page; instance chooser (admin + auth); **translation.py (LibreTranslate)**; post/comment **translate** routes; post reminders; community ical + `fixup_from_remote`; tag posts page; modlog search suggestions; `/health2`, `/test_ldap_login`, `/test_libretranslate`; AP `/post/<id>/context` |
+| **v1.3.0** | 415 | **markdown_extras.py** (code highlight, spoilers, embeds); shared domain utils; alpha API domain utils; user **files manager** (`/user/files`); user settings **block lists** (user/community/domain/instance); tag cloud; chat conversation leave; protocol handler; post teaser translate; AP permalink route `/c/<name>/p/<id>/<slug>` |
+| **v1.4.0** | 331 | **Emoji reactions** (post/comment emoji_list/emoji_set, vote+emoji paths); **AI content checking** (check_ai/set_ai); post source view (htmx); community **rate/ratings**; admin **emoji management**; admin **masquerade**; honeypot pages; my-year-in-review; share-to-Mastodon; post hide; comment distinguish (later); AP externalInteraction |
+| **v1.5.0** | 132 | **Post moving** between communities (post_move); post preview; community search suggestions; chat refresh-conversation; bridgy-fed profile covers; post vote history display |
+| **v1.6.0** | 164 | `.well-known/security.txt`; **hidden posts** page (user); **instance_sticky** posts; community **accept_invite** (invite tokens); admin resend_email; auth resend_email route; AP quote_boost_auth; community membership preview |
+| **v1.7.0** | 795 | **Random post pages** (`/r/random`, `/random`, nsfw variants); `/index/feed` + feed types; `/add_post`; **bot challenge** (`/bot_challenge/<uuid>`, user variant); webhook; **NNTP server** (`app/nntp/`, `run_nntp.py`); admin **federation tools** (ban_lists, preload, remote_scan); admin `/perf_test`; dev tools activitypub page; community fave + flip_community_theme_allowed; user follow/unfollow + upvotes page; AP `/c/<actor>/subscribe`; post inline reply cancel; `set_ai`; feed `.rss` path route |
+| **v1.7.8** | 45 | Post **boost** table + feature; **float post ranking** (ranking_scaled); user_follow PK migration; **block community flair** (deletion); community membership page; community edit page; user flair unblock; OpenDyslexic font + dyslexic CSS; posting-pattern chart; private-community follower fixes |
+
+**Junk tags to ignore**: `v1.7.10`, `v1.7.91` (non-release).
+
+---
+
+## 3. Route-by-Route Gap List (pyfedi routes absent from piefed-rs)
+
+> Port is **API-only** (no HTML routes); every pyfedi HTML route below is missing by design. This table
+> lists the *significant* gaps, grouped by module. **~576 pyfedi route decorators vs ~125 port routes**.
+
+### 3.1 `auth` (24 routes; port has register/login/me only)
+- `GET /login`, `/logout` (HTML) — port has POST `/api/auth/login`, no logout
+- `GET /register` (HTML) — port has POST `/api/auth/register`
+- `GET /please_wait`, `/not_trustworthy`, `/check_email`, `/resend_email`, `/reset_password_request`, `/reset_password/<token>`, `/verify_email/<token>`, `/validation_required`, `/permission_denied`
+- **All 11 OAuth routes**: google_login/connect/authorize/connect_callback, mastodon_*, discord_*
+
+### 3.2 `activitypub` (44 routes; port has 6)
+- `GET /.well-known/host-meta`
+- `GET /nodeinfo/2.0`, `/nodeinfo/2.0.json`, `/nodeinfo/2.1.json` (port only has `/nodeinfo/2.1`)
+- `GET /api/v1/instance`, `/api/v1/instance/domain_blocks`, `/api/v3/site`, `/api/v3/federated_instances`
+- `POST /api/is_ip_banned`, `/api/is_email_banned`
+- `GET /u/<actor>/outbox`, `/c/<actor>/outbox`, `/c/<actor>/featured`, `/c/<actor>/moderators`, `/c/<actor>/followers`, `/u/<actor>/followers`, `/f/<actor>/outbox`, `/f/<actor>/following`, `/f/<actor>/moderators`, `/f/<actor>/followers`
+- `POST /site_inbox`, `/u/<actor>/inbox`, `/c/<actor>/inbox`, `/f/<actor>/inbox`
+- `GET /post/<id>`, `/post/<id>/replies`, `/post/<id>/context`, `/c/<name>/p/<id>/<slug>`, `/comment/<id>` (AP object views)
+- `GET /activities/<type>/<id>`, `/activity_result/<id>`, `/activitypub/externalInteraction`, `/quote_boost_auth`, `/testredis`
+
+### 3.3 `community` (58 routes; port has ~16)
+- Community **wiki**: `/moderate/wiki`, `/moderate/wiki/add`, `/wiki/<slug>`, `/wiki/<slug>/<rev>`, `/wiki/<slug>/<rev>/revert`, `/moderate/wiki/<page>/edit`, `/moderate/wiki/<page>/revisions`, `/moderate/wiki/<page>/delete` (8 routes)
+- **Rate/ratings**: `/c/<actor>/rate`, `/c/<actor>/ratings`, `/community/rate_moderation_denied`
+- **Invites**: `/<actor>/invite`, `/<actor>/accept_invite/<token>`
+- Moderation: `/<actor>/moderate`, `/moderate/subscribers`, `/moderate/comments`, `/moderate/modlog`, `/moderate_report/<id>/escalate|resolve|ignore`, `/moderate/flair`, `/my_flair`
+- Flairs: `/community/<id>/flair/<flair_id>`, `/community/<id>/flair/<flair_id>/delete`
+- Misc: `/add_local`, `/add_remote`, `/search-names`, `/<actor>/feed`, `/<actor>/ical`, `/<actor>/subscribe|unsubscribe`, `/join_then_add`, `/submit`, `/submit/<type>`, `/edit`, `/delete`, `/moderators`, `/moderators/add|remove|find`, `/make_owner|remove_owner`, `/block`, `/ban_user_community|unban_user_community`, `/kick_user_community`, `/flip_community_theme_allowed`, `/notification`, `/fave`, `/<actor>/move`, `/leave_all`, `/lookup/<community>/<domain>`, `/check_url_already_posted`, `/community_changed`, `/membership`, `/get_sidebar/<id>`, `/c/<actor>/fixup_from_remote`
+
+### 3.4 `post` (77 routes; port has ~16)
+- **Embeds/oembed**: `/post/<id>/embed`, `/embed_code`, `/oembed`
+- **Lazy replies**: `/post/<id>/lazy_replies/<nonce>`, `/comment/<id>/cancel_inline`, `/reply_inline/<nonce>`
+- **Vote+emoji**: `/<vote_direction>/<federate>`, `/<vote_direction>/<federate>/<emoji>`, `/comment/<id>/<vote_direction>/<federate>`, `/emoji_list`, `/emoji_set`
+- **Source view**: `/post/<id>/source/<state>`, `/comment/<id>/source/<state>`
+- **AI check**: `/check_ai`, `/set_ai`, `/post_reply/<id>/check_ai`, `/choose_answer|unchoose_answer`
+- **Reminders**: `/post/<id>/reminder`, `/post_reply/<id>/reminder`
+- **Sticky**: `/post/<id>/sticky/<mode>`, `/instance_sticky/<mode>`
+- **Translate**: `/post_teaser/<id>/translate`, `/post_reply/<id>/translate` (port translate is a stub)
+- **Misc**: options_menu (3 variants), edit/delete/restore/purge pages, report page, block_user/domain/community/instance, mea_culpa, move page, search_community_suggestions, notification toggle, cross_posts, block_image(+purge), voting_activity, fixup_from_remote, cross-post, post_preview, ical, share_mastodon, find_voters, check_url_already_posted
+
+### 3.5 `user` (58 routes; port has ~14)
+- **Bookmarks pages**: `/bookmarks`, `/bookmarks/comments`
+- **Notifications UI**: `/notifications`, `/notification/<id>/goto|delete|read|unread`, `/notifications/all_read`
+- **Filters**: `/user/settings/filters`, `/filters/add`, `/filters/<id>/edit`, `/filters/<id>/delete`
+- **Block lists**: `/user/settings/block/user|community|domain|instance`
+- **Files manager**: `/user/files`, `/user/files/delete/<id>`, `/user/files/upload`
+- **Settings**: `/user/settings`, `/user/settings/import_export`, `/user/connect_oauth`, `/user/remove_avatar`, `/user/remove_cover`
+- **Pages**: `/people`, `/user/<id>`, `/u/<actor>/profile`, `/u/<actor>/upvotes`, `/u/<actor>/ban`, `/u/<actor>/report`, `/u/<actor>/delete`, `/delete_account`, `/u/<actor>/fediverse_redirect`, `/u/<actor>/note`, `/user/<id>/preview`, `/u/<actor>/myfeeds`, `/u/<actor>/feeds`, `/u/<actor>/feed`, `/hidden_posts` (table unused in port), `/scheduled_posts` (API-only in port), `/read-posts`, `/read-posts/<sort>`, `/read-posts/delete`, `/alerts`, `/alerts/<type>/<filter>`, `/user/lookup/<person>/<domain>`, `/user/community/<id>/unblock`, `/user/flair/<id>/unblock`, `/user/newsletter/<id>/<token>/unsubscribe`, `/user/email_notifs/<id>/<token>/unsubscribe`, `/u/<actor>/bot_challenge`
+
+### 3.6 `admin` (51 routes; port has ~14)
+- **Topics**: `/topics`, `/topic/add`, `/topic/<id>/edit`, `/topic/<id>/delete`
+- **CMS pages**: `/pages`, `/pages/add`, `/pages/<id>/edit`, `/pages/<id>/delete`
+- **Emoji admin**: `/emoji`, `/emoji/add`, `/emoji/<id>/edit`, `/emoji/<id>/delete`
+- **Blocked images**: `/blocked_images`, `/blocked_image/<id>/edit`, `/blocked_image/add`, `/block_image_purge_posts`, `/blocked_image/<id>/delete`
+- **Federation tools**: `/federation`, `/federation/preload`, `/federation/remote_scan`, `/federation/ban_lists`
+- **Activities**: `/activities`, `/activity_json/<id>`, `/activity_json/<id>/replay`
+- **Users**: `/users`, `/users/add`, `/user/<id>/edit`, `/user/<id>/delete`, `/user/<id>/resend_email`, `/masquerade/<id>`, `/approve_registrations`, `/approve_registrations/<id>/approve|deny`
+- **Content/moderation**: `/content`, `/reports`, `/newsletter`, `/permissions`, `/site`, `/misc`, `/instance_chooser`, `/communities`, `/communities/no-topic`, `/communities/low-quality`, `/community/<id>/edit`, `/community/<id>/delete`, `/community/<id>/move/<new_owner>`, `/instance/<id>/edit`, `/instance/create_offline`, `/instances`, `/perf_test`
+
+### 3.7 `feed` (14 routes — **entire module missing**)
+- `/feed/new`, `/feed/add_remote`, `/feed/<id>/edit|delete|copy|notification`, `/feed/add_community`, `/feed/list`, `/f/<actor>`, `/f/<feed_name>/submit`, `/feed/<actor>/subscribe|unsubscribe`, `/feed/lookup/<feedname>/<domain>`, `/f/<path:feed_path>.rss`
+
+### 3.8 `domain` (9 routes — **entire module missing**)
+- `/d/<domain_id>`, `/d/<domain_id>/feed`, `/domains`, `/domains/banned`, `/domains/unban_all`, `/d/<id>/block|unblock|ban|unban`
+
+### 3.9 `topic` (6 routes — **entire module missing**)
+- `/topic/<path:topic_path>`, `/topic/<path:topic_path>.rss`, `/topic/<topic_name>/submit`, `/topic/<id>/notification`, `/topics/new`, `/topic/suggestion-denied`
+
+### 3.10 `tag` (8 routes; port has 3)
+- `/tag/<tag>`, `/tag/<tag>/feed`, `/tags`, `/tags/banned`, `/tag/<tag>/ban`, `/tag/<tag>/unban`, `/tags/cloud/<type>/<category_id>` (port has `/tags/{name}/posts` only)
+
+### 3.11 `search` (2 routes; port has 2)
+- `GET /retrieve_remote_post` missing (port has `/search` + `/suggest`)
+
+### 3.12 `instance` (6 routes; port has 5)
+- `/instance/<domain>/people`, `/instance/<domain>/posts` (HTML browse) missing
+
+### 3.13 `main` (56 routes; port has ~4)
+- **Home**: `/home`, `/home/<sort>`, `/home/<sort>/<view_filter>`, `/topics`, `/add_post`, `/communities`, `/modlog`, `/about`, `/privacy`, `/keyboard_shortcuts`, `/communities_menu`, `/explore_menu`, `/topics_menu`, `/feeds_menu`, `/share`, `/protocol_handler`, `/feeds`, `/explore`, `/r/random`, `/random`, `/r/randnsfw`, `/randomnsfw`, `/content_warning`, `/anoobis`, `/bot_challenge/<uuid>`, `/my-year-in-review/<year>`, `/index/feed`, `/index/feed/<feed_type>`, `/find_voters`, `/actor`
+- **Dev/test**: `/test`, `/test_email`, `/test_redis`, `/test_ip`, `/test_s3`, `/test_hashing`, `/test_ldap`, `/test_ldap_login`, `/test_libretranslate`, `/honey`, `/honey/<whatever>`, `/replay_inbox`
+- **Well-known**: `/robots.txt`, `/.well-known/security.txt`, `/sitemap.xml`, `/rsl.xml`, `/service_worker.js`, `/manifest.json`, `/static/manifest.json`
+- `/webhook` (port has `/api/health` only)
+
+### 3.14 `chat` (13 routes; port has 6)
+- `/chat`, `/chat/<id>`, `/chat/<to>/new`, `/chat/denied`, `/chat/blocked`, `/chat/empty`, `/chat/ban_from_mod/<user>/<community>`, `/chat/<id>/options`, `/chat/<id>/delete`, `/chat/<instance>/block_instance`, `/chat/<id>/report`, `/chat/refresh-conversation/<id>` — port has REST conversations + echo WS only
+
+### 3.15 `dev` (2 routes — **entire module missing**)
+- `/dev/tools`, `/dev/tools/activitypub`
+
+### 3.16 `api/alpha` (131 documented routes — **entire API surface missing**)
+Site (5), Misc (search/resolve/suggest/modlog), Community (follow/leave_all/block/mod/ban/flair…), Feed (2), Topic (list), User (20: me/unread/replies/mentions/media/block/notifications/verify_credentials/ban/unban/totp/export/import/list_logins…), Comment (16), Post (22), PrivateMessage (13), Upload (3), Image delete, Admin (registration apps, purge person/community/post/comment), Custom emoji (3), Alpha user (register/captcha/password reset/totp/delete_account…) — **no `/api/alpha` prefix in port at all**; port exposes a parallel, differently-shaped REST API.
+
+---
+
+## 4. piefed-rs Module Classification (stub vs real)
+
+Method: handler-body size, SQL-query density, TODO markers, route registration.
+
+| Module | LOC | Handlers | SQL qry | Verdict | Notes |
+|---|---|---|---|---|---|
+| `community.rs` | 1317 | 14 | 48 | ✅ implemented | richest module; join/leave/mods/bans/blocks/settings |
+| `profile.rs` | 1382 | 12 | 31 | ✅ implemented | profile + settings + follow/block + avatar/cover |
+| `comment.rs` | 1098 | 9 | 33 | ✅ implemented | CRUD + lock/distinguish/answer/bookmark/report |
+| `admin.rs` | 1125 | 14 | 24 | ✅ implemented | settings/users/roles/reports/instances/registration |
+| `post.rs` | 886 | 12 | 22 | 🟡 partial | translate = stub (`[Translation ... not implemented]`); get_post is 70-char passthrough; no sort variants beyond hot/new/top |
+| `instance.rs` | 615 | 8 | 19 | ✅ implemented | |
+| `activitypub.rs` | 609 | 6 | 9 | 🟠 **stub** | README-confirmed: actors + webfinger + nodeinfo + inbox; no outbox/send/signatures/objects |
+| `voting.rs` | 531 | 4 | 20 | ✅ implemented | vote + recalc ranking |
+| `media.rs` | 568 | 4 | 9 | 🟡 partial | no S3, no delete-by-id route, no image processing |
+| `search.rs` | 364 | 2 | 11 | 🟡 partial | params `_community_id`/`_sort` unused |
+| `rss.rs` | 343 | 2 | 4 | 🟡 partial | wrong content-type; only community/user |
+| `event.rs` | 289 | 2 | 10 | 🟡 partial | schema drift (14 missing columns) |
+| `chat.rs` | 637 | 6 | 21 | 🟡 partial | **WS is an echo server**; REST OK |
+| `auth.rs` | 181 | 3 | 3 | 🟡 partial | register/login/me only; no logout/password reset/email |
+| `auth_middleware.rs` | 115 | 0 | 0 | ✅ | JWT verify; **39 handlers lack auth extractor** |
+| `post_move.rs`, `reaction.rs`, `poll.rs`, `tag.rs`, `hashtag.rs`, `favorite.rs`, `scheduled_post.rs`, `modlog.rs`, `notification.rs`, `user_settings.rs`, `community_settings.rs`, `video.rs` | 145–372 | 1–5 | 2–13 | ✅ implemented (smaller scope) | each covers its pyfedi counterpart's *core* ops |
+| `config.rs`, `error.rs`, `db/*`, `lib.rs` | — | — | — | ✅ infra | |
+
+**Auth coverage**: 89 of 128 handlers take `AuthUser`/`OptionalAuthUser`; 39 don't (public reads, but also `create_post`, `edit_post`, `delete_post`, `lock_post`, `feature_post`, `pin_post`, `hide_post`, `toggle_bookmark`, `create_comment`, `edit_comment`, `delete_comment`, `mark_answer`, `report_comment`, `join`-family, `schedule`, `move_post`, `upload_avatar`…). No role-based checks in instance/modlog handlers.
+
+---
+
+## 5. Schema Parity (81-table migration vs pyfedi)
+
+Core tables match pyfedi column-for-column: `user` (95/95), `post` (56/56), `post_reply` (43/43), `community` (68/68), `instance` (23/23), `feed` (38/38), `report` (16/16), `notification` (10/10), `poll` (5/5), `community_ban`, `post_bookmark`, `emoji`.
+
+**Missing tables (pyfedi has, port doesn't)**: `allowed_instances`, `banned_instances`, `community_favorite` (port uses `community_favourite`), `defederation_subscription`, `event_user`, `feed_member`, `filter_keyword`, `post_language`, `rating`, `user_file` (10 tables)
+
+**Schema drift (columns wrong/missing)**:
+- `community_flair`: port `name/icon/colour` vs pyfedi `flair/text_color/background_color/blur_images` — **incompatible**
+- `event`: 14 columns missing (anonymous_participation, buy_tickets_link, end, event_fee_*, external_participation_url, full, join_mode, …)
+- `chat_message`: 7 missing (body_html, deleted, edited_at, encrypted, recipient_id, reported, sender_id)
+- `mod_log`: 5 missing (link, link_text, public, reply_id, type)
+- `scheduled_post`: 7 missing (domain_id, from_bot, indexable, licence_id, microblog, nsfl, sticky)
+- `user_follower`: 5 missing (id, is_accepted, is_inward, local_user_id, remote_user_id)
+- `filter`: 7 missing (expire_after, filter_home/posts/replies, hide_type, keywords, title)
+- `emoji`: 4 missing (aliases, instance_id, token, url)
+- `domain`: 6 missing (banned, notify_admins, notify_mods, post_count, post_warning, warning_type)
+- `topic`: 5 missing (countries, machine_name, num_communities, parent_id, show_posts_in_children)
+
+**Present-but-unused tables** (in schema, zero backend refs — 39 tables): activity_batch, activity_log, archived_post_reply, blocked_image, bot_challenge, cms_page, community_favourite, community_flair*, community_invitation, community_join_request, community_language, community_theme_allowed, community_wiki_page(+revision), cron_job_log, domain_block, feed_item, feed_join_request, filter, instance_ban, instance_chooser, interest, ip_ban, language, licence, passkey, post_boost, post_file, post_flair, read_posts, reminder, revoked_token, role_permission, send_queue, user_extra_field, user_flair, user_follow_request, user_note
+
+---
+
+## 6. Prioritized Implementation Order (max parity per effort)
+
+**Tier 0 — Federation core (the product doesn't federate without it)**
+1. **ActivityPub outbox + object rendering** (posts/comments/collections) — pyfedi `activitypub/routes.py` actor/outbox/context/replies logic; port already has actor/webfinger/nodeinfo skeleton.
+2. **Inbox processing + send queue** (create/update/delete activities, Follow/Accept, signature verification via `activitypub/signature.py`) — send_queue table already exists.
+3. **AP actors for feeds/communities** (`/f/<actor>` actor + outbox) and host-meta.
+
+**Tier 1 — Horizontal features with existing schema (tables already there, just wire them)**
+4. **Auth hardening**: auth extractor on the 39 unprotected handlers; add logout/revocation (revoked_token table), email verification, password reset, onboarding.
+5. **Feeds (RSS ingestion)**: `feed.rs` — pyfedi `feed/` routes; feed/feed_item/feed_join_request tables exist.
+6. **Topics**: `topic.rs` — topic table exists; 6 routes; fixes community topic_id FK usage.
+7. **Domains**: `domain.rs` — domain/domain_block tables exist; 9 routes.
+8. **Notifications pipeline**: goto/delete + per-type state + email notifications (notification_subscription table exists).
+9. **Bookmarks/favorites pages**: wire favorite.rs + post_bookmark into list endpoints.
+10. **Chat**: replace echo WS with conversation-scoped broadcast + persistence (chat_message table exists); add delete/report/leave.
+
+**Tier 2 — API surface parity (Lemmy-compat matters for app ecosystem)**
+11. **`/api/v3` Lemmy-compatible endpoints** (site, federated_instances, modlog, community/post/comment/user actions) — pyfedi `activitypub` + `api/alpha` shapes.
+12. **`/api/alpha` documented API** (131 routes) — largest single surface; high value for third-party clients.
+
+**Tier 3 — Admin & moderation depth**
+13. Admin: topics, CMS pages, emoji, blocked images, federation tools (preload/remote-scan/ban-lists), activities replay, masquerade, user edit/resend-email.
+14. Moderation workflows: report escalate/ignore/resolve per module, community mod queues, modlog search.
+15. Community wiki (schema exists) + flairs (fix schema drift first).
+
+**Tier 4 — Long tail**
+16. Post depth: embeds/oembed, source view, reminders, ical, share-to-Mastodon, AI-check, lazy replies, sticky, teaser translate.
+17. Events completion (schema drift fix + attendance), user files manager (user_file table), filters (filter table), passkeys, OAuth (Google/Mastodon/Discord), LDAP, NNTP bridge, plugins, inoculation, markdown extras (needs a Markdown engine w/ pygments-style highlighting), i18n/translation (LibreTranslate client), email/outbound pipeline (SMTP), rate limiting, Redis caching, background jobs (Celery equivalents).
+
+**Tier 5 — Frontend**
+18. Real Leptos CSR UI (or integrate Photon SvelteKit) covering the API surface; themes; i18n UI.
