@@ -1,55 +1,85 @@
-# FerrisFeed
+# piefed-rs
 
-**Enhanced** Rust port of [PieFed](https://codeberg.org/rimu/pyfedi), with extra features beyond the upstream baseline.
+A **faithful Rust port of [PieFed](https://codeberg.org/rimu/pyfedi)** — the
+federated link-aggregation / forum platform — aiming at behaviour-for-behaviour
+parity with upstream, with **no enhancements of its own**.
 
-> **Pure port at [piefed-rs](https://git.polarisocial.xyz/hirrolot/piefed-rs)** — a faithful mirror of PieFed's functionality with no enhancements. Tagged `v0.1.0`–`v1.7`. Check it out if you want the unmodified port.
+Backend: Rust (Axum 0.8) + PostgreSQL (SQLx 0.8, migrations embedded).
+Frontend: Leptos 0.8 (skeleton) + [Photon](https://github.com/Xyphyn/photon) (SvelteKit).
 
-A federated social media platform backend built with Rust (Axum) + PostgreSQL.
-Frontend: [Photon](https://github.com/Xyphyn/photon) (SvelteKit).
+> Looking for the enhanced fork? It lives in a **separate repository**,
+> **[FerrisFeed](https://git.polarisocial.xyz/hirrolot19/FerrisFeed)**, which is
+> built on this port and adds features on top of it. This repository is the
+> baseline that fork is diffed against — keep it clean.
+>
+> This file previously contained *FerrisFeed's* README (H1 "FerrisFeed", its tag
+> namespace, its feature list), which is why this repository and the fork were
+> described identically wherever descriptions are generated from READMEs.
 
-## Tag Namespace
+## Scope
 
-- **`v*`** (e.g. `v2.0.0`) — FerrisFeed enhanced releases
-- **`piefed-v*`** — reserved for the pure port at piefed-rs
+The port's job is to track upstream. When upstream releases a tag, the port
+advances **tag by tag**, and nothing is marked done until the previous tag is
+complete and verified.
 
-## Quick Start
+Parity is measured **per behaviour, not per route**: a release can add a dozen
+migrations and change helper code by hundreds of lines while adding zero
+endpoints. Do not use the route count as a progress metric.
 
-```bash
-# Build and run
-DATABASE_URL="postgres://postgres@localhost/ferrisfeed" cargo run -p ferrisfeed-backend
+Current upstream target: `codeberg.org/rimu/pyfedi`, `main`. The diff notes and
+the gate list (G0–G10, T0+) live in the vault project folder
+(`~/secondbrain/10-Projects/piefed-rs/`).
 
-# Test
-cargo test -p ferrisfeed-tests
+## Tag namespace
+
+- **`v*`** (e.g. `v1.7`) — this port's parity tags, tracking an upstream release.
+
+## Layout
+
+```
+backend/          Rust backend (binary: ferrisfeed-backend)
+frontend/         Leptos CSR frontend (served from frontend/dist)
+migrations/       SQLx migrations, ordered; embedded at compile time
+tests/            Integration tests (see tests/Cargo.toml for the targets)
+docs/             PARITY_MATRIX.md, CONTEXT.md, ARCHITECTURE.md, ...
 ```
 
-## Features
+Note the binary keeps the name `ferrisfeed-backend` for now; renaming it is a
+deployment change, not a port change.
 
-- User auth with argon2 password hashing
-- Communities, posts, comments with voting
-- Emoji reactions, polls, hashtags
-- Search, tags, events, modlog
-- Media & video uploads
-- Real-time chat (WebSocket)
-- ActivityPub stubs (WebFinger, AP actors)
-- RSS feeds
-- Scheduled posts, favorites
-- User profiles with pronouns & following
+## Running
 
-## Tech Stack
+```sh
+CARGO_TARGET_DIR=~/.cache/cargo-target cargo build -p ferrisfeed-backend
+DATABASE_URL="postgres://piefed@127.0.0.1:5455/piefed" \
+  JWT_SECRET=dev-secret-change-me PORT=8099 \
+  ~/.cache/cargo-target/debug/ferrisfeed-backend
+```
 
-| Layer | Technology |
-|-------|-----------|
-| Framework | Axum 0.8 |
-| Database | PostgreSQL + SQLx 0.8 |
-| Auth | argon2 |
-| Sessions | tower-sessions |
-| Frontend | Leptos 0.8 (skeleton) + Photon (SvelteKit) |
+Migrations run on startup. **`PORT` defaults to 8006**, which is held by an
+unrelated service on the build host, so pass an explicit `PORT` — the binary now
+says so and exits 1 rather than panicking.
 
-For full documentation, see [docs/](docs/).
+## Tests
 
-## Deploy
+```sh
+PIEFED_TEST_URL=http://localhost:8099 PORT=8099 \
+  DATABASE_URL="postgres://piefed@127.0.0.1:5455/piefed" JWT_SECRET=dev-secret-change-me \
+  cargo test --workspace --no-fail-fast
+```
 
-See [DEPLOY.md](docs/DEPLOY.md) for Orange Pi deployment instructions.
+`--no-fail-fast` is required: without it cargo stops at the first failing target
+and the remaining targets never run, so a run with one failure looks like a clean
+pass.
+
+Two things that bite:
+
+- **Adding a migration does not trigger a rebuild.** `sqlx::migrate!` embeds the
+  directory at compile time and cargo does not track it — `touch
+  backend/src/main.rs` before rebuilding, or the new migration silently never
+  applies.
+- **Nullable columns must decode into `Option<T>`** (or the query must
+  `COALESCE`). A non-`Option` decode of a NULL column is a latent 500.
 
 ## License
 
