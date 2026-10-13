@@ -173,6 +173,34 @@ mod tests {
     }
 
     #[test]
+    fn indented_code_blocks_render_natively() {
+        // Upstream needs `handle_indented_codeblocks` (app/utils.py:912) because
+        // markdown2 mangles indented blocks and lets footnote definitions
+        // collide with them -- the function pre-converts them to raw HTML so
+        // markdown2 leaves them alone. CommonMark *defines* indented code
+        // blocks, so porting the workaround would convert them twice. These two
+        // tests are the evidence for leaving it unported.
+        //
+        // The EXACT count is the load-bearing assertion, not `contains`: a
+        // double conversion still `contains("<pre><code>")`, so a contains-check
+        // passes on the very defect these tests exist to rule out. Verified by
+        // mutation (M6) -- with `contains` the mutation survives.
+        let out = to_html("    let x = 1;\n    println!(\"{x}\");");
+        assert_eq!(out.matches("<pre><code>").count(), 1, "double-converted: {out}");
+        assert!(out.contains("let x = 1;"), "{out}");
+    }
+
+    #[test]
+    fn a_footnote_definition_does_not_swallow_an_indented_block() {
+        // The exact collision `handle_indented_codeblocks` exists to work
+        // around: it stashes footnotes first, precisely because they interfere
+        // with indented code blocks. Here the parser keeps both.
+        let out = to_html("text[^1]\n\n[^1]: note\n\n    indented code\n");
+        assert!(out.contains("indented code"), "{out}");
+        assert!(out.contains("footnote"), "{out}");
+    }
+
+    #[test]
     fn does_not_render_checkboxes_the_sanitizer_would_delete() {
         // Upstream enables no task_list extra and allows no `input` tag. A
         // checkbox that survives parsing only to be stripped is worse than one
