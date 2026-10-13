@@ -706,10 +706,11 @@ mod tests {
     #[test]
     fn test_sha256_hex_matches_pyfedi() {
         // SHA-256 of "example.org" — stable digest used for the Mastodon
-        // domain_blocks `digest` field.
+        // domain_blocks `digest` field. Verified: `printf 'example.org' |
+        // sha256sum` → bfabc37432958b063360d3ad6461c9c4735ae7f8edd46592a5e0f01452b2e4b5
         assert_eq!(
             sha256_hex("example.org"),
-            "e5f7e58b2e9b2e3c8c0b1c9e8a3f4d5e6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2"
+            "bfabc37432958b063360d3ad6461c9c4735ae7f8edd46592a5e0f01452b2e4b5"
         );
     }
 

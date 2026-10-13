@@ -10,7 +10,10 @@ use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE_URL: &str = "http://localhost:8006";
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 
 // ══════════════════════════════════════════════════════════════
 // Helper functions
@@ -30,7 +33,7 @@ fn unique(suffix: &str) -> String {
 async fn register_user(client: &reqwest::Client, suffix: &str) -> (String, String) {
     let username = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -55,7 +58,7 @@ async fn register_user(client: &reqwest::Client, suffix: &str) -> (String, Strin
 async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> String {
     let username = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -75,7 +78,7 @@ async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> Strin
 async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, String, String) {
     let username = unique(suffix);
     let reg_resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -92,7 +95,7 @@ async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, Stri
         .to_string();
 
     let login_resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({"username": &username, "password": "pass123456"}))
         .send()
         .await
@@ -114,7 +117,7 @@ async fn create_community_with_token(
 ) -> Value {
     let name = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -137,7 +140,7 @@ async fn create_community_with_token(
 async fn create_community(client: &reqwest::Client) -> Value {
     let name = unique("comm");
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .json(&json!({
             "name": &name,
             "title": "Test Community",
@@ -163,7 +166,7 @@ async fn create_post_with_token(
 ) -> Value {
     let title = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": &title,
@@ -191,7 +194,7 @@ async fn create_comment_with_token(
 ) -> Value {
     let body_text = format!("Comment body {}", suffix);
     let resp = client
-        .post(&format!("{}/api/comments", BASE_URL))
+        .post(&format!("{}/api/comments", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "post_id": post_id,
@@ -238,7 +241,7 @@ fn extract_id(body: &Value, field: &str) -> i64 {
 async fn test_health_endpoint() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/health", BASE_URL))
+        .get(&format!("{}/api/health", base_url()))
         .send()
         .await
         .unwrap();
@@ -258,7 +261,7 @@ async fn test_register_user() {
     let client = reqwest::Client::new();
     let username = unique("regtest");
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -286,7 +289,7 @@ async fn test_login_user() {
     let username = unique("logintest");
     // Register first
     let reg_resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -299,7 +302,7 @@ async fn test_login_user() {
 
     // Login
     let resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({"username": &username, "password": "pass123456"}))
         .send()
         .await
@@ -317,7 +320,7 @@ async fn test_login_wrong_password() {
     let username = unique("wrongpw");
     // Register
     client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -329,7 +332,7 @@ async fn test_login_wrong_password() {
 
     // Attempt login with wrong password
     let resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({"username": &username, "password": "wrongpassword"}))
         .send()
         .await
@@ -341,7 +344,7 @@ async fn test_login_wrong_password() {
 async fn test_me_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/auth/me", BASE_URL))
+        .get(&format!("{}/api/auth/me", base_url()))
         .send()
         .await
         .unwrap();
@@ -353,7 +356,7 @@ async fn test_me_with_valid_token() {
     let client = reqwest::Client::new();
     let (username, _user_id, token) = register_login(&client, "meuser").await;
     let resp = client
-        .get(&format!("{}/api/auth/me", BASE_URL))
+        .get(&format!("{}/api/auth/me", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -377,7 +380,7 @@ async fn test_create_community() {
     let (username, _user_id, token) = register_login(&client, "commcreator").await;
     let name = unique("commcreate");
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -405,7 +408,7 @@ async fn test_list_communities() {
     create_community_with_token(&client, &token, "listcomm").await;
 
     let resp = client
-        .get(&format!("{}/api/communities", BASE_URL))
+        .get(&format!("{}/api/communities", base_url()))
         .send()
         .await
         .unwrap();
@@ -432,7 +435,7 @@ async fn test_get_community_by_name() {
     let comm_name = comm["name"].as_str().unwrap();
 
     let resp = client
-        .get(&format!("{}/api/communities/by-name/{}", BASE_URL, comm_name))
+        .get(&format!("{}/api/communities/by-name/{}", base_url(), comm_name))
         .send()
         .await
         .unwrap();
@@ -455,7 +458,7 @@ async fn test_join_community() {
     let resp = client
         .post(&format!(
             "{}/api/communities/{}/join",
-            BASE_URL, comm_id
+            base_url(), comm_id
         ))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
@@ -479,7 +482,7 @@ async fn test_leave_community() {
     client
         .post(&format!(
             "{}/api/communities/{}/join",
-            BASE_URL, comm_id
+            base_url(), comm_id
         ))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
@@ -490,7 +493,7 @@ async fn test_leave_community() {
     let resp = client
         .post(&format!(
             "{}/api/communities/{}/leave",
-            BASE_URL, comm_id
+            base_url(), comm_id
         ))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
@@ -514,7 +517,7 @@ async fn test_create_post() {
 
     let post_title = unique("PostTitle");
     let resp = client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": &post_title,
@@ -545,7 +548,7 @@ async fn test_list_posts() {
     }
 
     let resp = client
-        .get(&format!("{}/api/posts", BASE_URL))
+        .get(&format!("{}/api/posts", base_url()))
         .send()
         .await
         .unwrap();
@@ -569,7 +572,7 @@ async fn test_get_post() {
     let post_id = extract_id(&post, "id");
 
     let resp = client
-        .get(&format!("{}/api/posts/{}", BASE_URL, post_id))
+        .get(&format!("{}/api/posts/{}", base_url(), post_id))
         .send()
         .await
         .unwrap();
@@ -592,7 +595,7 @@ async fn test_edit_post() {
 
     let new_title = unique("EditedTitle");
     let resp = client
-        .post(&format!("{}/api/posts/{}", BASE_URL, post_id))
+        .post(&format!("{}/api/posts/{}", base_url(), post_id))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": &new_title,
@@ -618,7 +621,7 @@ async fn test_delete_post() {
     let post_id = extract_id(&post, "id");
 
     let resp = client
-        .delete(&format!("{}/api/posts/{}", BASE_URL, post_id))
+        .delete(&format!("{}/api/posts/{}", base_url(), post_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -629,7 +632,7 @@ async fn test_delete_post() {
 
     // Verify the post is no longer visible
     let resp = client
-        .get(&format!("{}/api/posts/{}", BASE_URL, post_id))
+        .get(&format!("{}/api/posts/{}", base_url(), post_id))
         .send()
         .await
         .unwrap();
@@ -652,7 +655,7 @@ async fn test_create_comment() {
 
     let comment_body = unique("Test comment body");
     let resp = client
-        .post(&format!("{}/api/comments", BASE_URL))
+        .post(&format!("{}/api/comments", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "post_id": post_id,
@@ -686,7 +689,7 @@ async fn test_list_comments() {
     let resp = client
         .get(&format!(
             "{}/api/comments?post_id={}",
-            BASE_URL, post_id
+            base_url(), post_id
         ))
         .send()
         .await
@@ -718,7 +721,7 @@ async fn test_edit_comment() {
 
     let new_body = unique("Edited comment body");
     let resp = client
-        .post(&format!("{}/api/comments/{}", BASE_URL, comment_id))
+        .post(&format!("{}/api/comments/{}", base_url(), comment_id))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"body": &new_body}))
         .send()
@@ -743,7 +746,7 @@ async fn test_delete_comment() {
     let comment_id = extract_id(&comment, "id");
 
     let resp = client
-        .delete(&format!("{}/api/comments/{}", BASE_URL, comment_id))
+        .delete(&format!("{}/api/comments/{}", base_url(), comment_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -769,7 +772,7 @@ async fn test_vote_post() {
 
     // Upvote
     let resp = client
-        .post(&format!("{}/api/votes/post", BASE_URL))
+        .post(&format!("{}/api/votes/post", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"post_id": post_id, "value": 1}))
         .send()
@@ -782,7 +785,7 @@ async fn test_vote_post() {
 
     // Upvote again (toggle off)
     let resp = client
-        .post(&format!("{}/api/votes/post", BASE_URL))
+        .post(&format!("{}/api/votes/post", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"post_id": post_id, "value": 1}))
         .send()
@@ -809,7 +812,7 @@ async fn test_vote_comment() {
 
     // Upvote comment
     let resp = client
-        .post(&format!("{}/api/votes/comment", BASE_URL))
+        .post(&format!("{}/api/votes/comment", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"comment_id": comment_id, "value": 1}))
         .send()
@@ -822,7 +825,7 @@ async fn test_vote_comment() {
 
     // Downvote (switch vote)
     let resp = client
-        .post(&format!("{}/api/votes/comment", BASE_URL))
+        .post(&format!("{}/api/votes/comment", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"comment_id": comment_id, "value": -1}))
         .send()
@@ -844,7 +847,7 @@ async fn test_notifications_empty() {
     let (_username, _user_id, token) = register_login(&client, "notifempty").await;
 
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -869,7 +872,7 @@ async fn test_mark_all_read() {
 
     // Mark all as read (even if empty, should succeed)
     let resp = client
-        .post(&format!("{}/api/notifications/read-all", BASE_URL))
+        .post(&format!("{}/api/notifications/read-all", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -880,7 +883,7 @@ async fn test_mark_all_read() {
 
     // Verify unread count is 0
     let resp = client
-        .get(&format!("{}/api/notifications/unread-count", BASE_URL))
+        .get(&format!("{}/api/notifications/unread-count", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -904,7 +907,7 @@ async fn test_search_posts() {
     // Create a post with a unique searchable title
     let unique_title = format!("Rust Programming {}", unique("Guide"));
     client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": &unique_title,
@@ -921,7 +924,7 @@ async fn test_search_posts() {
     let resp = client
         .get(&format!(
             "{}/api/search?q={}",
-            BASE_URL,
+            base_url(),
             "rust"
         ))
         .send()
@@ -965,7 +968,7 @@ async fn test_get_profile() {
     let (username, _user_id, token) = register_login(&client, "profileuser").await;
 
     let resp = client
-        .get(&format!("{}/api/users/{}", BASE_URL, username))
+        .get(&format!("{}/api/users/{}", base_url(), username))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -1001,7 +1004,7 @@ async fn test_follow_user() {
     let resp = client
         .post(&format!(
             "{}/api/users/{}/follow",
-            BASE_URL, b_name
+            base_url(), b_name
         ))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
@@ -1013,7 +1016,7 @@ async fn test_follow_user() {
 
     // Verify the profile shows the follow relationship
     let resp = client
-        .get(&format!("{}/api/users/{}", BASE_URL, b_name))
+        .get(&format!("{}/api/users/{}", base_url(), b_name))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -1034,7 +1037,7 @@ async fn test_admin_settings_require_admin() {
 
     // A regular user should NOT be able to access admin settings
     let resp = client
-        .get(&format!("{}/api/admin/settings", BASE_URL))
+        .get(&format!("{}/api/admin/settings", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -1056,7 +1059,7 @@ async fn test_register_duplicate_username() {
     let name = unique("dupuser");
     // First registration succeeds
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &name,
             "email": format!("{}@test.com", name),
@@ -1069,7 +1072,7 @@ async fn test_register_duplicate_username() {
 
     // Second registration with same username should fail
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &name,
             "email": format!("other@test.com{}", name),
@@ -1086,7 +1089,7 @@ async fn test_register_short_password() {
     let client = reqwest::Client::new();
     let name = unique("shortpw");
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &name,
             "email": format!("{}@test.com", name),
@@ -1102,7 +1105,7 @@ async fn test_register_short_password() {
 async fn test_community_list_has_structured_response() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/communities", BASE_URL))
+        .get(&format!("{}/api/communities", base_url()))
         .send()
         .await
         .unwrap();
@@ -1125,7 +1128,7 @@ async fn test_community_list_has_structured_response() {
 async fn test_post_list_has_paginated_response() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/posts", BASE_URL))
+        .get(&format!("{}/api/posts", base_url()))
         .send()
         .await
         .unwrap();
@@ -1141,7 +1144,7 @@ async fn test_post_list_has_paginated_response() {
 async fn test_notification_list_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .send()
         .await
         .unwrap();
@@ -1155,7 +1158,7 @@ async fn test_follow_user_not_found() {
     let resp = client
         .post(&format!(
             "{}/api/users/{}/follow",
-            BASE_URL, "nonexistent_user_xyz999"
+            base_url(), "nonexistent_user_xyz999"
         ))
         .header("Authorization", format!("Bearer {}", token))
         .send()
@@ -1168,7 +1171,7 @@ async fn test_follow_user_not_found() {
 async fn test_get_nonexistent_post() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/posts/999999999", BASE_URL))
+        .get(&format!("{}/api/posts/999999999", base_url()))
         .send()
         .await
         .unwrap();
@@ -1179,7 +1182,7 @@ async fn test_get_nonexistent_post() {
 async fn test_community_join_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/communities/1/join", BASE_URL))
+        .post(&format!("{}/api/communities/1/join", base_url()))
         .send()
         .await
         .unwrap();
@@ -1208,7 +1211,7 @@ async fn test_full_lifecycle_create_post_comment_vote() {
 
     // 5. Vote on post
     let resp = client
-        .post(&format!("{}/api/votes/post", BASE_URL))
+        .post(&format!("{}/api/votes/post", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"post_id": post_id, "value": 1}))
         .send()
@@ -1220,7 +1223,7 @@ async fn test_full_lifecycle_create_post_comment_vote() {
 
     // 6. Vote on comment
     let resp = client
-        .post(&format!("{}/api/votes/comment", BASE_URL))
+        .post(&format!("{}/api/votes/comment", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"comment_id": comment_id, "value": 1}))
         .send()
@@ -1234,7 +1237,7 @@ async fn test_full_lifecycle_create_post_comment_vote() {
     let resp = client
         .get(&format!(
             "{}/api/comments?post_id={}",
-            BASE_URL, post_id
+            base_url(), post_id
         ))
         .send()
         .await
@@ -1249,7 +1252,7 @@ async fn test_full_lifecycle_create_post_comment_vote() {
 
     // 8. Delete the comment
     let resp = client
-        .delete(&format!("{}/api/comments/{}", BASE_URL, comment_id))
+        .delete(&format!("{}/api/comments/{}", base_url(), comment_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -1258,7 +1261,7 @@ async fn test_full_lifecycle_create_post_comment_vote() {
 
     // 9. Delete the post
     let resp = client
-        .delete(&format!("{}/api/posts/{}", BASE_URL, post_id))
+        .delete(&format!("{}/api/posts/{}", base_url(), post_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await

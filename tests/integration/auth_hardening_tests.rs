@@ -12,7 +12,10 @@ use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE_URL: &str = "http://localhost:8006";
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 
 fn unique(suffix: &str) -> String {
     let ts = SystemTime::now()
@@ -28,7 +31,7 @@ async fn register_user(client: &reqwest::Client, suffix: &str) -> (String, Strin
     let username = unique(suffix);
     let email = format!("{}@test.com", username);
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": &email,
@@ -59,7 +62,7 @@ async fn register_user(client: &reqwest::Client, suffix: &str) -> (String, Strin
 async fn test_create_post_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .json(&json!({
             "title": "No auth post",
             "community_id": 1,
@@ -75,7 +78,7 @@ async fn test_create_post_requires_auth() {
 async fn test_delete_post_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .delete(&format!("{}/api/posts/1", BASE_URL))
+        .delete(&format!("{}/api/posts/1", base_url()))
         .send()
         .await
         .unwrap();
@@ -86,7 +89,7 @@ async fn test_delete_post_requires_auth() {
 async fn test_create_comment_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/comments", BASE_URL))
+        .post(&format!("{}/api/comments", base_url()))
         .json(&json!({
             "post_id": 1,
             "body": "no auth comment"
@@ -101,7 +104,7 @@ async fn test_create_comment_requires_auth() {
 async fn test_join_community_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/communities/1/join", BASE_URL))
+        .post(&format!("{}/api/communities/1/join", base_url()))
         .send()
         .await
         .unwrap();
@@ -114,7 +117,7 @@ async fn test_upload_avatar_requires_auth() {
     // Auth is checked before the multipart body is parsed, so a plain POST
     // (even without a file part) must be rejected with 401.
     let resp = client
-        .post(&format!("{}/api/users/me/avatar", BASE_URL))
+        .post(&format!("{}/api/users/me/avatar", base_url()))
         .header("content-type", "multipart/form-data; boundary=xyz")
         .body("--xyz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\nfake\r\n--xyz--\r\n")
         .send()
@@ -126,7 +129,7 @@ async fn test_upload_avatar_requires_auth() {
 async fn test_bookmark_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/posts/1/bookmark", BASE_URL))
+        .post(&format!("{}/api/posts/1/bookmark", base_url()))
         .send()
         .await
         .unwrap();
@@ -144,7 +147,7 @@ async fn test_logout_revokes_token() {
 
     // Token works before logout
     let resp = client
-        .get(&format!("{}/api/auth/me", BASE_URL))
+        .get(&format!("{}/api/auth/me", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -153,7 +156,7 @@ async fn test_logout_revokes_token() {
 
     // Logout
     let resp = client
-        .post(&format!("{}/api/auth/logout", BASE_URL))
+        .post(&format!("{}/api/auth/logout", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -162,7 +165,7 @@ async fn test_logout_revokes_token() {
 
     // Old token now rejected
     let resp = client
-        .get(&format!("{}/api/auth/me", BASE_URL))
+        .get(&format!("{}/api/auth/me", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -171,7 +174,7 @@ async fn test_logout_revokes_token() {
 
     // A fresh login still works
     let resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({
             "username": &_username,
             "password": "pass123456"
@@ -186,7 +189,7 @@ async fn test_logout_revokes_token() {
 async fn test_logout_requires_auth() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/auth/logout", BASE_URL))
+        .post(&format!("{}/api/auth/logout", base_url()))
         .send()
         .await
         .unwrap();
@@ -204,7 +207,7 @@ async fn test_password_reset_round_trip() {
 
     // Request reset -> get token back (dev port returns it)
     let resp = client
-        .post(&format!("{}/api/auth/reset-password-request", BASE_URL))
+        .post(&format!("{}/api/auth/reset-password-request", base_url()))
         .json(&json!({ "email": &email }))
         .send()
         .await
@@ -218,7 +221,7 @@ async fn test_password_reset_round_trip() {
 
     // Reset with new password
     let resp = client
-        .post(&format!("{}/api/auth/reset-password", BASE_URL))
+        .post(&format!("{}/api/auth/reset-password", base_url()))
         .json(&json!({
             "token": &reset_token,
             "new_password": "newpass98765"
@@ -230,7 +233,7 @@ async fn test_password_reset_round_trip() {
 
     // Login with new password works
     let resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({
             "username": &username,
             "password": "newpass98765"
@@ -242,7 +245,7 @@ async fn test_password_reset_round_trip() {
 
     // Old password no longer works
     let resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({
             "username": &username,
             "password": "pass123456"
@@ -257,7 +260,7 @@ async fn test_password_reset_round_trip() {
 async fn test_password_reset_bad_token() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/auth/reset-password", BASE_URL))
+        .post(&format!("{}/api/auth/reset-password", base_url()))
         .json(&json!({
             "token": "not-a-valid-token",
             "new_password": "newpass98765"
@@ -272,7 +275,7 @@ async fn test_password_reset_bad_token() {
 async fn test_password_reset_unknown_email_no_token() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/auth/reset-password-request", BASE_URL))
+        .post(&format!("{}/api/auth/reset-password-request", base_url()))
         .json(&json!({ "email": "nobody@nowhere.invalid" }))
         .send()
         .await
@@ -296,7 +299,7 @@ async fn test_email_verification_round_trip() {
 
     // Request verification -> get token back
     let resp = client
-        .post(&format!("{}/api/auth/verify-email-request", BASE_URL))
+        .post(&format!("{}/api/auth/verify-email-request", base_url()))
         .json(&json!({ "email": &email }))
         .send()
         .await
@@ -310,7 +313,7 @@ async fn test_email_verification_round_trip() {
 
     // Verify
     let resp = client
-        .post(&format!("{}/api/auth/verify-email", BASE_URL))
+        .post(&format!("{}/api/auth/verify-email", base_url()))
         .json(&json!({ "token": &verify_token }))
         .send()
         .await
@@ -319,7 +322,7 @@ async fn test_email_verification_round_trip() {
 
     // Login still works
     let resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({
             "username": &username,
             "password": "pass123456"
@@ -334,7 +337,7 @@ async fn test_email_verification_round_trip() {
 async fn test_email_verification_bad_token() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/auth/verify-email", BASE_URL))
+        .post(&format!("{}/api/auth/verify-email", base_url()))
         .json(&json!({ "token": "definitely-not-real" }))
         .send()
         .await

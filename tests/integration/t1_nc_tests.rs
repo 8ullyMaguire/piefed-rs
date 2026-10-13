@@ -9,7 +9,10 @@ use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE_URL: &str = "http://localhost:8006";
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 
 // ────────────────────────── Helpers ──────────────────────────
 
@@ -25,7 +28,7 @@ fn unique(suffix: &str) -> String {
 async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, String, String) {
     let username = unique(suffix);
     let reg_resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -43,7 +46,7 @@ async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, Stri
         .to_string();
 
     let login_resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({"username": &username, "password": "pass123456"}))
         .send()
         .await
@@ -73,7 +76,7 @@ fn extract_id(body: &Value, field: &str) -> i64 {
 /// user. (pyfedi uses 6 = NOTIF_FOLLOW; the Rust port's profile.rs uses 7.)
 async fn follow_user(client: &reqwest::Client, token: &str, target_username: &str) {
     let resp = client
-        .post(&format!("{}/api/users/{}/follow", BASE_URL, target_username))
+        .post(&format!("{}/api/users/{}/follow", base_url(), target_username))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -88,7 +91,7 @@ async fn create_conversation(
     body: &str,
 ) -> i64 {
     let resp = client
-        .post(&format!("{}/api/chat/conversations", BASE_URL))
+        .post(&format!("{}/api/chat/conversations", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "recipient_username": recipient_username,
@@ -120,7 +123,7 @@ async fn test_notification_delete_single() {
 
     // Find B's notification
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -132,7 +135,7 @@ async fn test_notification_delete_single() {
     let notif_id = notifications[0]["id"].as_i64().expect("notification id");
     // DELETE the single notification
     let resp = client
-        .delete(&format!("{}/api/notifications/{}", BASE_URL, notif_id))
+        .delete(&format!("{}/api/notifications/{}", base_url(), notif_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -143,7 +146,7 @@ async fn test_notification_delete_single() {
 
     // Now the list should be empty for B
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -153,7 +156,7 @@ async fn test_notification_delete_single() {
 
     // Deleting again should 404
     let resp = client
-        .delete(&format!("{}/api/notifications/{}", BASE_URL, notif_id))
+        .delete(&format!("{}/api/notifications/{}", base_url(), notif_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -172,7 +175,7 @@ async fn test_notification_delete_not_owner() {
     follow_user(&client, &token_b, &_c_name).await;
 
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .header("Authorization", format!("Bearer {}", c_token))
         .send()
         .await
@@ -183,7 +186,7 @@ async fn test_notification_delete_not_owner() {
 
     // A (not the owner) cannot delete C's notification
     let resp = client
-        .delete(&format!("{}/api/notifications/{}", BASE_URL, notif_id))
+        .delete(&format!("{}/api/notifications/{}", base_url(), notif_id))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -201,7 +204,7 @@ async fn test_notification_goto() {
     follow_user(&client, &token_a, &b_name).await;
 
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -214,7 +217,7 @@ async fn test_notification_goto() {
 
     // goto returns the target url and marks the notification read
     let resp = client
-        .get(&format!("{}/api/notifications/{}/goto", BASE_URL, notif_id))
+        .get(&format!("{}/api/notifications/{}/goto", base_url(), notif_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -226,7 +229,7 @@ async fn test_notification_goto() {
 
     // Verify it's now read
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -248,7 +251,7 @@ async fn test_notification_goto_not_owner() {
     follow_user(&client, &token_b, &_c_name).await;
 
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .header("Authorization", format!("Bearer {}", c_token))
         .send()
         .await
@@ -257,7 +260,7 @@ async fn test_notification_goto_not_owner() {
     let notif_id = body["notifications"][0]["id"].as_i64().unwrap();
 
     let resp = client
-        .get(&format!("{}/api/notifications/{}/goto", BASE_URL, notif_id))
+        .get(&format!("{}/api/notifications/{}/goto", base_url(), notif_id))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -272,7 +275,7 @@ async fn test_notification_preferences_roundtrip() {
 
     // Default: everything disabled (fresh user has no subscriptions)
     let resp = client
-        .get(&format!("{}/api/notifications/preferences", BASE_URL))
+        .get(&format!("{}/api/notifications/preferences", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -290,7 +293,7 @@ async fn test_notification_preferences_roundtrip() {
 
     // Enable type 7 (follow) + email notifications
     let resp = client
-        .put(&format!("{}/api/notifications/preferences", BASE_URL))
+        .put(&format!("{}/api/notifications/preferences", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "types": [{"notif_type": 7, "enabled": true}],
@@ -311,7 +314,7 @@ async fn test_notification_preferences_roundtrip() {
 
     // Disable again
     let resp = client
-        .put(&format!("{}/api/notifications/preferences", BASE_URL))
+        .put(&format!("{}/api/notifications/preferences", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "types": [{"notif_type": 7, "enabled": false}],
@@ -338,7 +341,7 @@ async fn test_notification_preferences_unknown_type_rejected() {
     let (_username, _user_id, token) = register_login(&client, "t1ncprefsbad").await;
 
     let resp = client
-        .put(&format!("{}/api/notifications/preferences", BASE_URL))
+        .put(&format!("{}/api/notifications/preferences", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "types": [{"notif_type": 999, "enabled": true}]
@@ -361,7 +364,7 @@ async fn test_notification_unread_by_type() {
     follow_user(&client, &token_c, &a_name).await;
 
     let resp = client
-        .get(&format!("{}/api/notifications/unread-by-type", BASE_URL))
+        .get(&format!("{}/api/notifications/unread-by-type", base_url()))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -378,7 +381,7 @@ async fn test_notification_unread_by_type() {
 
     // After marking all read, unread-by-type is empty
     let resp = client
-        .post(&format!("{}/api/notifications/read-all", BASE_URL))
+        .post(&format!("{}/api/notifications/read-all", base_url()))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -386,7 +389,7 @@ async fn test_notification_unread_by_type() {
     assert_eq!(resp.status(), 200);
 
     let resp = client
-        .get(&format!("{}/api/notifications/unread-by-type", BASE_URL))
+        .get(&format!("{}/api/notifications/unread-by-type", base_url()))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -409,7 +412,7 @@ async fn test_chat_send_message_persists_and_notifies() {
     // B sends a reply via REST — this exercises persist_and_notify (which
     // creates the chat_message row + notification for A).
     let resp = client
-        .post(&format!("{}/api/chat/conversations/{}/messages", BASE_URL, conv_id))
+        .post(&format!("{}/api/chat/conversations/{}/messages", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .json(&json!({"body": "hello a, this is b"}))
         .send()
@@ -423,7 +426,7 @@ async fn test_chat_send_message_persists_and_notifies() {
 
     // A now has an unread notification (type 7 = NOTIF_MESSAGE)
     let resp = client
-        .get(&format!("{}/api/notifications", BASE_URL))
+        .get(&format!("{}/api/notifications", base_url()))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -436,7 +439,7 @@ async fn test_chat_send_message_persists_and_notifies() {
 
     // The message is persisted and visible in the conversation
     let resp = client
-        .get(&format!("{}/api/chat/conversations/{}", BASE_URL, conv_id))
+        .get(&format!("{}/api/chat/conversations/{}", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -461,7 +464,7 @@ async fn test_chat_delete_message() {
 
     // B sends a message
     let resp = client
-        .post(&format!("{}/api/chat/conversations/{}/messages", BASE_URL, conv_id))
+        .post(&format!("{}/api/chat/conversations/{}/messages", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .json(&json!({"body": "message to be deleted"}))
         .send()
@@ -474,7 +477,7 @@ async fn test_chat_delete_message() {
     let resp = client
         .delete(&format!(
             "{}/api/chat/conversations/{}/message/{}",
-            BASE_URL, conv_id, msg_id
+            base_url(), conv_id, msg_id
         ))
         .header("Authorization", format!("Bearer {}", token_b))
         .json(&json!({}))
@@ -487,7 +490,7 @@ async fn test_chat_delete_message() {
 
     // Message is soft-deleted: still present but body blanked
     let resp = client
-        .get(&format!("{}/api/chat/conversations/{}", BASE_URL, conv_id))
+        .get(&format!("{}/api/chat/conversations/{}", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -505,7 +508,7 @@ async fn test_chat_delete_message() {
     let resp = client
         .delete(&format!(
             "{}/api/chat/conversations/{}/message/{}",
-            BASE_URL, conv_id, msg_id
+            base_url(), conv_id, msg_id
         ))
         .header("Authorization", format!("Bearer {}", token_c))
         .json(&json!({}))
@@ -525,7 +528,7 @@ async fn test_chat_report_conversation() {
 
     // Member reports the conversation
     let resp = client
-        .post(&format!("{}/api/chat/conversations/{}/report", BASE_URL, conv_id))
+        .post(&format!("{}/api/chat/conversations/{}/report", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .json(&json!({"reasons": "spam"}))
         .send()
@@ -538,7 +541,7 @@ async fn test_chat_report_conversation() {
     // Non-member cannot report
     let (_c_name, _c_id, token_c) = register_login(&client, "t1ncreport_c").await;
     let resp = client
-        .post(&format!("{}/api/chat/conversations/{}/report", BASE_URL, conv_id))
+        .post(&format!("{}/api/chat/conversations/{}/report", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_c))
         .json(&json!({"reasons": "spam"}))
         .send()
@@ -548,7 +551,7 @@ async fn test_chat_report_conversation() {
 
     // Empty reasons are rejected
     let resp = client
-        .post(&format!("{}/api/chat/conversations/{}/report", BASE_URL, conv_id))
+        .post(&format!("{}/api/chat/conversations/{}/report", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_a))
         .json(&json!({"reasons": "   "}))
         .send()
@@ -566,7 +569,7 @@ async fn test_chat_ban_from_mod() {
     // A creates a community (A becomes owner/moderator role 2)
     let name = unique("t1ncbancomm");
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token_a))
         .json(&json!({
             "name": &name,
@@ -585,7 +588,7 @@ async fn test_chat_ban_from_mod() {
 
     // A (mod) bans B from chat
     let resp = client
-        .post(&format!("{}/api/chat/conversations/ban-from-mod", BASE_URL))
+        .post(&format!("{}/api/chat/conversations/ban-from-mod", base_url()))
         .header("Authorization", format!("Bearer {}", token_a))
         .json(&json!({
             "community_id": comm_id,
@@ -601,7 +604,7 @@ async fn test_chat_ban_from_mod() {
 
     // B is removed from the conversation
     let resp = client
-        .get(&format!("{}/api/chat/conversations/{}", BASE_URL, conv_id))
+        .get(&format!("{}/api/chat/conversations/{}", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -611,7 +614,7 @@ async fn test_chat_ban_from_mod() {
     // Non-mod cannot ban
     let (_c_name, _c_id, token_c) = register_login(&client, "t1ncban_c").await;
     let resp = client
-        .post(&format!("{}/api/chat/conversations/ban-from-mod", BASE_URL))
+        .post(&format!("{}/api/chat/conversations/ban-from-mod", base_url()))
         .header("Authorization", format!("Bearer {}", token_c))
         .json(&json!({
             "community_id": comm_id,
@@ -639,7 +642,7 @@ async fn test_chat_block_instance() {
     let _ = _b_id;
     let b_uid: i64 = {
         let resp = client
-            .get(&format!("{}/api/users/{}", BASE_URL, b_name))
+            .get(&format!("{}/api/users/{}", base_url(), b_name))
             .header("Authorization", format!("Bearer {}", token_a))
             .send()
             .await
@@ -649,7 +652,9 @@ async fn test_chat_block_instance() {
 
     // Bootstrap: create a local instance row (id=1, as pyfedi does) and point
     // B at it so block-instance resolves a target instance.
-    let pool = PgPool::connect("postgres://piefed:piefed@localhost/piefed")
+    let db_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://piefed@localhost/piefed".to_string());
+    let pool = PgPool::connect(&db_url)
         .await
         .expect("db connect");
     sqlx::query(
@@ -676,7 +681,7 @@ async fn test_chat_block_instance() {
     let resp = client
         .post(&format!(
             "{}/api/chat/conversations/{}/block-instance",
-            BASE_URL, conv_id
+            base_url(), conv_id
         ))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
@@ -688,7 +693,7 @@ async fn test_chat_block_instance() {
     let resp = client
         .post(&format!(
             "{}/api/chat/conversations/{}/block-instance",
-            BASE_URL, conv_id
+            base_url(), conv_id
         ))
         .header("Authorization", format!("Bearer {}", token_c))
         .send()
@@ -707,7 +712,7 @@ async fn test_chat_leave_conversation() {
 
     // B leaves
     let resp = client
-        .post(&format!("{}/api/chat/conversations/{}/leave", BASE_URL, conv_id))
+        .post(&format!("{}/api/chat/conversations/{}/leave", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -716,7 +721,7 @@ async fn test_chat_leave_conversation() {
 
     // B no longer sees it
     let resp = client
-        .get(&format!("{}/api/chat/conversations/{}", BASE_URL, conv_id))
+        .get(&format!("{}/api/chat/conversations/{}", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -725,7 +730,7 @@ async fn test_chat_leave_conversation() {
 
     // A still does
     let resp = client
-        .get(&format!("{}/api/chat/conversations/{}", BASE_URL, conv_id))
+        .get(&format!("{}/api/chat/conversations/{}", base_url(), conv_id))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await

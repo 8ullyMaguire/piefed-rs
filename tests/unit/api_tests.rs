@@ -1,11 +1,15 @@
 use reqwest;
 use serde_json::json;
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 
 #[tokio::test]
 async fn test_health_endpoint() {
     let client = reqwest::Client::new();
     let resp = client
-        .get("http://localhost:8006/api/health")
+        .get(&format!("{}/api/health", base_url()))
         .send()
         .await
         .expect("Failed to send request");
@@ -20,7 +24,7 @@ async fn test_health_endpoint() {
 async fn test_frontend_serves_index_html() {
     let client = reqwest::Client::new();
     let resp = client
-        .get("http://localhost:8006/")
+        .get(&format!("{}/", base_url()))
         .send()
         .await
         .expect("Failed to send request");
@@ -37,7 +41,7 @@ async fn test_frontend_serves_index_html() {
 async fn test_frontend_wasm_accessible() {
     let client = reqwest::Client::new();
     let resp = client
-        .get("http://localhost:8006/")
+        .get(&format!("{}/", base_url()))
         .send()
         .await
         .expect("Failed to send request");
@@ -51,7 +55,7 @@ async fn test_frontend_wasm_accessible() {
 async fn test_frontend_js_accessible() {
     let client = reqwest::Client::new();
     let resp = client
-        .get("http://localhost:8006/")
+        .get(&format!("{}/", base_url()))
         .send()
         .await
         .expect("Failed to send request");

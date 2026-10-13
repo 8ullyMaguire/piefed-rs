@@ -11,7 +11,10 @@ use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE_URL: &str = "http://localhost:8006";
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 
 fn unique(suffix: &str) -> String {
     let ts = SystemTime::now()
@@ -26,7 +29,7 @@ fn unique(suffix: &str) -> String {
 async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (String, String) {
     let username = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -53,7 +56,7 @@ async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (Stri
 async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -> (i64, String) {
     let name = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -78,7 +81,7 @@ async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -
 async fn create_post(client: &reqwest::Client, token: &str, community_id: i64, suffix: &str) -> i64 {
     let title = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": &title,
@@ -111,7 +114,7 @@ async fn test_feed_lifecycle() {
     // Create a feed
     let name = unique("feedlife_name");
     let resp = client
-        .post(&format!("{}/api/feeds", BASE_URL))
+        .post(&format!("{}/api/feeds", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": "Lifecycle Feed",
@@ -131,7 +134,7 @@ async fn test_feed_lifecycle() {
 
     // Get the feed
     let resp = client
-        .get(&format!("{}/api/feeds/{}", BASE_URL, feed_id))
+        .get(&format!("{}/api/feeds/{}", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -143,7 +146,7 @@ async fn test_feed_lifecycle() {
     // Feed items: create a post in the feed's community, then list items
     let post_id = create_post(&client, &token, comm_id, "feedlifepost").await;
     let resp = client
-        .get(&format!("{}/api/feeds/{}/items", BASE_URL, feed_id))
+        .get(&format!("{}/api/feeds/{}/items", base_url(), feed_id))
         .send()
         .await
         .unwrap();
@@ -158,7 +161,7 @@ async fn test_feed_lifecycle() {
 
     // Edit the feed
     let resp = client
-        .put(&format!("{}/api/feeds/{}", BASE_URL, feed_id))
+        .put(&format!("{}/api/feeds/{}", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"title": "Renamed Feed"}))
         .send()
@@ -170,7 +173,7 @@ async fn test_feed_lifecycle() {
 
     // Delete the feed
     let resp = client
-        .delete(&format!("{}/api/feeds/{}", BASE_URL, feed_id))
+        .delete(&format!("{}/api/feeds/{}", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -179,7 +182,7 @@ async fn test_feed_lifecycle() {
 
     // Feed should now 404
     let resp = client
-        .get(&format!("{}/api/feeds/{}", BASE_URL, feed_id))
+        .get(&format!("{}/api/feeds/{}", base_url(), feed_id))
         .send()
         .await
         .unwrap();
@@ -195,7 +198,7 @@ async fn test_feed_subscribe_unsubscribe() {
     // Owner creates a public feed
     let name = unique("feedsub_name");
     let resp = client
-        .post(&format!("{}/api/feeds", BASE_URL))
+        .post(&format!("{}/api/feeds", base_url()))
         .header("Authorization", format!("Bearer {}", owner_token))
         .json(&json!({
             "title": "Subscribe Feed",
@@ -213,7 +216,7 @@ async fn test_feed_subscribe_unsubscribe() {
     // Second user subscribes
     let (_, sub_token) = register_and_get_token(&client, "feedsub_user").await;
     let resp = client
-        .post(&format!("{}/api/feeds/{}/subscribe", BASE_URL, feed_id))
+        .post(&format!("{}/api/feeds/{}/subscribe", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", sub_token))
         .json(&json!({}))
         .send()
@@ -225,7 +228,7 @@ async fn test_feed_subscribe_unsubscribe() {
 
     // Member list should include the subscriber
     let resp = client
-        .get(&format!("{}/api/feeds/{}/members", BASE_URL, feed_id))
+        .get(&format!("{}/api/feeds/{}/members", base_url(), feed_id))
         .send()
         .await
         .unwrap();
@@ -235,7 +238,7 @@ async fn test_feed_subscribe_unsubscribe() {
 
     // Duplicate subscribe → conflict
     let resp = client
-        .post(&format!("{}/api/feeds/{}/subscribe", BASE_URL, feed_id))
+        .post(&format!("{}/api/feeds/{}/subscribe", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", sub_token))
         .json(&json!({}))
         .send()
@@ -245,7 +248,7 @@ async fn test_feed_subscribe_unsubscribe() {
 
     // Unsubscribe
     let resp = client
-        .post(&format!("{}/api/feeds/{}/unsubscribe", BASE_URL, feed_id))
+        .post(&format!("{}/api/feeds/{}/unsubscribe", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", sub_token))
         .send()
         .await
@@ -254,7 +257,7 @@ async fn test_feed_subscribe_unsubscribe() {
 
     // Members should now be just the owner
     let resp = client
-        .get(&format!("{}/api/feeds/{}/members", BASE_URL, feed_id))
+        .get(&format!("{}/api/feeds/{}/members", base_url(), feed_id))
         .send()
         .await
         .unwrap();
@@ -276,7 +279,7 @@ async fn test_feed_notification_toggle() {
 
     let name = unique("feednotif_name");
     let resp = client
-        .post(&format!("{}/api/feeds", BASE_URL))
+        .post(&format!("{}/api/feeds", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"title": "Notif Feed", "name": &name, "community_ids": [comm_id]}))
         .send()
@@ -287,7 +290,7 @@ async fn test_feed_notification_toggle() {
 
     // Toggle on
     let resp = client
-        .post(&format!("{}/api/feeds/{}/notification", BASE_URL, feed_id))
+        .post(&format!("{}/api/feeds/{}/notification", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -298,7 +301,7 @@ async fn test_feed_notification_toggle() {
 
     // Get feed shows notify_new_posts = true
     let resp = client
-        .get(&format!("{}/api/feeds/{}", BASE_URL, feed_id))
+        .get(&format!("{}/api/feeds/{}", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -308,7 +311,7 @@ async fn test_feed_notification_toggle() {
 
     // Toggle off
     let resp = client
-        .post(&format!("{}/api/feeds/{}/notification", BASE_URL, feed_id))
+        .post(&format!("{}/api/feeds/{}/notification", base_url(), feed_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -323,7 +326,7 @@ async fn test_feed_add_remote() {
     let (_, token) = register_and_get_token(&client, "feedremote").await;
 
     let resp = client
-        .post(&format!("{}/api/feeds/remote", BASE_URL))
+        .post(&format!("{}/api/feeds/remote", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "address": "https://example.org/f/technology",
@@ -366,7 +369,7 @@ async fn test_topic_crud_and_posts() {
 
     // Find this user's id
     let resp = client
-        .get(&format!("{}/api/auth/me", BASE_URL))
+        .get(&format!("{}/api/auth/me", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -382,7 +385,7 @@ async fn test_topic_crud_and_posts() {
     // admin. To stay hermetic we attempt the admin role call and only assert
     // when it succeeds; if it 403s the topic admin CRUD tests are skipped.
     let resp = client
-        .post(&format!("{}/api/admin/users/{}/role", BASE_URL, user_id))
+        .post(&format!("{}/api/admin/users/{}/role", base_url(), user_id))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"role": "admin"}))
         .send()
@@ -405,7 +408,7 @@ async fn test_topic_crud_and_posts() {
     // Create a parent topic
     let name = unique("topic_parent");
     let resp = client
-        .post(&format!("{}/api/topics", BASE_URL))
+        .post(&format!("{}/api/topics", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": "Parent Topic",
@@ -424,7 +427,7 @@ async fn test_topic_crud_and_posts() {
     // Create a child topic
     let child_name = unique("topic_child");
     let resp = client
-        .post(&format!("{}/api/topics", BASE_URL))
+        .post(&format!("{}/api/topics", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": "Child Topic",
@@ -442,7 +445,7 @@ async fn test_topic_crud_and_posts() {
 
     // List topics (tree)
     let resp = client
-        .get(&format!("{}/api/topics", BASE_URL))
+        .get(&format!("{}/api/topics", base_url()))
         .send()
         .await
         .unwrap();
@@ -456,7 +459,7 @@ async fn test_topic_crud_and_posts() {
 
     // Get topic by path
     let resp = client
-        .get(&format!("{}/api/topics/by-path/{}", BASE_URL, name))
+        .get(&format!("{}/api/topics/by-path/{}", base_url(), name))
         .send()
         .await
         .unwrap();
@@ -468,7 +471,7 @@ async fn test_topic_crud_and_posts() {
     let (comm_id, _) = create_community(&client, &token, "topiccomm").await;
     // Assign the community to the child topic via community edit (topic_id)
     let resp = client
-        .post(&format!("{}/api/communities/{}", BASE_URL, comm_id))
+        .post(&format!("{}/api/communities/{}", base_url(), comm_id))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"topic_id": child_id}))
         .send()
@@ -479,7 +482,7 @@ async fn test_topic_crud_and_posts() {
 
     // Posts from the child topic (own communities)
     let resp = client
-        .get(&format!("{}/api/topics/{}/posts", BASE_URL, child_name))
+        .get(&format!("{}/api/topics/{}/posts", base_url(), child_name))
         .send()
         .await
         .unwrap();
@@ -491,7 +494,7 @@ async fn test_topic_crud_and_posts() {
 
     // Parent topic with show_posts_in_children=false (default) → empty
     let resp = client
-        .get(&format!("{}/api/topics/{}/posts", BASE_URL, name))
+        .get(&format!("{}/api/topics/{}/posts", base_url(), name))
         .send()
         .await
         .unwrap();
@@ -500,7 +503,7 @@ async fn test_topic_crud_and_posts() {
 
     // Topic notification toggle
     let resp = client
-        .post(&format!("{}/api/topics/{}/notification", BASE_URL, child_id))
+        .post(&format!("{}/api/topics/{}/notification", base_url(), child_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -511,7 +514,7 @@ async fn test_topic_crud_and_posts() {
 
     // Edit topic
     let resp = client
-        .put(&format!("{}/api/topics/{}", BASE_URL, child_id))
+        .put(&format!("{}/api/topics/{}", base_url(), child_id))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"name": "Renamed Child"}))
         .send()
@@ -523,7 +526,7 @@ async fn test_topic_crud_and_posts() {
 
     // Delete child topic (has a community → conflict)
     let resp = client
-        .delete(&format!("{}/api/topics/{}", BASE_URL, child_id))
+        .delete(&format!("{}/api/topics/{}", base_url(), child_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -532,7 +535,7 @@ async fn test_topic_crud_and_posts() {
 
     // Delete parent (has no communities, but has a child → child reassigned)
     let resp = client
-        .delete(&format!("{}/api/topics/{}", BASE_URL, parent_id))
+        .delete(&format!("{}/api/topics/{}", base_url(), parent_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -541,7 +544,7 @@ async fn test_topic_crud_and_posts() {
 
     // Child now has parent_id = NULL (path changed to just child_name)
     let resp = client
-        .get(&format!("{}/api/topics/{}", BASE_URL, child_id))
+        .get(&format!("{}/api/topics/{}", base_url(), child_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -564,7 +567,7 @@ async fn test_domain_block_unblock() {
     let (comm_id, _) = create_community(&client, &token, "domaincomm").await;
     let title = unique("domainpost");
     let resp = client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": &title,
@@ -582,7 +585,7 @@ async fn test_domain_block_unblock() {
     // post route does not link domains yet, we still exercise the domain
     // endpoints by finding any domain or skipping gracefully.
     let resp = client
-        .get(&format!("{}/api/domains", BASE_URL))
+        .get(&format!("{}/api/domains", base_url()))
         .send()
         .await
         .unwrap();
@@ -606,7 +609,7 @@ async fn test_domain_block_unblock() {
 
     // Get domain
     let resp = client
-        .get(&format!("{}/api/domains/{}", BASE_URL, domain_id))
+        .get(&format!("{}/api/domains/{}", base_url(), domain_id))
         .send()
         .await
         .unwrap();
@@ -616,7 +619,7 @@ async fn test_domain_block_unblock() {
 
     // Block
     let resp = client
-        .post(&format!("{}/api/domains/{}/block", BASE_URL, domain_id))
+        .post(&format!("{}/api/domains/{}/block", base_url(), domain_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -625,7 +628,7 @@ async fn test_domain_block_unblock() {
 
     // Blocked list
     let resp = client
-        .get(&format!("{}/api/domains/blocked", BASE_URL))
+        .get(&format!("{}/api/domains/blocked", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -643,7 +646,7 @@ async fn test_domain_block_unblock() {
 
     // Unblock
     let resp = client
-        .post(&format!("{}/api/domains/{}/unblock", BASE_URL, domain_id))
+        .post(&format!("{}/api/domains/{}/unblock", base_url(), domain_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -652,7 +655,7 @@ async fn test_domain_block_unblock() {
 
     // Unblock again → 404
     let resp = client
-        .post(&format!("{}/api/domains/{}/unblock", BASE_URL, domain_id))
+        .post(&format!("{}/api/domains/{}/unblock", base_url(), domain_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -667,7 +670,7 @@ async fn test_domain_ban_unban_and_stats() {
 
     // Promote to admin (bootstrap caveat — skip if no admin exists)
     let resp = client
-        .get(&format!("{}/api/auth/me", BASE_URL))
+        .get(&format!("{}/api/auth/me", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -675,7 +678,7 @@ async fn test_domain_ban_unban_and_stats() {
     let me: Value = resp.json().await.unwrap();
     let user_id = me["user_id"].as_i64().unwrap();
     let resp = client
-        .post(&format!("{}/api/admin/users/{}/role", BASE_URL, user_id))
+        .post(&format!("{}/api/admin/users/{}/role", base_url(), user_id))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"role": "admin"}))
         .send()
@@ -696,7 +699,7 @@ async fn test_domain_ban_unban_and_stats() {
     let (comm_id, _) = create_community(&client, &token, "domainbancomm").await;
     let title = unique("domainbanpost");
     let resp = client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": &title,
@@ -709,7 +712,7 @@ async fn test_domain_ban_unban_and_stats() {
     assert!(resp.status().is_success());
 
     let resp = client
-        .get(&format!("{}/api/domains", BASE_URL))
+        .get(&format!("{}/api/domains", base_url()))
         .send()
         .await
         .unwrap();
@@ -730,7 +733,7 @@ async fn test_domain_ban_unban_and_stats() {
 
     // Stats
     let resp = client
-        .get(&format!("{}/api/domains/{}/stats", BASE_URL, domain_id))
+        .get(&format!("{}/api/domains/{}/stats", base_url(), domain_id))
         .send()
         .await
         .unwrap();
@@ -741,7 +744,7 @@ async fn test_domain_ban_unban_and_stats() {
 
     // Ban
     let resp = client
-        .post(&format!("{}/api/domains/{}/ban", BASE_URL, domain_id))
+        .post(&format!("{}/api/domains/{}/ban", base_url(), domain_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -750,7 +753,7 @@ async fn test_domain_ban_unban_and_stats() {
 
     // Banned list
     let resp = client
-        .get(&format!("{}/api/domains/banned", BASE_URL))
+        .get(&format!("{}/api/domains/banned", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -769,7 +772,7 @@ async fn test_domain_ban_unban_and_stats() {
     // Regular users should not see banned domains in the public list
     let (_, user2_token) = register_and_get_token(&client, "domainban_user2").await;
     let resp = client
-        .get(&format!("{}/api/domains", BASE_URL))
+        .get(&format!("{}/api/domains", base_url()))
         .header("Authorization", format!("Bearer {}", user2_token))
         .send()
         .await
@@ -786,7 +789,7 @@ async fn test_domain_ban_unban_and_stats() {
 
     // Unban
     let resp = client
-        .post(&format!("{}/api/domains/{}/unban", BASE_URL, domain_id))
+        .post(&format!("{}/api/domains/{}/unban", base_url(), domain_id))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -798,7 +801,7 @@ async fn test_domain_ban_unban_and_stats() {
 async fn test_domain_requires_auth_for_block() {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{}/api/domains/1/block", BASE_URL))
+        .post(&format!("{}/api/domains/1/block", base_url()))
         .send()
         .await
         .unwrap();

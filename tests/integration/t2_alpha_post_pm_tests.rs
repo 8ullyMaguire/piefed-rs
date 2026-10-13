@@ -9,7 +9,10 @@ use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE_URL: &str = "http://localhost:8006";
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 
 // ────────────────────────── Helpers ──────────────────────────
 
@@ -25,7 +28,7 @@ fn unique(suffix: &str) -> String {
 async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, String, String) {
     let username = unique(suffix);
     let reg_resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -43,7 +46,7 @@ async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, Stri
         .to_string();
 
     let login_resp = client
-        .post(&format!("{}/api/auth/login", BASE_URL))
+        .post(&format!("{}/api/auth/login", base_url()))
         .json(&json!({"username": &username, "password": "pass123456"}))
         .send()
         .await
@@ -61,7 +64,7 @@ async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, Stri
 async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -> i64 {
     let name = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -82,7 +85,7 @@ async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -
 async fn create_post(client: &reqwest::Client, token: &str, community_id: i64, suffix: &str) -> i64 {
     let title = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "community_id": community_id,
@@ -110,7 +113,7 @@ async fn post_crud_lifecycle() {
 
     // get
     let get_resp = client
-        .get(&format!("{}/api/alpha/post", BASE_URL))
+        .get(&format!("{}/api/alpha/post", base_url()))
         .query(&[("id", post_id)])
         .header("Authorization", format!("Bearer {}", token))
         .send()
@@ -122,7 +125,7 @@ async fn post_crud_lifecycle() {
 
     // list
     let list_resp = client
-        .get(&format!("{}/api/alpha/post/list", BASE_URL))
+        .get(&format!("{}/api/alpha/post/list", base_url()))
         .query(&[("community_id", comm), ("max", 10)])
         .send()
         .await
@@ -137,7 +140,7 @@ async fn post_crud_lifecycle() {
 
     // like
     let like_resp = client
-        .post(&format!("{}/api/alpha/post/like", BASE_URL))
+        .post(&format!("{}/api/alpha/post/like", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"post_id": post_id, "score": 1}))
         .send()
@@ -147,7 +150,7 @@ async fn post_crud_lifecycle() {
 
     // save
     let save_resp = client
-        .put(&format!("{}/api/alpha/post/save", BASE_URL))
+        .put(&format!("{}/api/alpha/post/save", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"post_id": post_id, "save": true}))
         .send()
@@ -157,7 +160,7 @@ async fn post_crud_lifecycle() {
 
     // report
     let report_resp = client
-        .post(&format!("{}/api/alpha/post/report", BASE_URL))
+        .post(&format!("{}/api/alpha/post/report", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"post_id": post_id, "reason": "test report"}))
         .send()
@@ -167,7 +170,7 @@ async fn post_crud_lifecycle() {
 
     // delete
     let del_resp = client
-        .post(&format!("{}/api/alpha/post/delete", BASE_URL))
+        .post(&format!("{}/api/alpha/post/delete", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"post_id": post_id}))
         .send()
@@ -185,7 +188,7 @@ async fn post_report_list_and_resolve() {
 
     // report the post
     let report_resp = client
-        .post(&format!("{}/api/alpha/post/report", BASE_URL))
+        .post(&format!("{}/api/alpha/post/report", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"post_id": post_id, "reason": "spam"}))
         .send()
@@ -195,7 +198,7 @@ async fn post_report_list_and_resolve() {
 
     // list reports
     let list_resp = client
-        .get(&format!("{}/api/alpha/post/report/list", BASE_URL))
+        .get(&format!("{}/api/alpha/post/report/list", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -212,7 +215,7 @@ async fn post_report_list_and_resolve() {
 
     // resolve
     let resolve_resp = client
-        .put(&format!("{}/api/alpha/post/report/resolve", BASE_URL))
+        .put(&format!("{}/api/alpha/post/report/resolve", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"report_id": report_id, "resolved": true}))
         .send()
@@ -229,7 +232,7 @@ async fn private_message_flow() {
 
     // send
     let send_resp = client
-        .post(&format!("{}/api/alpha/private_message", BASE_URL))
+        .post(&format!("{}/api/alpha/private_message", base_url()))
         .header("Authorization", format!("Bearer {}", sender_token))
         .json(&json!({
             "recipient_id": recipient_id.parse::<i64>().unwrap(),
@@ -242,7 +245,7 @@ async fn private_message_flow() {
 
     // recipient list
     let list_resp = client
-        .get(&format!("{}/api/alpha/private_message/list", BASE_URL))
+        .get(&format!("{}/api/alpha/private_message/list", base_url()))
         .header("Authorization", format!("Bearer {}", recipient_token))
         .send()
         .await
@@ -259,7 +262,7 @@ async fn private_message_flow() {
     // mark_as_read
     let msg_id = list_body["private_messages"][0]["private_message"]["id"].as_i64().unwrap();
     let read_resp = client
-        .post(&format!("{}/api/alpha/private_message/mark_as_read", BASE_URL))
+        .post(&format!("{}/api/alpha/private_message/mark_as_read", base_url()))
         .header("Authorization", format!("Bearer {}", recipient_token))
         .json(&json!({"private_message_id": msg_id, "read": true}))
         .send()
@@ -269,7 +272,7 @@ async fn private_message_flow() {
 
     // delete (sender can delete their own message)
     let del_resp = client
-        .post(&format!("{}/api/alpha/private_message/delete", BASE_URL))
+        .post(&format!("{}/api/alpha/private_message/delete", base_url()))
         .header("Authorization", format!("Bearer {}", sender_token))
         .json(&json!({"private_message_id": msg_id, "deleted": true}))
         .send()
@@ -290,7 +293,7 @@ async fn upload_image_and_delete() {
         .expect("mime");
     let form = reqwest::multipart::Form::new().part("file", part);
     let up_resp = client
-        .post(&format!("{}/api/alpha/upload/image", BASE_URL))
+        .post(&format!("{}/api/alpha/upload/image", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .multipart(form)
         .send()
@@ -303,7 +306,7 @@ async fn upload_image_and_delete() {
 
     // delete
     let del_resp = client
-        .post(&format!("{}/api/alpha/image/delete", BASE_URL))
+        .post(&format!("{}/api/alpha/image/delete", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"file_id": file_id}))
         .send()
@@ -319,7 +322,7 @@ async fn admin_registration_applications() {
 
     // list applications — a normal registered user is NOT admin, so this must 403
     let list_resp = client
-        .get(&format!("{}/api/alpha/admin/registration_application/list", BASE_URL))
+        .get(&format!("{}/api/alpha/admin/registration_application/list", base_url()))
         .header("Authorization", format!("Bearer {}", admin_token))
         .send()
         .await

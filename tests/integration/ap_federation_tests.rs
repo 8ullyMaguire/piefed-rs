@@ -13,7 +13,10 @@ use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE_URL: &str = "http://localhost:8006";
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 // The actor URLs are rendered with the configured DOMAIN (default https://localhost)
 const ACTOR_BASE: &str = "https://localhost";
 
@@ -30,7 +33,7 @@ fn unique(suffix: &str) -> String {
 async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (String, String) {
     let username = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -56,7 +59,7 @@ async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (Stri
 async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -> (i64, String) {
     let name = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -81,7 +84,7 @@ async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -
 async fn create_post(client: &reqwest::Client, token: &str, community_id: i64, suffix: &str) -> i64 {
     let title = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/posts", BASE_URL))
+        .post(&format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "title": &title,
@@ -111,7 +114,7 @@ async fn test_actor_json_shape_user() {
     let (username, _token) = register_and_get_token(&client, "ap_actor").await;
 
     let resp = client
-        .get(&format!("{}/u/{}", BASE_URL, username))
+        .get(&format!("{}/u/{}", base_url(), username))
         .header("Accept", "application/activity+json")
         .send()
         .await
@@ -143,7 +146,7 @@ async fn test_actor_json_shape_community() {
     let (_id, name) = create_community(&client, &token, "ap_comm").await;
 
     let resp = client
-        .get(&format!("{}/c/{}", BASE_URL, name))
+        .get(&format!("{}/c/{}", base_url(), name))
         .header("Accept", "application/activity+json")
         .send()
         .await
@@ -172,7 +175,7 @@ async fn test_webfinger_user() {
     let resp = client
         .get(&format!(
             "{}/.well-known/webfinger?resource=acct:{}@localhost",
-            BASE_URL, username
+            base_url(), username
         ))
         .send()
         .await
@@ -204,7 +207,7 @@ async fn test_community_outbox_returns_posts() {
     create_post(&client, &token, community_id, "ap_out_post").await;
 
     let resp = client
-        .get(&format!("{}/c/{}/outbox", BASE_URL, name))
+        .get(&format!("{}/c/{}/outbox", base_url(), name))
         .header("Accept", "application/activity+json")
         .send()
         .await
@@ -229,7 +232,7 @@ async fn test_community_followers_and_featured_collections() {
     let (_id, name) = create_community(&client, &token, "ap_coll").await;
 
     let resp = client
-        .get(&format!("{}/c/{}/followers", BASE_URL, name))
+        .get(&format!("{}/c/{}/followers", base_url(), name))
         .send()
         .await
         .unwrap();
@@ -239,7 +242,7 @@ async fn test_community_followers_and_featured_collections() {
     assert!(followers["totalItems"].is_number());
 
     let resp = client
-        .get(&format!("{}/c/{}/featured", BASE_URL, name))
+        .get(&format!("{}/c/{}/featured", base_url(), name))
         .send()
         .await
         .unwrap();
@@ -248,7 +251,7 @@ async fn test_community_followers_and_featured_collections() {
     assert_eq!(featured["type"], "OrderedCollection");
 
     let resp = client
-        .get(&format!("{}/c/{}/moderators", BASE_URL, name))
+        .get(&format!("{}/c/{}/moderators", base_url(), name))
         .send()
         .await
         .unwrap();
@@ -273,7 +276,7 @@ async fn test_send_queue_enqueues_on_post_create_and_drains() {
     // should be empty. But the send_queue table must exist and be drained
     // without error.
     let resp = client
-        .get(&format!("{}/admin/send-queue", BASE_URL))
+        .get(&format!("{}/admin/send-queue", base_url()))
         .send()
         .await
         .unwrap();
@@ -282,7 +285,7 @@ async fn test_send_queue_enqueues_on_post_create_and_drains() {
     assert!(status["unsent"].is_number());
 
     let resp = client
-        .get(&format!("{}/admin/drain-send-queue", BASE_URL))
+        .get(&format!("{}/admin/drain-send-queue", base_url()))
         .send()
         .await
         .unwrap();
@@ -302,7 +305,7 @@ async fn test_nodeinfo_variants() {
 
     // discovery
     let resp = client
-        .get(&format!("{}/.well-known/nodeinfo", BASE_URL))
+        .get(&format!("{}/.well-known/nodeinfo", base_url()))
         .send()
         .await
         .unwrap();
@@ -320,7 +323,7 @@ async fn test_nodeinfo_variants() {
     // 2.0
     for path in ["/nodeinfo/2.0", "/nodeinfo/2.0.json"] {
         let resp = client
-            .get(&format!("{}{}", BASE_URL, path))
+            .get(&format!("{}{}", base_url(), path))
             .send()
             .await
             .unwrap();
@@ -334,7 +337,7 @@ async fn test_nodeinfo_variants() {
     // 2.1
     for path in ["/nodeinfo/2.1", "/nodeinfo/2.1.json"] {
         let resp = client
-            .get(&format!("{}{}", BASE_URL, path))
+            .get(&format!("{}{}", base_url(), path))
             .send()
             .await
             .unwrap();
@@ -349,7 +352,7 @@ async fn test_nodeinfo_variants() {
 async fn test_host_meta() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/.well-known/host-meta", BASE_URL))
+        .get(&format!("{}/.well-known/host-meta", base_url()))
         .send()
         .await
         .unwrap();
@@ -374,7 +377,7 @@ async fn test_inbox_rejects_unsigned_posts() {
     let (username, _token) = register_and_get_token(&client, "ap_sig_target").await;
 
     let actor_resp = client
-        .get(&format!("{}/u/{}", BASE_URL, username))
+        .get(&format!("{}/u/{}", base_url(), username))
         .header("Accept", "application/activity+json")
         .send()
         .await
@@ -382,18 +385,18 @@ async fn test_inbox_rejects_unsigned_posts() {
     let actor: Value = actor_resp.json().await.unwrap();
     let actor_url = actor["id"].as_str().unwrap().to_string();
 
-    let follow_id = format!("{}/activities/follow/unsigned-{}", BASE_URL, unique("f"));
+    let follow_id = format!("{}/activities/follow/unsigned-{}", base_url(), unique("f"));
     let activity = json!({
         "@context": "https://www.w3.org/ns/activitystreams",
         "id": follow_id,
         "type": "Follow",
-        "actor": format!("{}/u/nobody", BASE_URL),
+        "actor": format!("{}/u/nobody", base_url()),
         "to": [actor_url],
         "object": actor_url
     });
 
     let resp = client
-        .post(&format!("{}/inbox", BASE_URL))
+        .post(&format!("{}/inbox", base_url()))
         .header("content-type", "application/activity+json")
         .json(&activity)
         .send()
@@ -422,7 +425,7 @@ async fn test_inbox_signed_follow_creates_follow_and_accept() {
     // reuse a locally provisioned actor as the signer.
     let (follower, _) = register_and_get_token(&client, "ap_signer").await;
     let follower_actor_resp = client
-        .get(&format!("{}/u/{}", BASE_URL, follower))
+        .get(&format!("{}/u/{}", base_url(), follower))
         .header("Accept", "application/activity+json")
         .send()
         .await
@@ -434,7 +437,7 @@ async fn test_inbox_signed_follow_creates_follow_and_accept() {
     // We need a target actor on this server whose inbox we POST to.
     let (target, _) = register_and_get_token(&client, "ap_target3").await;
     let target_actor_resp = client
-        .get(&format!("{}/u/{}", BASE_URL, target))
+        .get(&format!("{}/u/{}", base_url(), target))
         .header("Accept", "application/activity+json")
         .send()
         .await

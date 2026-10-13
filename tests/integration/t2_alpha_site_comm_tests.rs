@@ -11,7 +11,10 @@ use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE_URL: &str = "http://localhost:8006";
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 
 fn unique(suffix: &str) -> String {
     let ts = SystemTime::now()
@@ -26,7 +29,7 @@ fn unique(suffix: &str) -> String {
 async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (String, String) {
     let username = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -55,7 +58,7 @@ async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (Stri
 async fn alpha_site_version() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/site/version", BASE_URL))
+        .get(&format!("{}/api/alpha/site/version", base_url()))
         .send()
         .await
         .expect("GET site/version failed");
@@ -68,7 +71,7 @@ async fn alpha_site_version() {
 async fn alpha_site_get() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/site", BASE_URL))
+        .get(&format!("{}/api/alpha/site", base_url()))
         .send()
         .await
         .expect("GET site failed");
@@ -89,7 +92,7 @@ async fn alpha_site_get() {
 async fn alpha_site_instance_chooser() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/site/instance_chooser", BASE_URL))
+        .get(&format!("{}/api/alpha/site/instance_chooser", base_url()))
         .send()
         .await
         .expect("GET instance_chooser failed");
@@ -108,7 +111,7 @@ async fn alpha_site_instance_chooser() {
 async fn alpha_search() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/search?q=test", BASE_URL))
+        .get(&format!("{}/api/alpha/search?q=test", base_url()))
         .send()
         .await
         .expect("GET search failed");
@@ -124,7 +127,7 @@ async fn alpha_search() {
 async fn alpha_suggest_completion() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/suggest_completion?q=test", BASE_URL))
+        .get(&format!("{}/api/alpha/suggest_completion?q=test", base_url()))
         .send()
         .await
         .expect("GET suggest failed");
@@ -137,7 +140,7 @@ async fn alpha_suggest_completion() {
 async fn alpha_federated_instances() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/federated_instances", BASE_URL))
+        .get(&format!("{}/api/alpha/federated_instances", base_url()))
         .send()
         .await
         .expect("GET federated_instances failed");
@@ -153,7 +156,7 @@ async fn alpha_federated_instances() {
 async fn alpha_modlog() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/modlog", BASE_URL))
+        .get(&format!("{}/api/alpha/modlog", base_url()))
         .send()
         .await
         .expect("GET modlog failed");
@@ -173,7 +176,7 @@ async fn alpha_community_create_get_list() {
     // create via alpha
     let name = unique("alphacomm");
     let resp = client
-        .post(&format!("{}/api/alpha/community", BASE_URL))
+        .post(&format!("{}/api/alpha/community", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -197,7 +200,7 @@ async fn alpha_community_create_get_list() {
 
     // get via alpha
     let resp = client
-        .get(&format!("{}/api/alpha/community?name={}", BASE_URL, name))
+        .get(&format!("{}/api/alpha/community?name={}", base_url(), name))
         .send()
         .await
         .expect("get community failed");
@@ -207,7 +210,7 @@ async fn alpha_community_create_get_list() {
 
     // list via alpha
     let resp = client
-        .get(&format!("{}/api/alpha/community/list?limit=10", BASE_URL))
+        .get(&format!("{}/api/alpha/community/list?limit=10", base_url()))
         .send()
         .await
         .expect("list communities failed");
@@ -224,7 +227,7 @@ async fn alpha_community_follow_unfollow() {
     // create community via port API
     let name = unique("followcomm");
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -239,7 +242,7 @@ async fn alpha_community_follow_unfollow() {
 
     // follow via alpha
     let resp = client
-        .post(&format!("{}/api/alpha/community/follow", BASE_URL))
+        .post(&format!("{}/api/alpha/community/follow", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"community_id": id, "follow": true}))
         .send()
@@ -256,7 +259,7 @@ async fn alpha_community_follow_unfollow() {
 
     // get with auth should show Subscribed
     let resp = client
-        .get(&format!("{}/api/alpha/community?name={}", BASE_URL, name))
+        .get(&format!("{}/api/alpha/community?name={}", base_url(), name))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -266,7 +269,7 @@ async fn alpha_community_follow_unfollow() {
 
     // unfollow via alpha
     let resp = client
-        .post(&format!("{}/api/alpha/community/follow", BASE_URL))
+        .post(&format!("{}/api/alpha/community/follow", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"community_id": id, "follow": false}))
         .send()
@@ -285,7 +288,7 @@ async fn alpha_community_block() {
     // create community via port API
     let name = unique("blockcomm");
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -300,7 +303,7 @@ async fn alpha_community_block() {
 
     // block via alpha
     let resp = client
-        .post(&format!("{}/api/alpha/community/block", BASE_URL))
+        .post(&format!("{}/api/alpha/community/block", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"community_id": id, "block": true}))
         .send()
@@ -324,7 +327,7 @@ async fn alpha_community_flair_crud() {
     // create community via port API
     let name = unique("flaircomm");
     let resp = client
-        .post(&format!("{}/api/communities", BASE_URL))
+        .post(&format!("{}/api/communities", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -339,7 +342,7 @@ async fn alpha_community_flair_crud() {
 
     // create flair
     let resp = client
-        .post(&format!("{}/api/alpha/community/flair", BASE_URL))
+        .post(&format!("{}/api/alpha/community/flair", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "community_id": id,
@@ -363,7 +366,7 @@ async fn alpha_community_flair_crud() {
 
     // edit flair
     let resp = client
-        .put(&format!("{}/api/alpha/community/flair", BASE_URL))
+        .put(&format!("{}/api/alpha/community/flair", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "community_id": id,
@@ -384,7 +387,7 @@ async fn alpha_community_flair_crud() {
 
     // delete flair
     let resp = client
-        .post(&format!("{}/api/alpha/community/flair/delete", BASE_URL))
+        .post(&format!("{}/api/alpha/community/flair/delete", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"community_id": id, "flair_id": flair_id}))
         .send()
@@ -408,7 +411,7 @@ async fn alpha_feed_create_list_follow() {
     // create feed via alpha (requires both name + title)
     let name = unique("alphafeed");
     let resp = client
-        .post(&format!("{}/api/alpha/feed", BASE_URL))
+        .post(&format!("{}/api/alpha/feed", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
             "name": &name,
@@ -430,7 +433,7 @@ async fn alpha_feed_create_list_follow() {
 
     // list feeds (tree)
     let resp = client
-        .get(&format!("{}/api/alpha/feed/list", BASE_URL))
+        .get(&format!("{}/api/alpha/feed/list", base_url()))
         .send()
         .await
         .expect("list feeds failed");
@@ -440,7 +443,7 @@ async fn alpha_feed_create_list_follow() {
 
     // follow feed
     let resp = client
-        .post(&format!("{}/api/alpha/feed/follow", BASE_URL))
+        .post(&format!("{}/api/alpha/feed/follow", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({"feed_id": feed_id, "follow": true}))
         .send()
@@ -460,7 +463,7 @@ async fn alpha_feed_create_list_follow() {
 async fn alpha_topic_list() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/topic/list", BASE_URL))
+        .get(&format!("{}/api/alpha/topic/list", base_url()))
         .send()
         .await
         .expect("GET topic/list failed");

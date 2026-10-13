@@ -12,7 +12,10 @@ use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE_URL: &str = "http://localhost:8006";
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL")
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
 
 fn unique(suffix: &str) -> String {
     let ts = SystemTime::now()
@@ -27,7 +30,7 @@ fn unique(suffix: &str) -> String {
 async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (String, String) {
     let username = unique(suffix);
     let resp = client
-        .post(&format!("{}/api/auth/register", BASE_URL))
+        .post(&format!("{}/api/auth/register", base_url()))
         .json(&json!({
             "username": &username,
             "email": format!("{}@test.com", username),
@@ -58,7 +61,7 @@ async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (Stri
 async fn test_v1_instance_shape() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/v1/instance", BASE_URL))
+        .get(&format!("{}/api/v1/instance", base_url()))
         .send()
         .await
         .expect("GET /api/v1/instance failed");
@@ -85,7 +88,7 @@ async fn test_v1_instance_shape() {
 async fn test_v1_domain_blocks_empty() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/v1/instance/domain_blocks", BASE_URL))
+        .get(&format!("{}/api/v1/instance/domain_blocks", base_url()))
         .send()
         .await
         .expect("GET domain_blocks failed");
@@ -121,7 +124,7 @@ async fn test_v1_domain_blocks_shape_with_ban() {
     pool.close().await;
 
     let resp = client
-        .get(&format!("{}/api/v1/instance/domain_blocks", BASE_URL))
+        .get(&format!("{}/api/v1/instance/domain_blocks", base_url()))
         .send()
         .await
         .expect("GET domain_blocks failed");
@@ -157,7 +160,7 @@ async fn test_v1_domain_blocks_shape_with_ban() {
 async fn test_v3_site_shape() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/v3/site", BASE_URL))
+        .get(&format!("{}/api/v3/site", base_url()))
         .send()
         .await
         .expect("GET /api/v3/site failed");
@@ -279,7 +282,7 @@ async fn test_v3_federated_instances_shape_with_blocked() {
     pool.close().await;
 
     let resp = client
-        .get(&format!("{}/api/v3/federated_instances", BASE_URL))
+        .get(&format!("{}/api/v3/federated_instances", base_url()))
         .send()
         .await
         .expect("GET federated_instances failed");
@@ -365,7 +368,7 @@ async fn test_is_ip_banned_true_and_false() {
 
     // banned IP -> true
     let resp = client
-        .post(&format!("{}/api/is_ip_banned", BASE_URL))
+        .post(&format!("{}/api/is_ip_banned", base_url()))
         .form(&[("ip_addresses", ip.as_str())])
         .send()
         .await
@@ -376,7 +379,7 @@ async fn test_is_ip_banned_true_and_false() {
 
     // unbanned IP -> false
     let resp = client
-        .post(&format!("{}/api/is_ip_banned", BASE_URL))
+        .post(&format!("{}/api/is_ip_banned", base_url()))
         .form(&[("ip_addresses", "198.51.100.77")])
         .send()
         .await
@@ -387,7 +390,7 @@ async fn test_is_ip_banned_true_and_false() {
     // csv of several, capped at 10 (pyfedi: counter >= 10 breaks)
     let csv = format!("{},1.2.3.4,5.6.7.8", ip);
     let resp = client
-        .post(&format!("{}/api/is_ip_banned", BASE_URL))
+        .post(&format!("{}/api/is_ip_banned", base_url()))
         .form(&[("ip_addresses", csv.as_str())])
         .send()
         .await
@@ -457,7 +460,7 @@ async fn test_is_email_banned_true_and_false() {
 
     // Banned user's email -> true
     let resp = client
-        .post(&format!("{}/api/is_email_banned", BASE_URL))
+        .post(&format!("{}/api/is_email_banned", base_url()))
         .form(&[("emails", user_email.as_str())])
         .send()
         .await
@@ -468,7 +471,7 @@ async fn test_is_email_banned_true_and_false() {
 
     // Unbanned email -> false
     let resp = client
-        .post(&format!("{}/api/is_email_banned", BASE_URL))
+        .post(&format!("{}/api/is_email_banned", base_url()))
         .form(&[("emails", "nobody@example.com")])
         .send()
         .await
