@@ -329,7 +329,26 @@ async fn main() {
         .expect("PORT must be a valid u16");
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("PieFed-RS server running on {}", addr);
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            // A bare `.unwrap()` here produces "called Result::unwrap() on an
+            // Err value: Os { code: 98, ... }" with no mention of the port or
+            // what to do — and the default port (8006) is already held by an
+            // unrelated service on the build host, so this fires on a plain
+            // `cargo run`. Name the port and the fix instead.
+            let hint = if e.kind() == std::io::ErrorKind::AddrInUse {
+                format!(
+                    " — port {port} is already in use; another process holds it \
+                     (set PORT to a free port, e.g. PORT=8099)"
+                )
+            } else {
+                String::new()
+            };
+            tracing::error!("could not bind {addr}: {e}{hint}");
+            std::process::exit(1);
+        }
+    };
     axum::serve(listener, app.into_make_service()).await.unwrap();
 }
 
