@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod http_signature;
+pub mod markdown;
 pub mod post;
 pub mod routes;
 pub mod send_queue;

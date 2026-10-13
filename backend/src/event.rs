@@ -238,7 +238,7 @@ pub async fn create(
     let event = sqlx::query_as::<_, EventRow>(
         "INSERT INTO event (post_id, community_id, user_id, title, body, body_html, \
          event_start, event_end, location, location_url) \
-         VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          RETURNING id, post_id, community_id, \
          (SELECT name FROM community WHERE id = $2) as community_name, \
          user_id, title, body, body_html, event_start, event_end, location, \
@@ -249,6 +249,7 @@ pub async fn create(
     .bind(auth.user_id)
     .bind(&req.title)
     .bind(&req.body)
+    .bind(crate::markdown::to_html_opt(req.body.as_deref()))
     .bind(req.event_start)
     .bind(req.event_end)
     .bind(&req.location)

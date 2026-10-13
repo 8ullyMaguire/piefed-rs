@@ -29,6 +29,7 @@ mod feed;
 mod hashtag;
 mod instance;
 mod lemmy_compat;
+mod markdown;
 mod media;
 mod modlog;
 mod notification;

@@ -627,7 +627,7 @@ async fn create_post(
     .bind(auth.user_id)
     .bind(&body.title)
     .bind(&body.body)
-    .bind(&body.body)
+    .bind(crate::markdown::to_html_opt(body.body.as_deref()))
     .bind(&body.url)
     .bind(body.nsfw.unwrap_or(false))
     .bind(body.nsfw_like.unwrap_or(false))
@@ -686,7 +686,7 @@ async fn edit_post(
     }
     if let Some(b) = &body.body {
         q = q.bind(b);
-        q = q.bind(b);
+        q = q.bind(crate::markdown::to_html(b));
     }
     if let Some(u) = &body.url {
         q = q.bind(u);

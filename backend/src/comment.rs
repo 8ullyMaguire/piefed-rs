@@ -560,7 +560,7 @@ pub async fn create_comment(
     .bind(depth)
     .bind(&path)
     .bind(trimmed)
-    .bind(None::<String>) // body_html will be generated later by a worker
+    .bind(crate::markdown::to_html(trimmed))
     .fetch_one(&pool)
     .await?;
 

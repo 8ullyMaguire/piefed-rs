@@ -416,14 +416,14 @@ pub async fn create_post(
     let post = sqlx::query_as::<_, PostResponse>(
         r#"
         INSERT INTO post (
-            user_id, community_id, title, slug, body, url,
+            user_id, community_id, title, slug, body, body_html, url,
             nsfw, language_id, type, comments_enabled, deleted,
             created_at, posted_at, score, up_votes, down_votes, reply_count,
             search_vector
         )
         VALUES (
-            $1, $2, $3, $4, $5, $6,
-            $7, $8, $9, TRUE, FALSE,
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, TRUE, FALSE,
             NOW(), NOW(), 0, 0, 0, 0,
             to_tsvector('simple', $3 || ' ' || COALESCE($5, ''))
         )
@@ -460,6 +460,7 @@ pub async fn create_post(
     .bind(&req.title)
     .bind(&slug)
     .bind(&req.body)
+    .bind(crate::markdown::to_html_opt(req.body.as_deref()))
     .bind(&req.url)
     .bind(nsfw)
     .bind(req.language_id)
@@ -508,6 +509,8 @@ pub async fn edit_post(
     if req.body.is_some() {
         idx += 1;
         sets.push(format!("body = ${}", idx));
+        idx += 1;
+        sets.push(format!("body_html = ${}", idx));
     }
     if req.nsfw.is_some() {
         idx += 1;
@@ -537,6 +540,7 @@ pub async fn edit_post(
     }
     if let Some(ref body) = req.body {
         query = query.bind(body);
+        query = query.bind(crate::markdown::to_html(body));
     }
     if let Some(nsfw) = req.nsfw {
         query = query.bind(nsfw);

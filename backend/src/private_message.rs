@@ -767,7 +767,7 @@ pub async fn create(
     .bind(conversation_id)
     .bind(auth.user_id)
     .bind(content)
-    .bind(content) // body_html: plain markdown passthrough
+    .bind(crate::markdown::to_html(content))
     .fetch_one(&pool)
     .await?;
 
@@ -821,13 +821,14 @@ pub async fn edit(
     let message = sqlx::query_as::<_, MessageRow>(
         r#"
         UPDATE chat_message
-        SET body = $1, body_html = $1
-        WHERE id = $2 AND user_id = $3 AND deleted = FALSE
+        SET body = $1, body_html = $2
+        WHERE id = $3 AND user_id = $4 AND deleted = FALSE
         RETURNING id, conversation_id, user_id AS sender_id, NULL::BIGINT AS recipient_id,
                   body, created_at, read, deleted, reported
         "#,
     )
     .bind(content)
+    .bind(crate::markdown::to_html(content))
     .bind(req.private_message_id)
     .bind(auth.user_id)
     .fetch_optional(&pool)

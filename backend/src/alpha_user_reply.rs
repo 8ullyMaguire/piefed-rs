@@ -1125,7 +1125,7 @@ async fn create_comment(
     .bind(if parent_id.is_some() { 1 } else { 0 })
     .bind(if parent_id.is_some() { vec![post_id as i32] } else { vec![post_id as i32] })
     .bind(trimmed)
-    .bind(trimmed)
+    .bind(crate::markdown::to_html(trimmed))
     .fetch_one(&pool)
     .await?;
     let comment_id: i64 = row.get("id");
@@ -1157,8 +1157,9 @@ async fn edit_comment(
     if owner != auth.user_id {
         return Err(AppError::Forbidden("You cannot edit this comment".into()));
     }
-    sqlx::query("UPDATE post_reply SET body = $1, body_html = $1 WHERE id = $2")
+    sqlx::query("UPDATE post_reply SET body = $1, body_html = $2 WHERE id = $3")
         .bind(&content)
+        .bind(crate::markdown::to_html(&content))
         .bind(comment_id)
         .execute(&pool)
         .await?;
