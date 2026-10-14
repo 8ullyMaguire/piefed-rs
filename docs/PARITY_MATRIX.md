@@ -58,7 +58,7 @@ Status legend: ✅ implemented · 🟡 partial (subset of upstream behavior) · 
 | 22 | Reports & moderation | `admin`, `community`, `post` | `admin.rs` (reports), `community.rs` (report) | 🟡 | admin list/resolve + community report; missing per-module report workflows, escalate/ignore, report pages, report lists per type |
 | 23 | Admin dashboard | `admin` | `admin.rs` | 🟡 | settings/users/ban/role/reports/communities/instances/registration. Missing: topics, CMS pages, emoji admin, blocked images, federation tools (preload/remote-scan/ban-lists), newsletters, permissions, masquerade, activity replay, user edit/resend email, blocked image purge |
 | 24 | User profiles & settings | `user` | `profile.rs`, `user_settings.rs` | 🟡 | profile + settings + avatar/cover + follow/block/report; missing: user notes, filters UI, blocked lists pages, import/export settings, notifications page, read-posts page, hidden posts (table exists, unused), user files (schema table missing), OAuth connect, flair unblock |
-| 25 | Notifications | `user` | `notification.rs` | 🟡 | list/read/unread/all-read/unread-count/preferences; missing: goto/delete single, email notifications, notification state per type |
+| 25 | Notifications | `user` | `notification.rs` | 🟡 | list/read/unread/all-read/unread-count/preferences; missing: goto/delete single, email notifications, notification state per type. **Mentions closed 2026-10-15 (`41b87c4`)**: a reply that names `@user@server` now writes a `NOTIF_MENTION` row (subtype `comment_mention`) — which is what `/api/alpha/user/mentions` reads — carries a `Mention` in the federated Note's `tag`, and enqueues a copy to each mentioned remote actor's inbox. Still open: the list endpoint's *shape* (upstream returns `notif_id`/`notif_subtype`/`notif_body`/`status` per item plus `counts`, this port returns its own object), and the subtype-driven unread buckets (`replies`/`mentions`/`private_messages`/`other`). |
 | 26 | Scheduled posts | `user` (`/scheduled_posts`) | `scheduled_post.rs` | 🟡 | schedule/list/cancel; missing scheduled post editing UI |
 | 27 | Chat / private messages | `chat` | `chat.rs` | 🟡 | REST conversations + **echo-only WebSocket**; missing: message HTML/encryption/delete/report, ban-from-mod, instance block from chat, blocked/denied pages, refresh-conversation |
 | 28 | Media uploads | `api/alpha upload`, `user` files | `media.rs`, `video.rs` | 🟡 | upload/list/delete + community media + video; missing: user file manager, image delete by id, remote media handling, S3 support |
@@ -226,6 +226,8 @@ Method: handler-body size, SQL-query density, TODO markers, route registration.
 
 Core tables match pyfedi column-for-column: `user` (95/95), `post` (56/56), `post_reply` (43/43), `community` (68/68), `instance` (23/23), `feed` (38/38), `report` (16/16), `notification` (10/10), `poll` (5/5), `community_ban`, `post_bookmark`, `emoji`.
 
+**"Column-for-column" counts names, not types, and `notification` is where that mattered.** `notification.subtype` was INTEGER in the port and is `db.String(50)` in pyfedi (`app/models.py:3661`) — a vocabulary (`comment_mention`, `post_mention`, `chat_message`, `new_follower`, …) that upstream *filters on* (`app/api/alpha/utils/user.py:146-207`) and declares required as `notif_subtype` on its API schema (`app/api/alpha/schema.py:1166`). Migration `012_notification_subtype_text.sql` converts it and maps the four pairs the port has ever written; it also repairs rows where a Follow had been stamped `notif_type 7` (NOTIF_MESSAGE) instead of `13` (NOTIF_FOLLOW). Corrected 2026-10-15 (`41b87c4`).
+
 **Missing tables (pyfedi has, port doesn't)**: `allowed_instances`, `banned_instances`, `community_favorite` (port uses `community_favourite`), `defederation_subscription`, `event_user`, `feed_member`, `filter_keyword`, `post_language`, `rating`, `user_file` (10 tables)
 
 **Schema drift (columns wrong/missing)**:
@@ -256,7 +258,7 @@ Core tables match pyfedi column-for-column: `user` (95/95), `post` (56/56), `pos
 5. **Feeds (RSS ingestion)**: `feed.rs` — pyfedi `feed/` routes; feed/feed_item/feed_join_request tables exist.
 6. **Topics**: `topic.rs` — topic table exists; 6 routes; fixes community topic_id FK usage.
 7. **Domains**: `domain.rs` — domain/domain_block tables exist; 9 routes.
-8. **Notifications pipeline**: goto/delete + per-type state + email notifications (notification_subscription table exists).
+8. **Notifications pipeline**: goto/delete + per-type state + email notifications (notification_subscription table exists). **Done 2026-10-15 (`41b87c4`):** mentions — the writer for `notif_type = 6` and the `notification.subtype` text conversion (migration 012). The list endpoint's upstream shape (`notif_id`/`notif_subtype`/`notif_body`/`status` + `counts`) and the subtype-driven unread buckets are still open.
 9. **Bookmarks/favorites pages**: wire favorite.rs + post_bookmark into list endpoints.
 10. **Chat**: replace echo WS with conversation-scoped broadcast + persistence (chat_message table exists); add delete/report/leave.
 
