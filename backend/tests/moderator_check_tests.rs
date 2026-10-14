@@ -82,14 +82,21 @@ fn no_surface_reimplements_the_moderator_rule_as_an_exact_role_match() {
     // to be checkable.
     let offences: Vec<(String, usize)> = backend_src()
         .into_iter()
-        .filter(|(name, _)| name != "comment.rs")
+        .filter(|(name, _)| name != "community.rs")
         .flat_map(|(name, body)| {
             body.lines()
                 .enumerate()
                 .filter(|(_, l)| {
                     // `role = 2` as an equality test, not `role >= 2` and not an
                     // assignment to a variable called role.
-                    l.contains("role = 2")
+                    //
+                    // Comments are skipped, and that is not a detail: this check's first
+                    // failure was caused by a doc comment in comment.rs that EXPLAINED the
+                    // historical `role = 2` bug. A scan that reads prose as code reports
+                    // the documentation of the defect as the defect.
+                    let code = l.trim_start();
+                    !code.starts_with("//")
+                        && l.contains("role = 2")
                         && !l.contains(">=")
                         && !l.contains("<=")
                         && !l.contains("SET role = ")

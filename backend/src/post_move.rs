@@ -25,17 +25,13 @@ async fn require_community_mod(
     user_id: i64,
     community_id: i64,
 ) -> AppResult<()> {
-    let role = sqlx::query_scalar::<_, i32>(
-        "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
-    )
-    .bind(user_id)
-    .bind(community_id)
-    .fetch_optional(pool)
-    .await?;
-
-    match role {
-        Some(r) if r >= 2 => Ok(()),
-        _ => Err(AppError::Forbidden("Forbidden".to_string())),
+    // The crate's one moderator check. It reads the same `role >= 2` member row AND the
+    // community's owner, a branch this copy lacked: an owner whose row is missing was
+    // refused here while every other surface admitted them.
+    if crate::community::is_community_mod(pool, user_id, community_id).await? {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden("Forbidden".to_string()))
     }
 }
 

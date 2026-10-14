@@ -1557,3 +1557,35 @@ mod tests {
         assert_eq!(q.per_page, Some(10));
     }
 }
+
+// --- The crate's ONE moderator check -------------------------------------------------
+// It lives here, in a module BOTH crate roots declare (lib.rs is a partial, test-facing
+// root: it declares a dozen modules, not the whole app). It used to live in comment.rs,
+// which only main.rs declares, and that is how five copies of this decision came to
+// exist: each was written where its first caller happened to be able to reach one.
+
+
+pub(crate) async fn is_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
+    let row = sqlx::query_as::<_, BoolRow>(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM community_member
+            WHERE user_id = $1 AND community_id = $2 AND role >= 2
+        ) OR EXISTS(
+            SELECT 1 FROM community WHERE id = $2 AND user_id = $1
+        ) as exists
+        "#,
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row.exists)
+}
+
+// The row shape the check reads; it moved here with the check.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct BoolRow {
+    pub(crate) exists: bool,
+}

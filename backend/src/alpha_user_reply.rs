@@ -1521,7 +1521,7 @@ async fn comment_remove(
     // The copies omitted the community-owner branch, so the same user was a
     // moderator on one screen and not on another.
     let is_mod = match community_id {
-        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::community::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     if !is_mod && !is_admin_user(&pool, auth.user_id).await? {
@@ -1602,7 +1602,7 @@ async fn comment_distinguish(
     // The copies omitted the community-owner branch, so the same user was a
     // moderator on one screen and not on another.
     let is_mod = match community_id {
-        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::community::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     if !is_mod && !is_admin_user(&pool, auth.user_id).await? {
@@ -1646,7 +1646,7 @@ async fn comment_collapsible(
     let community_id: Option<i64> = row.get("community_id");
 
     let is_mod = match community_id {
-        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::community::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     if !is_mod && !is_admin_user(&pool, auth.user_id).await? {
@@ -1685,7 +1685,7 @@ async fn comment_lock(
     // The copies omitted the community-owner branch, so the same user was a
     // moderator on one screen and not on another.
     let is_mod = match community_id {
-        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::community::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     if !is_mod && !is_admin_user(&pool, auth.user_id).await? {

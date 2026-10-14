@@ -1,5 +1,6 @@
 use crate::auth_middleware::{AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
+use crate::community::BoolRow;
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -158,10 +159,6 @@ struct CountRow {
     count: i64,
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct BoolRow {
-    exists: bool,
-}
 
 // ---------------------------------------------------------------------------
 // Helper: build CommentResponse from a CommentRow + username
@@ -245,24 +242,6 @@ async fn fetch_comment_with_username(
 // so the same question had a different answer there. A same-named check that disagrees
 // with itself is not a narrower rule, it is drift -- and the PM surface had six live
 // call sites on the narrow copy.
-pub(crate) async fn is_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
-    let row = sqlx::query_as::<_, BoolRow>(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM community_member
-            WHERE user_id = $1 AND community_id = $2 AND role >= 2
-        ) OR EXISTS(
-            SELECT 1 FROM community WHERE id = $2 AND user_id = $1
-        ) as exists
-        "#,
-    )
-    .bind(user_id)
-    .bind(community_id)
-    .fetch_one(pool)
-    .await?;
-
-    Ok(row.exists)
-}
 
 // ---------------------------------------------------------------------------
 // Helper: check if user is banned from the community
@@ -754,7 +733,7 @@ pub async fn delete_comment(
     let is_mod = if is_author {
         false
     } else {
-        is_community_mod(&pool, auth.user_id, existing.community_id).await?
+        crate::community::is_community_mod(&pool, auth.user_id, existing.community_id).await?
             || is_community_mod_by_post(&pool, auth.user_id, existing.post_id).await?
     };
 

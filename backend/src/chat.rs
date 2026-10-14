@@ -982,17 +982,8 @@ pub async fn ban_from_mod(
     State(pool): State<PgPool>,
     Json(req): Json<BanFromModRequest>,
 ) -> AppResult<Json<SuccessResponse>> {
-    // Require mod/owner of the community (role >= 2).
-    let role: i32 = sqlx::query_scalar(
-        "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
-    )
-    .bind(auth_user.user_id)
-    .bind(req.community_id)
-    .fetch_optional(&pool)
-    .await?
-    .flatten()
-    .ok_or_else(|| AppError::Forbidden("Forbidden".into()))?;
-    if role < 2 {
+    // Require mod/owner of the community, by the crate's one moderator check.
+    if !crate::community::is_community_mod(&pool, auth_user.user_id, req.community_id).await? {
         return Err(AppError::Forbidden("Forbidden".into()));
     }
 
