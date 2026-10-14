@@ -645,7 +645,9 @@ pub fn Submit() -> impl IntoView {
     view! {
         <h1 class="border-b border-slate-800 py-4 text-xl font-semibold text-slate-100">"New post"</h1>
 
-        {(!auth.is_logged_in()).then(|| view! {
+        // `move ||`: without it this is evaluated once, while the session is
+        // still resolving, and the notice stays for a signed-in user.
+        {move || (!auth.is_logged_in()).then(|| view! {
             <div class="my-4 rounded border border-slate-800 bg-slate-900/50 px-4 py-3 text-sm text-slate-300">
                 "You need an account to post. "
                 <A href="/login" attr:class="text-emerald-400 hover:underline">"Log in"</A>

@@ -96,8 +96,13 @@ impl Auth {
         state
     }
 
+    /// Tracking read: `username` starts `None` and becomes `Some` when
+    /// `/api/auth/me` answers, so a view that reads this untracked decides once,
+    /// while the session is still resolving, and never re-renders. That is how
+    /// the submit page came to tell a signed-in user "You need an account to
+    /// post" underneath a header offering "Log out".
     pub fn is_logged_in(&self) -> bool {
-        self.username.get_untracked().is_some()
+        self.username.get().is_some()
     }
 
     pub fn start_session(&self, auth: &api::Auth) {
