@@ -63,6 +63,9 @@ pub struct PostResponse {
     /// post was created. Read by the viewer's `ignore_reposters` filter and,
     /// for the Blur / Transparent settings, by the client.
     pub from_reposter: bool,
+    /// Community flair, from `rss_feed.flair_id` for ingested feed posts
+    /// (pyfedi's `Post.flair_id`).
+    pub flair_id: Option<i64>,
     pub r#type: String,
 }
 
@@ -355,6 +358,7 @@ async fn fetch_post(pool: &PgPool, post_id: i64) -> AppResult<PostResponse> {
             p.ai_generated,
             p.from_bot,
             p.from_reposter,
+            p.flair_id,
             p.type
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
@@ -458,6 +462,7 @@ pub async fn list_posts(
             p.ai_generated,
             p.from_bot,
             p.from_reposter,
+            p.flair_id,
             p.type
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
@@ -527,80 +532,86 @@ pub async fn create_post(
     // creation rather than at read time on purpose: the flag describes the post
     // as it was posted, so un-flagging an account does not retroactively change
     // posts that were already marked.
-    let (from_bot, from_reposter) = author_provenance(&pool, auth.user_id).await?;
+    let post_id = insert_post(
+        &pool,
+        auth.user_id,
+        req.community_id,
+        &req.title,
+        req.body.as_deref(),
+        req.url.as_deref(),
+        &req.post_type.unwrap_or_else(|| "link".to_string()),
+        req.nsfw.unwrap_or(false),
+        req.language_id,
+        None,
+    )
+    .await?;
 
-    let slug = slugify(&req.title);
-    let post_type = req.post_type.unwrap_or_else(|| "link".to_string());
-    let nsfw = req.nsfw.unwrap_or(false);
+    // Fetch the full post with joined names for the response
+    let full_post = fetch_post(&pool, post_id).await?;
 
-    let post = sqlx::query_as::<_, PostResponse>(
+    // ── ActivityPub: enqueue a Create activity to the author's followers ──
+    crate::activitypub::enqueue_post_create(&pool, auth.user_id, post_id).await?;
+
+    Ok(Json(full_post))
+}
+
+/// Insert a post and return its id. **The single definition of "create a
+/// post"**: the HTTP handler above and RSS ingestion both call it, so the
+/// provenance stamp, the slug and the rendered `body_html` cannot drift between
+/// the two — `body_html` was read by four handlers and computed by none for
+/// exactly that reason (see `markdown.rs`).
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_post(
+    pool: &PgPool,
+    author_id: i64,
+    community_id: i64,
+    title: &str,
+    body: Option<&str>,
+    url: Option<&str>,
+    post_type: &str,
+    nsfw: bool,
+    language_id: Option<i64>,
+    flair_id: Option<i64>,
+) -> AppResult<i64> {
+    let (from_bot, from_reposter) = author_provenance(pool, author_id).await?;
+    let slug = slugify(title);
+
+    let post_id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO post (
             user_id, community_id, title, slug, body, body_html, url,
             nsfw, language_id, type, comments_enabled, deleted,
             created_at, posted_at, score, up_votes, down_votes, reply_count,
-            from_bot, from_reposter,
+            from_bot, from_reposter, flair_id,
             search_vector
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7,
             $8, $9, $10, TRUE, FALSE,
             NOW(), NOW(), 0, 0, 0, 0,
-            $11, $12,
+            $11, $12, $13,
             to_tsvector('simple', $3 || ' ' || COALESCE($5, ''))
         )
-        RETURNING
-            id,
-            title,
-            body,
-            body_html,
-            url,
-            slug,
-            community_id,
-            NULL AS community_name,
-            user_id,
-            NULL AS author_username,
-            created_at,
-            posted_at,
-            edited_at,
-            score,
-            up_votes,
-            down_votes,
-            reply_count,
-            comments_enabled,
-            nsfw,
-            nsfl,
-            sticky,
-            instance_sticky,
-            deleted,
-            ai_generated,
-            from_bot,
-            from_reposter,
-            type
+        RETURNING id
         "#,
     )
-    .bind(auth.user_id)
-    .bind(req.community_id)
-    .bind(&req.title)
+    .bind(author_id)
+    .bind(community_id)
+    .bind(title)
     .bind(&slug)
-    .bind(&req.body)
-    .bind(crate::markdown::to_html_opt(req.body.as_deref()))
-    .bind(&req.url)
+    .bind(body)
+    .bind(crate::markdown::to_html_opt(body))
+    .bind(url)
     .bind(nsfw)
-    .bind(req.language_id)
+    .bind(language_id)
     .bind(post_type)
     .bind(from_bot)
     .bind(from_reposter)
-    .fetch_one(&pool)
+    .bind(flair_id)
+    .fetch_one(pool)
     .await?;
 
-    // Fetch the full post with joined names for the response
-    let full_post = fetch_post(&pool, post.id).await?;
-
-    // ── ActivityPub: enqueue a Create activity to the author's followers ──
-    crate::activitypub::enqueue_post_create(&pool, auth.user_id, post.id).await?;
-
-    Ok(Json(full_post))
+    Ok(post_id)
 }
 
 // ---------------------------------------------------------------------------

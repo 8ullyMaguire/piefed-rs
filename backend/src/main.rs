@@ -39,6 +39,8 @@ mod post_move;
 mod profile;
 mod reaction;
 mod rss;
+mod rss_feeds;
+mod rss_ingest;
 mod scheduled_post;
 mod search;
 mod tag;
@@ -135,6 +137,15 @@ async fn main() {
         .route("/{id}/report", axum_post(community::report_community))
         .route("/{id}/settings", get(community_settings::get_settings))
         .route("/{id}/settings", axum_post(community_settings::update_settings))
+        // RSS feeds the community aggregates. POST for the update too, which is
+        // what every other edit in this router does (`edit_post`).
+        .route("/{id}/rss-feeds", get(rss_feeds::list_feeds))
+        .route("/{id}/rss-feeds", axum_post(rss_feeds::create_feed))
+        .route("/{id}/rss-feeds/{feed_id}", axum_post(rss_feeds::update_feed))
+        .route(
+            "/{id}/rss-feeds/{feed_id}",
+            axum::routing::delete(rss_feeds::delete_feed),
+        )
         .with_state(pool.clone());
 
     // ── Vote routes ──────────────────────────────────────────────
@@ -240,6 +251,8 @@ async fn main() {
         .route("/instances/{id}/trust", axum_post(admin::trust_instance))
         .route("/registration/approve/{id}", axum_post(admin::approve_registration))
         .route("/registration/deny/{id}", axum_post(admin::deny_registration))
+        // Runs the RSS sweep now instead of waiting for the ticker.
+        .route("/rss/run", axum_post(rss_feeds::run_now))
         .with_state(pool.clone());
 
     // ── Instance/Federation routes ───────────────────────────────
@@ -318,7 +331,7 @@ async fn main() {
                 serve_frontend(uri).await
             },
         ))
-        .with_state(pool)
+        .with_state(pool.clone())
         .layer(CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(Any)
@@ -350,6 +363,39 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // ── RSS feed ticker ──────────────────────────────────────────
+    // pyfedi runs `rss_feeds()` under celery beat. There is no task queue in
+    // this build, so a plain interval task takes its place — same rules, same
+    // function the admin endpoint calls. `RSS_TICK_SECONDS=0` disables it (the
+    // endpoint still works), which is what the test suite sets so a run cannot
+    // have real HTTP fetches happening behind it.
+    let tick_seconds: u64 = std::env::var("RSS_TICK_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    if tick_seconds > 0 {
+        let tick_pool = pool.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(tick_seconds));
+            interval.tick().await; // the first tick is immediate; wait a period
+            loop {
+                interval.tick().await;
+                match rss_ingest::process_due_feeds(&tick_pool, 25, None).await {
+                    Ok(summary) if summary.feeds_due > 0 => tracing::info!(
+                        "rss: {} due, {} ok, {} failed, {} posts",
+                        summary.feeds_due,
+                        summary.feeds_ok,
+                        summary.feeds_failed,
+                        summary.posts_created
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("rss tick failed: {}", e),
+                }
+            }
+        });
+    }
+
     axum::serve(listener, app.into_make_service()).await.unwrap();
 }
 

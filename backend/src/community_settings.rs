@@ -169,7 +169,7 @@ pub struct UpdateCommunitySettingsRequest {
 // Helper: check moderator status (role >= 2 means mod or owner)
 // ---------------------------------------------------------------------------
 
-async fn require_community_mod(
+pub(crate) async fn require_community_mod(
     pool: &PgPool,
     user_id: i64,
     community_id: i64,

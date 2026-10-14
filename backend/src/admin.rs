@@ -11,7 +11,7 @@ use crate::error::{AppError, AppResult};
 // ---------------------------------------------------------------------------
 // Helper: verify caller is admin via user_role + role tables
 // ---------------------------------------------------------------------------
-async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
+pub(crate) async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
     let is_admin: bool = sqlx::query_scalar(
         r#"
         SELECT EXISTS (

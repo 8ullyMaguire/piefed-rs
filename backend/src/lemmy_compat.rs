@@ -37,7 +37,7 @@ fn base_url() -> String {
 }
 
 /// SHA-256 hex digest (pyfedi's `sha256_digest`).
-fn sha256_hex(input: &str) -> String {
+pub(crate) fn sha256_hex(input: &str) -> String {
     let digest = hash(MessageDigest::sha256(), input.as_bytes())
         .expect("sha256 digest of input");
     digest.iter().map(|b| format!("{:02x}", b)).collect()
