@@ -9,6 +9,21 @@
 </head>
 <body>
     <main id="root"></main>
-    <script type="module" src="/pkg/pyfedi.js"></script>
+    <!-- pyfedi.js is a wasm-bindgen `--target web` module: it EXPORTS its
+         initialiser as the default export and never calls it. A plain
+         <script src="..."> only loads the file, so the wasm was never
+         instantiated, main() never ran, mount_to_body never executed, and the
+         page was blank white with nothing in the console but the network log. -->
+    <script type="module">
+      import init from "/pkg/pyfedi.js";
+      try {
+        await init();   // instantiates the wasm and runs main()
+      } catch (e) {
+        // A failed start must be visible: the shell has no server-rendered
+        // content, so silence here is indistinguishable from a working page.
+        document.getElementById("root").textContent = "Failed to start: " + e;
+        throw e;
+      }
+    </script>
 </body>
 </html>
