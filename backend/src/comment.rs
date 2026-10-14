@@ -1,9 +1,12 @@
-use axum::{extract::{State, Path, Query}, Json};
+use crate::auth_middleware::{AuthUser, OptionalAuthUser};
+use crate::error::{AppError, AppResult};
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use chrono::{DateTime, Utc};
-use crate::auth_middleware::AuthUser;
-use crate::error::{AppError, AppResult};
 
 // ---------------------------------------------------------------------------
 // Request / Response types
@@ -12,9 +15,9 @@ use crate::error::{AppError, AppResult};
 #[derive(Debug, Deserialize)]
 pub struct ListCommentsQuery {
     pub post_id: i64,
-    pub sort: Option<String>,     // "new" | "top" | "old" (default "new")
-    pub page: Option<i64>,        // 1-based page
-    pub per_page: Option<i64>,    // max 100
+    pub sort: Option<String>,  // "new" | "top" | "old" (default "new")
+    pub page: Option<i64>,     // 1-based page
+    pub per_page: Option<i64>, // max 100
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,7 +156,11 @@ fn row_to_response(row: &CommentRow, username: &str) -> CommentResponse {
         post_id: row.post_id,
         user_id: row.user_id,
         username: username.to_string(),
-        body: if row.deleted { "[deleted]".to_string() } else { row.body.clone() },
+        body: if row.deleted {
+            "[deleted]".to_string()
+        } else {
+            row.body.clone()
+        },
         parent_id: row.parent_id,
         root_id: row.root_id,
         depth: row.depth,
@@ -187,20 +194,19 @@ async fn fetch_comment_with_username(
                replies_enabled, edited_at, created_at
         FROM post_reply
         WHERE id = $1
-        "#
+        "#,
     )
     .bind(comment_id)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| AppError::NotFound("Comment not found".to_string()))?;
 
-    let username: (String,) = sqlx::query_as(
-        r#"SELECT COALESCE(user_name, '[deleted]') FROM "user" WHERE id = $1"#
-    )
-    .bind(row.user_id)
-    .fetch_optional(pool)
-    .await?
-    .unwrap_or(("[deleted]".to_string(),));
+    let username: (String,) =
+        sqlx::query_as(r#"SELECT COALESCE(user_name, '[deleted]') FROM "user" WHERE id = $1"#)
+            .bind(row.user_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(("[deleted]".to_string(),));
 
     Ok((row, username.0))
 }
@@ -209,11 +215,7 @@ async fn fetch_comment_with_username(
 // Helper: check if user is moderator of the community
 // ---------------------------------------------------------------------------
 
-async fn is_community_mod(
-    pool: &PgPool,
-    user_id: i64,
-    community_id: i64,
-) -> AppResult<bool> {
+async fn is_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
     let row = sqlx::query_as::<_, BoolRow>(
         r#"
         SELECT EXISTS(
@@ -222,7 +224,7 @@ async fn is_community_mod(
         ) OR EXISTS(
             SELECT 1 FROM community WHERE id = $2 AND user_id = $1
         ) as exists
-        "#
+        "#,
     )
     .bind(user_id)
     .bind(community_id)
@@ -236,11 +238,7 @@ async fn is_community_mod(
 // Helper: check if user is banned from the community
 // ---------------------------------------------------------------------------
 
-async fn is_community_banned(
-    pool: &PgPool,
-    user_id: i64,
-    community_id: i64,
-) -> AppResult<bool> {
+async fn is_community_banned(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
     let row = sqlx::query_as::<_, BoolRow>(
         r#"
         SELECT EXISTS(
@@ -249,7 +247,7 @@ async fn is_community_banned(
               AND community_id = $2
               AND (banned_until IS NULL OR banned_until > NOW())
         ) as exists
-        "#
+        "#,
     )
     .bind(user_id)
     .bind(community_id)
@@ -263,11 +261,7 @@ async fn is_community_banned(
 // Helper: check mod status via post -> community join
 // ---------------------------------------------------------------------------
 
-async fn is_community_mod_by_post(
-    pool: &PgPool,
-    user_id: i64,
-    post_id: i64,
-) -> AppResult<bool> {
+async fn is_community_mod_by_post(pool: &PgPool, user_id: i64, post_id: i64) -> AppResult<bool> {
     let row = sqlx::query_as::<_, BoolRow>(
         r#"
         SELECT EXISTS(
@@ -285,7 +279,7 @@ async fn is_community_mod_by_post(
                   )
               )
         ) as exists
-        "#
+        "#,
     )
     .bind(post_id)
     .bind(user_id)
@@ -301,6 +295,7 @@ async fn is_community_mod_by_post(
 
 pub async fn list_comments(
     State(pool): State<PgPool>,
+    auth: OptionalAuthUser,
     Query(params): Query<ListCommentsQuery>,
 ) -> AppResult<Json<CommentListResponse>> {
     let page = params.page.unwrap_or(1).max(1);
@@ -314,10 +309,19 @@ pub async fn list_comments(
         _ => "ORDER BY created_at DESC", // "new" or default
     };
 
+    // A viewer who has asked to hide bot or reposter content should not meet it
+    // in a thread either: pyfedi filters reply listings too (`post_replies` and
+    // `get_comment_branch`, `app/post/util.py`). The count takes the same filter
+    // as the page, or `total` would promise comments the page cannot show.
+    let visibility =
+        crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
+    let reply_filter = visibility.comment_predicates("pr").join(" ");
+
     // Count total comments for this post
-    let total: i64 = sqlx::query_as::<_, CountRow>(
-        "SELECT COUNT(*) as count FROM post_reply WHERE post_id = $1"
-    )
+    let total: i64 = sqlx::query_as::<_, CountRow>(&format!(
+        "SELECT COUNT(*) as count FROM post_reply pr WHERE pr.post_id = $1 {}",
+        reply_filter
+    ))
     .bind(params.post_id)
     .fetch_one(&pool)
     .await?
@@ -334,9 +338,10 @@ pub async fn list_comments(
         FROM post_reply pr
         WHERE pr.post_id = $1
         {}
+        {}
         LIMIT $2 OFFSET $3
         "#,
-        order_clause
+        reply_filter, order_clause
     );
 
     let rows = sqlx::query_as::<_, CommentRow>(&sql)
@@ -344,7 +349,7 @@ pub async fn list_comments(
         .bind(per_page)
         .bind(offset)
         .fetch_all(&pool)
-    .await?;
+        .await?;
 
     // Batch-fetch usernames for all unique user_ids in the result
     let user_ids: Vec<i64> = rows.iter().map(|r| r.user_id).collect();
@@ -352,7 +357,7 @@ pub async fn list_comments(
         std::collections::HashMap::new()
     } else {
         let usernames: Vec<(i64, String)> = sqlx::query_as(
-            r#"SELECT id, COALESCE(user_name, '[deleted]') FROM "user" WHERE id = ANY($1)"#
+            r#"SELECT id, COALESCE(user_name, '[deleted]') FROM "user" WHERE id = ANY($1)"#,
         )
         .bind(&user_ids)
         .fetch_all(&pool)
@@ -360,12 +365,16 @@ pub async fn list_comments(
         usernames.into_iter().collect()
     };
 
-    let comments: Vec<CommentResponse> = rows.iter().map(|row| {
-        let username = username_map.get(&row.user_id)
-            .cloned()
-            .unwrap_or_else(|| "[deleted]".to_string());
-        row_to_response(row, &username)
-    }).collect();
+    let comments: Vec<CommentResponse> = rows
+        .iter()
+        .map(|row| {
+            let username = username_map
+                .get(&row.user_id)
+                .cloned()
+                .unwrap_or_else(|| "[deleted]".to_string());
+            row_to_response(row, &username)
+        })
+        .collect();
 
     Ok(Json(CommentListResponse {
         comments,
@@ -392,7 +401,7 @@ pub async fn get_comment(
         SELECT id, title, body, community_id, user_id, reply_count, comments_enabled
         FROM post
         WHERE id = $1
-        "#
+        "#,
     )
     .bind(row.post_id)
     .fetch_optional(&pool)
@@ -444,10 +453,14 @@ pub async fn create_comment(
     // Validate body is not empty
     let trimmed = req.body.trim();
     if trimmed.is_empty() {
-        return Err(AppError::Validation("Comment body cannot be empty".to_string()));
+        return Err(AppError::Validation(
+            "Comment body cannot be empty".to_string(),
+        ));
     }
     if trimmed.len() > 10_000 {
-        return Err(AppError::Validation("Comment body exceeds 10000 characters".to_string()));
+        return Err(AppError::Validation(
+            "Comment body exceeds 10000 characters".to_string(),
+        ));
     }
 
     // Fetch the post to validate it exists and is not locked
@@ -456,7 +469,7 @@ pub async fn create_comment(
         SELECT id, title, body, community_id, user_id, reply_count, comments_enabled
         FROM post
         WHERE id = $1 AND deleted = FALSE
-        "#
+        "#,
     )
     .bind(req.post_id)
     .fetch_optional(&pool)
@@ -464,7 +477,9 @@ pub async fn create_comment(
     .ok_or_else(|| AppError::NotFound("Post not found or has been deleted".to_string()))?;
 
     if !post.comments_enabled {
-        return Err(AppError::Forbidden("Comments are disabled on this post".to_string()));
+        return Err(AppError::Forbidden(
+            "Comments are disabled on this post".to_string(),
+        ));
     }
 
     // Check if user is banned from comments globally
@@ -477,12 +492,16 @@ pub async fn create_comment(
     .exists;
 
     if user_banned {
-        return Err(AppError::Forbidden("You are banned from posting comments".to_string()));
+        return Err(AppError::Forbidden(
+            "You are banned from posting comments".to_string(),
+        ));
     }
 
     // Check if user is banned from this community
     if is_community_banned(&pool, auth.user_id, post.community_id).await? {
-        return Err(AppError::Forbidden("You are banned from this community".to_string()));
+        return Err(AppError::Forbidden(
+            "You are banned from this community".to_string(),
+        ));
     }
 
     // Determine threading fields
@@ -496,21 +515,27 @@ pub async fn create_comment(
                    replies_enabled, edited_at, created_at
             FROM post_reply
             WHERE id = $1 AND post_id = $2
-            "#
+            "#,
         )
         .bind(parent_id_val)
         .bind(req.post_id)
         .fetch_optional(&pool)
         .await?
-        .ok_or_else(|| AppError::NotFound(
-            "Parent comment not found or does not belong to this post".to_string(),
-        ))?;
+        .ok_or_else(|| {
+            AppError::NotFound(
+                "Parent comment not found or does not belong to this post".to_string(),
+            )
+        })?;
 
         if parent.deleted {
-            return Err(AppError::BadRequest("Cannot reply to a deleted comment".to_string()));
+            return Err(AppError::BadRequest(
+                "Cannot reply to a deleted comment".to_string(),
+            ));
         }
         if !parent.replies_enabled {
-            return Err(AppError::Forbidden("Replies are disabled on this comment".to_string()));
+            return Err(AppError::Forbidden(
+                "Replies are disabled on this comment".to_string(),
+            ));
         }
 
         let new_depth = parent.depth + 1;
@@ -535,22 +560,28 @@ pub async fn create_comment(
         (None, None, 0, vec![])
     };
 
+    // Stamp the author's provenance, exactly as `post::insert_post` does. A
+    // reply carries `from_bot` and no reposter flag (upstream's `PostReply`),
+    // and the viewer filter in `list_comments` reads that column — so a reply
+    // written without this is a reply no viewer can ever hide.
+    let (from_bot, _from_reposter) = crate::post::author_provenance(&pool, auth.user_id).await?;
+
     // Insert the comment
     let row = sqlx::query_as::<_, CommentRow>(
         r#"
         INSERT INTO post_reply (
             user_id, post_id, community_id, parent_id, root_id,
-            depth, path, body, body_html, created_at, posted_at
+            depth, path, body, body_html, created_at, posted_at, from_bot
         )
         VALUES (
             $1, $2, $3, $4, $5,
-            $6, $7, $8, $9, NOW(), NOW()
+            $6, $7, $8, $9, NOW(), NOW(), $10
         )
         RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                   score, up_votes, down_votes, child_count,
                   distinguished, answer, deleted, deleted_by,
                   replies_enabled, edited_at, created_at
-        "#
+        "#,
     )
     .bind(auth.user_id)
     .bind(req.post_id)
@@ -561,42 +592,35 @@ pub async fn create_comment(
     .bind(&path)
     .bind(trimmed)
     .bind(crate::markdown::to_html(trimmed))
+    .bind(from_bot)
     .fetch_one(&pool)
     .await?;
 
     // Update parent comment's child_count if this is a reply
     if let Some(pid) = parent_id {
-        sqlx::query(
-            "UPDATE post_reply SET child_count = child_count + 1 WHERE id = $1"
-        )
-        .bind(pid)
-        .execute(&pool)
-        .await?;
+        sqlx::query("UPDATE post_reply SET child_count = child_count + 1 WHERE id = $1")
+            .bind(pid)
+            .execute(&pool)
+            .await?;
     }
 
     // Increment reply_count on the post
-    sqlx::query(
-        "UPDATE post SET reply_count = reply_count + 1, last_active = NOW() WHERE id = $1"
-    )
-    .bind(req.post_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("UPDATE post SET reply_count = reply_count + 1, last_active = NOW() WHERE id = $1")
+        .bind(req.post_id)
+        .execute(&pool)
+        .await?;
 
     // Update community post_reply_count
-    sqlx::query(
-        "UPDATE community SET post_reply_count = post_reply_count + 1 WHERE id = $1"
-    )
-    .bind(post.community_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("UPDATE community SET post_reply_count = post_reply_count + 1 WHERE id = $1")
+        .bind(post.community_id)
+        .execute(&pool)
+        .await?;
 
     // Update user's post_reply_count
-    sqlx::query(
-        r#"UPDATE "user" SET post_reply_count = post_reply_count + 1 WHERE id = $1"#
-    )
-    .bind(auth.user_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query(r#"UPDATE "user" SET post_reply_count = post_reply_count + 1 WHERE id = $1"#)
+        .bind(auth.user_id)
+        .execute(&pool)
+        .await?;
 
     let response = row_to_response(&row, &auth.username);
 
@@ -618,10 +642,14 @@ pub async fn edit_comment(
 ) -> AppResult<Json<CommentResponse>> {
     let trimmed = req.body.trim();
     if trimmed.is_empty() {
-        return Err(AppError::Validation("Comment body cannot be empty".to_string()));
+        return Err(AppError::Validation(
+            "Comment body cannot be empty".to_string(),
+        ));
     }
     if trimmed.len() > 10_000 {
-        return Err(AppError::Validation("Comment body exceeds 10000 characters".to_string()));
+        return Err(AppError::Validation(
+            "Comment body exceeds 10000 characters".to_string(),
+        ));
     }
 
     // Fetch the existing comment
@@ -629,12 +657,16 @@ pub async fn edit_comment(
 
     // Must be the author
     if existing.user_id != auth.user_id {
-        return Err(AppError::Forbidden("You can only edit your own comments".to_string()));
+        return Err(AppError::Forbidden(
+            "You can only edit your own comments".to_string(),
+        ));
     }
 
     // Cannot edit deleted comments
     if existing.deleted {
-        return Err(AppError::BadRequest("Cannot edit a deleted comment".to_string()));
+        return Err(AppError::BadRequest(
+            "Cannot edit a deleted comment".to_string(),
+        ));
     }
 
     // Update the comment
@@ -647,7 +679,7 @@ pub async fn edit_comment(
                   score, up_votes, down_votes, child_count,
                   distinguished, answer, deleted, deleted_by,
                   replies_enabled, edited_at, created_at
-        "#
+        "#,
     )
     .bind(trimmed)
     .bind(comment_id)
@@ -672,7 +704,9 @@ pub async fn delete_comment(
     let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
 
     if existing.deleted {
-        return Err(AppError::BadRequest("Comment is already deleted".to_string()));
+        return Err(AppError::BadRequest(
+            "Comment is already deleted".to_string(),
+        ));
     }
 
     // Must be author or moderator
@@ -696,7 +730,7 @@ pub async fn delete_comment(
         UPDATE post_reply
         SET deleted = TRUE, deleted_by = $1
         WHERE id = $2
-        "#
+        "#,
     )
     .bind(auth.user_id)
     .bind(comment_id)
@@ -704,16 +738,14 @@ pub async fn delete_comment(
     .await?;
 
     // Decrement reply_count on the post
-    sqlx::query(
-        "UPDATE post SET reply_count = GREATEST(reply_count - 1, 0) WHERE id = $1"
-    )
-    .bind(existing.post_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("UPDATE post SET reply_count = GREATEST(reply_count - 1, 0) WHERE id = $1")
+        .bind(existing.post_id)
+        .execute(&pool)
+        .await?;
 
     // Decrement community post_reply_count
     sqlx::query(
-        "UPDATE community SET post_reply_count = GREATEST(post_reply_count - 1, 0) WHERE id = $1"
+        "UPDATE community SET post_reply_count = GREATEST(post_reply_count - 1, 0) WHERE id = $1",
     )
     .bind(existing.community_id)
     .execute(&pool)
@@ -738,7 +770,9 @@ pub async fn lock_comment(
 
     // Must be moderator of the community
     if !is_community_mod_by_post(&pool, auth.user_id, existing.post_id).await? {
-        return Err(AppError::Forbidden("Only moderators can lock comments".to_string()));
+        return Err(AppError::Forbidden(
+            "Only moderators can lock comments".to_string(),
+        ));
     }
 
     let enable = match mode.as_str() {
@@ -815,15 +849,13 @@ pub async fn mark_answer(
     let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
 
     // Must be the post author
-    let post_user_id: Option<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM post WHERE id = $1"
-    )
-    .bind(existing.post_id)
-    .fetch_optional(&pool)
-    .await?;
+    let post_user_id: Option<i64> = sqlx::query_scalar("SELECT user_id FROM post WHERE id = $1")
+        .bind(existing.post_id)
+        .fetch_optional(&pool)
+        .await?;
 
-    let post_user_id = post_user_id
-        .ok_or_else(|| AppError::NotFound("Post not found".to_string()))?;
+    let post_user_id =
+        post_user_id.ok_or_else(|| AppError::NotFound("Post not found".to_string()))?;
 
     if post_user_id != auth.user_id {
         return Err(AppError::Forbidden(
@@ -838,7 +870,7 @@ pub async fn mark_answer(
         FROM post p
         JOIN community c ON p.community_id = c.id
         WHERE p.id = $1
-        "#
+        "#,
     )
     .bind(existing.post_id)
     .fetch_optional(&pool)
@@ -894,7 +926,7 @@ pub async fn toggle_bookmark(
         r#"
         SELECT post_reply_id FROM post_reply_bookmark
         WHERE user_id = $1 AND post_reply_id = $2
-        "#
+        "#,
     )
     .bind(auth.user_id)
     .bind(comment_id)
@@ -903,13 +935,11 @@ pub async fn toggle_bookmark(
 
     let bookmarked = if existing.is_some() {
         // Remove bookmark
-        sqlx::query(
-            "DELETE FROM post_reply_bookmark WHERE user_id = $1 AND post_reply_id = $2"
-        )
-        .bind(auth.user_id)
-        .bind(comment_id)
-        .execute(&pool)
-        .await?;
+        sqlx::query("DELETE FROM post_reply_bookmark WHERE user_id = $1 AND post_reply_id = $2")
+            .bind(auth.user_id)
+            .bind(comment_id)
+            .execute(&pool)
+            .await?;
         false
     } else {
         // Add bookmark
@@ -938,7 +968,9 @@ pub async fn report_comment(
 ) -> AppResult<Json<SuccessResponse>> {
     let reasons = req.reasons.trim();
     if reasons.is_empty() {
-        return Err(AppError::Validation("Report reasons cannot be empty".to_string()));
+        return Err(AppError::Validation(
+            "Report reasons cannot be empty".to_string(),
+        ));
     }
 
     // Fetch comment to get community_id and user_id
@@ -952,7 +984,7 @@ pub async fn report_comment(
           AND suspect_post_reply_id = $2
           AND type = 2
           AND status = 0
-        "#
+        "#,
     )
     .bind(auth.user_id)
     .bind(comment_id)
@@ -967,7 +999,11 @@ pub async fn report_comment(
 
     // Truncate description to max 256 chars
     let description = req.description.map(|d| {
-        if d.len() > 256 { d[..256].to_string() } else { d }
+        if d.len() > 256 {
+            d[..256].to_string()
+        } else {
+            d
+        }
     });
 
     // Insert report with type=2 (comment report)
@@ -980,7 +1016,7 @@ pub async fn report_comment(
             created_at, updated
         )
         VALUES ($1, $2, 2, $3, $4, $5, $6, $7, NOW(), NOW())
-        "#
+        "#,
     )
     .bind(reasons)
     .bind(description)

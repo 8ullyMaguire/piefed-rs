@@ -1,9 +1,12 @@
-use axum::{extract::{Path, Query, State}, Json};
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashMap;
 
-use crate::auth_middleware::AuthUser;
+use crate::auth_middleware::{AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
@@ -46,8 +49,12 @@ pub struct TagPostItem {
     pub title: String,
     pub url: Option<String>,
     pub body: Option<String>,
-    pub score: i64,
-    pub reply_count: i64,
+    // `post.score` and `post.reply_count` are INT4 (checked against the schema,
+    // not assumed). Decoding them as i64 compiles and then fails at runtime on
+    // the first request that reaches this handler — which, until the viewer
+    // filter tests called it, was no request at all.
+    pub score: i32,
+    pub reply_count: i32,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -110,12 +117,10 @@ pub async fn list(
         }))
     } else {
         let pattern = format!("%{}%", search);
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM tag WHERE name ILIKE $1",
-        )
-        .bind(&pattern)
-        .fetch_one(&pool)
-        .await?;
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tag WHERE name ILIKE $1")
+            .bind(&pattern)
+            .fetch_one(&pool)
+            .await?;
 
         let tags = sqlx::query_as::<_, TagRow>(
             "SELECT t.id, t.name, COUNT(pt.post_id) as post_count \
@@ -176,11 +181,10 @@ pub async fn create(
     // If a post_id was provided, link the tag to the post
     if let Some(post_id) = req.post_id {
         // Verify the post exists
-        let post_exists: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM post WHERE id = $1")
-                .bind(post_id)
-                .fetch_optional(&pool)
-                .await?;
+        let post_exists: Option<i64> = sqlx::query_scalar("SELECT id FROM post WHERE id = $1")
+            .bind(post_id)
+            .fetch_optional(&pool)
+            .await?;
         if post_exists.is_none() {
             return Err(AppError::NotFound("Post not found".into()));
         }
@@ -196,12 +200,10 @@ pub async fn create(
     }
 
     // Get updated post count
-    let post_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post_tag WHERE tag_id = $1",
-    )
-    .bind(tag.id)
-    .fetch_one(&pool)
-    .await?;
+    let post_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM post_tag WHERE tag_id = $1")
+        .bind(tag.id)
+        .fetch_one(&pool)
+        .await?;
 
     Ok(Json(TagResponse {
         id: tag.id,
@@ -213,6 +215,7 @@ pub async fn create(
 /// GET /api/tags/:name/posts — Get posts that have a given tag.
 pub async fn get_posts(
     State(pool): State<PgPool>,
+    auth: OptionalAuthUser,
     Path(tag_name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> AppResult<Json<TagPostsResponse>> {
@@ -236,21 +239,44 @@ pub async fn get_posts(
 
     let tag_id = tag_id.ok_or_else(|| AppError::NotFound("Tag not found".into()))?;
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post_tag WHERE tag_id = $1",
-    )
+    // The viewer's bot/reposter settings apply here as they do on the main
+    // listing (pyfedi's `show_tag`/`tag_posts` in `app/tag/routes.py`).
+    let visibility =
+        crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
+    let post_filter = visibility.predicates().join(" ");
+
+    // Joins `post` so the count is filtered the same way as the page — and so
+    // deleted posts stop being counted at all, which they were: the page never
+    // showed them, so `total` promised rows that could not appear.
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM post_tag pt JOIN post p ON p.id = pt.post_id \
+         WHERE pt.tag_id = $1 AND p.deleted = FALSE {}",
+        post_filter
+    ))
     .bind(tag_id)
     .fetch_one(&pool)
     .await?;
 
-    let posts = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, i64, i64, chrono::DateTime<chrono::Utc>)>(
+    let posts = sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            i32,
+            i32,
+            chrono::DateTime<chrono::Utc>,
+        ),
+    >(&format!(
         "SELECT p.id, p.title, p.url, p.body, p.score, p.reply_count, p.created_at \
-         FROM post p \
-         INNER JOIN post_tag pt ON p.id = pt.post_id \
-         WHERE pt.tag_id = $1 AND p.deleted = FALSE \
-         ORDER BY p.created_at DESC \
-         LIMIT $2 OFFSET $3",
-    )
+             FROM post p \
+             INNER JOIN post_tag pt ON p.id = pt.post_id \
+             WHERE pt.tag_id = $1 AND p.deleted = FALSE {} \
+             ORDER BY p.created_at DESC \
+             LIMIT $2 OFFSET $3",
+        post_filter
+    ))
     .bind(tag_id)
     .bind(per_page)
     .bind(offset)
@@ -259,15 +285,17 @@ pub async fn get_posts(
 
     let items = posts
         .into_iter()
-        .map(|(id, title, url, body, score, reply_count, created_at)| TagPostItem {
-            id,
-            title,
-            url,
-            body,
-            score,
-            reply_count,
-            created_at,
-        })
+        .map(
+            |(id, title, url, body, score, reply_count, created_at)| TagPostItem {
+                id,
+                title,
+                url,
+                body,
+                score,
+                reply_count,
+                created_at,
+            },
+        )
         .collect();
 
     Ok(Json(TagPostsResponse {

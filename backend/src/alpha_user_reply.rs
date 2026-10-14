@@ -9,13 +9,13 @@
 //! can't be called as plain functions), reusing only pub helpers:
 //! auth_middleware::create_token/revoke_token.
 
-use axum::{
-    extract::{Query, State},
-    Json,
-};
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
+};
+use axum::{
+    extract::{Query, State},
+    Json,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -341,7 +341,10 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/user/notifications", get(user_notifications))
         .route("/user/notification_state", put(user_notification_state))
         .route("/user/notifications_count", get(user_notifications_count))
-        .route("/user/mark_all_notifications_read", put(mark_all_notifications_read))
+        .route(
+            "/user/mark_all_notifications_read",
+            put(mark_all_notifications_read),
+        )
         .route("/user/verify_credentials", post(verify_credentials))
         .route("/user/set_flair", post(set_flair))
         .route("/user/follow", post(user_follow))
@@ -387,9 +390,9 @@ async fn domain_block(
     if domain.is_empty() {
         return Err(AppError::Validation("domain required".into()));
     }
-    let domain_id = crate::domain::get_or_create_domain(&pool, &domain).await?.ok_or_else(|| {
-        AppError::Validation(format!("could not resolve domain: {domain}"))
-    })?;
+    let domain_id = crate::domain::get_or_create_domain(&pool, &domain)
+        .await?
+        .ok_or_else(|| AppError::Validation(format!("could not resolve domain: {domain}")))?;
     sqlx::query(
         "INSERT INTO instance_ban (instance_id, user_id) VALUES ($1, $2) ON CONFLICT (instance_id, user_id) DO NOTHING",
     )
@@ -465,7 +468,9 @@ async fn user_login(
     }
     crate::activitypub::provision_local_actor(&pool, "user", user_id).await?;
     let jwt = create_token(user_id, &user_name)?;
-    Ok(Json(json!({"jwt": jwt, "user_id": user_id, "username": user_name})))
+    Ok(Json(
+        json!({"jwt": jwt, "user_id": user_id, "username": user_name}),
+    ))
 }
 
 async fn user_logout(
@@ -483,12 +488,11 @@ async fn user_logout(
 }
 
 async fn user_unread_count(State(pool): State<PgPool>, auth: AuthUser) -> AppResult<Json<Value>> {
-    let unread: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE",
-    )
-    .bind(auth.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let unread: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE")
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?;
     Ok(Json(json!({
         "replies": unread,
         "mentions": 0,
@@ -532,7 +536,11 @@ async fn user_replies(
             })
         })
         .collect();
-    let next_page = if items.len() as i64 == max { Some(page + 1) } else { None };
+    let next_page = if items.len() as i64 == max {
+        Some(page + 1)
+    } else {
+        None
+    };
     Ok(Json(json!({"replies": items, "next_page": next_page})))
 }
 
@@ -571,7 +579,11 @@ async fn user_mentions(
             })
         })
         .collect();
-    let next_page = if items.len() as i64 == max { Some(page + 1) } else { None };
+    let next_page = if items.len() as i64 == max {
+        Some(page + 1)
+    } else {
+        None
+    };
     Ok(Json(json!({"mentions": items, "next_page": next_page})))
 }
 
@@ -605,7 +617,11 @@ async fn user_media(
             })
         })
         .collect();
-    let next_page = if media.len() as i64 == max { Some(page + 1) } else { None };
+    let next_page = if media.len() as i64 == max {
+        Some(page + 1)
+    } else {
+        None
+    };
     Ok(Json(json!({"media": media, "next_page": next_page})))
 }
 
@@ -614,9 +630,10 @@ async fn user_block(
     auth: AuthUser,
     Json(body): Json<BlockBody>,
 ) -> AppResult<Json<Value>> {
-    let target = body.person_id.or(body.user_id).ok_or_else(|| {
-        AppError::Validation("person_id required".into())
-    })?;
+    let target = body
+        .person_id
+        .or(body.user_id)
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     if body.block {
         sqlx::query(
             "INSERT INTO user_block (user_id, blocked_id, created_at) VALUES ($1, $2, NOW()) ON CONFLICT (user_id, blocked_id) DO NOTHING",
@@ -626,13 +643,11 @@ async fn user_block(
         .execute(&pool)
         .await?;
     } else {
-        sqlx::query(
-            "DELETE FROM user_block WHERE user_id = $1 AND blocked_id = $2",
-        )
-        .bind(auth.user_id)
-        .bind(target)
-        .execute(&pool)
-        .await?;
+        sqlx::query("DELETE FROM user_block WHERE user_id = $1 AND blocked_id = $2")
+            .bind(auth.user_id)
+            .bind(target)
+            .execute(&pool)
+            .await?;
     }
     let person = fetch_person(&pool, target).await?;
     Ok(Json(json!({
@@ -661,7 +676,9 @@ async fn user_subscribe(
     auth: AuthUser,
     Json(body): Json<SubscribeBody>,
 ) -> AppResult<Json<Value>> {
-    let target = body.person_id.ok_or_else(|| AppError::Validation("person_id required".into()))?;
+    let target = body
+        .person_id
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     if target == auth.user_id {
         return Err(AppError::BadRequest("You cannot follow yourself".into()));
     }
@@ -803,13 +820,16 @@ async fn user_notifications(
             })
         })
         .collect();
-    let unread: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE",
-    )
-    .bind(auth.user_id)
-    .fetch_one(&pool)
-    .await?;
-    let next_page = if items.len() as i64 == max { Some(page + 1) } else { None };
+    let unread: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE")
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?;
+    let next_page = if items.len() as i64 == max {
+        Some(page + 1)
+    } else {
+        None
+    };
     Ok(Json(json!({
         "counts": {"unread": unread, "read": items.len() as i64 - unread, "total": items.len()},
         "items": items,
@@ -824,7 +844,9 @@ async fn user_notification_state(
     auth: AuthUser,
     Json(body): Json<NotificationStateBody>,
 ) -> AppResult<Json<Value>> {
-    let id = body.id.ok_or_else(|| AppError::Validation("id required".into()))?;
+    let id = body
+        .id
+        .ok_or_else(|| AppError::Validation("id required".into()))?;
     let read = body.state.unwrap_or(true);
     sqlx::query("UPDATE notification SET read = $1 WHERE id = $2 AND user_id = $3")
         .bind(read)
@@ -839,12 +861,11 @@ async fn user_notifications_count(
     State(pool): State<PgPool>,
     auth: AuthUser,
 ) -> AppResult<Json<Value>> {
-    let unread: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE",
-    )
-    .bind(auth.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let unread: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE")
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?;
     Ok(Json(json!({"count": unread})))
 }
 
@@ -859,10 +880,7 @@ async fn mark_all_notifications_read(
     Ok(Json(json!({"ok": "ok"})))
 }
 
-async fn verify_credentials(
-    State(pool): State<PgPool>,
-    auth: AuthUser,
-) -> AppResult<Json<Value>> {
+async fn verify_credentials(State(pool): State<PgPool>, auth: AuthUser) -> AppResult<Json<Value>> {
     let person = fetch_person(&pool, auth.user_id).await?;
     Ok(Json(json!({
         "person_view": {
@@ -907,9 +925,10 @@ async fn user_follow(
     auth: AuthUser,
     Json(body): Json<UserFollowBody>,
 ) -> AppResult<Json<Value>> {
-    let target = body.person_id.or(body.user_id).ok_or_else(|| {
-        AppError::Validation("person_id required".into())
-    })?;
+    let target = body
+        .person_id
+        .or(body.user_id)
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     if target == auth.user_id {
         return Err(AppError::BadRequest("You cannot follow yourself".into()));
     }
@@ -928,9 +947,10 @@ async fn user_unfollow(
     auth: AuthUser,
     Json(body): Json<UserFollowBody>,
 ) -> AppResult<Json<Value>> {
-    let target = body.person_id.or(body.user_id).ok_or_else(|| {
-        AppError::Validation("person_id required".into())
-    })?;
+    let target = body
+        .person_id
+        .or(body.user_id)
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     sqlx::query("DELETE FROM user_follower WHERE user_id = $1 AND follower_id = $2")
         .bind(target)
         .bind(auth.user_id)
@@ -968,9 +988,10 @@ async fn user_ban(
     if !is_admin_user(&pool, auth.user_id).await? {
         return Err(AppError::Forbidden("Admin privileges required".into()));
     }
-    let target = body.person_id.or(body.user_id).ok_or_else(|| {
-        AppError::Validation("person_id required".into())
-    })?;
+    let target = body
+        .person_id
+        .or(body.user_id)
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     sqlx::query("UPDATE \"user\" SET banned = TRUE WHERE id = $1")
         .bind(target)
         .execute(&pool)
@@ -986,9 +1007,10 @@ async fn user_unban(
     if !is_admin_user(&pool, auth.user_id).await? {
         return Err(AppError::Forbidden("Admin privileges required".into()));
     }
-    let target = body.person_id.or(body.user_id).ok_or_else(|| {
-        AppError::Validation("person_id required".into())
-    })?;
+    let target = body
+        .person_id
+        .or(body.user_id)
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     sqlx::query("UPDATE \"user\" SET banned = FALSE WHERE id = $1")
         .bind(target)
         .execute(&pool)
@@ -1004,21 +1026,26 @@ async fn user_register(
     let password = body.password.unwrap_or_default();
     let email = body.email;
     if username.len() < 3 || username.len() > 255 {
-        return Err(AppError::Validation("Username must be 3-255 characters".into()));
+        return Err(AppError::Validation(
+            "Username must be 3-255 characters".into(),
+        ));
     }
     if password.len() < 8 {
-        return Err(AppError::Validation("Password must be at least 8 characters".into()));
+        return Err(AppError::Validation(
+            "Password must be at least 8 characters".into(),
+        ));
     }
     if let Some(e) = &email {
         if !e.contains('@') {
             return Err(AppError::Validation("Invalid email address".into()));
         }
     }
-    let exists: bool = sqlx::query("SELECT EXISTS (SELECT 1 FROM \"user\" WHERE user_name = $1) AS ok")
-        .bind(&username)
-        .fetch_one(&pool)
-        .await?
-        .get("ok");
+    let exists: bool =
+        sqlx::query("SELECT EXISTS (SELECT 1 FROM \"user\" WHERE user_name = $1) AS ok")
+            .bind(&username)
+            .fetch_one(&pool)
+            .await?
+            .get("ok");
     if exists {
         return Err(AppError::Validation("Username already taken".into()));
     }
@@ -1039,7 +1066,9 @@ async fn user_register(
     let user_name: String = row.get("user_name");
     crate::activitypub::provision_local_actor(&pool, "user", user_id).await?;
     let jwt = create_token(user_id, &user_name)?;
-    Ok(Json(json!({"jwt": jwt, "user_id": user_id, "username": user_name})))
+    Ok(Json(
+        json!({"jwt": jwt, "user_id": user_id, "username": user_name}),
+    ))
 }
 
 async fn user_get_captcha() -> AppResult<Json<Value>> {
@@ -1060,14 +1089,15 @@ async fn get_comment(
     _auth: OptionalAuthUser,
     Query(q): Query<CommentGetQuery>,
 ) -> AppResult<Json<Value>> {
-    let id = q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
+    let id =
+        q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
     let cv = comment_view(&pool, id, None).await?;
     Ok(Json(json!({"comment_view": cv})))
 }
 
 async fn comment_list(
     State(pool): State<PgPool>,
-    _auth: OptionalAuthUser,
+    auth: OptionalAuthUser,
     Query(q): Query<CommentListQuery>,
 ) -> AppResult<Json<Value>> {
     let post_id = q.post_id;
@@ -1075,43 +1105,55 @@ async fn comment_list(
     let page = q.page.unwrap_or(1);
     let max = q.max.unwrap_or(20);
     let offset = (page - 1) * max;
+
+    // As in `comment::list_comments`: a viewer who has asked to hide bot or
+    // reposter content meets it in an alpha listing too (pyfedi filters reply
+    // listings in `app/post/util.py`). The table is unaliased in these three
+    // queries, so the predicate carries its name.
+    let visibility =
+        crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
+    let reply_filter = visibility.comment_predicates("post_reply").join(" ");
+
     let rows = if let Some(pid) = post_id {
-        sqlx::query(
+        sqlx::query(&format!(
             r#"
             SELECT id FROM post_reply
-            WHERE post_id = $1 AND deleted = FALSE
+            WHERE post_id = $1 AND deleted = FALSE {}
             ORDER BY created_at ASC
             LIMIT $2 OFFSET $3
             "#,
-        )
+            reply_filter
+        ))
         .bind(pid)
         .bind(max)
         .bind(offset)
         .fetch_all(&pool)
         .await?
     } else if let Some(par) = parent_id {
-        sqlx::query(
+        sqlx::query(&format!(
             r#"
             SELECT id FROM post_reply
-            WHERE parent_id = $1 AND deleted = FALSE
+            WHERE parent_id = $1 AND deleted = FALSE {}
             ORDER BY created_at ASC
             LIMIT $2 OFFSET $3
             "#,
-        )
+            reply_filter
+        ))
         .bind(par)
         .bind(max)
         .bind(offset)
         .fetch_all(&pool)
         .await?
     } else {
-        sqlx::query(
+        sqlx::query(&format!(
             r#"
             SELECT id FROM post_reply
-            WHERE deleted = FALSE
+            WHERE deleted = FALSE {}
             ORDER BY created_at DESC
             LIMIT $2 OFFSET $3
             "#,
-        )
+            reply_filter
+        ))
         .bind(max)
         .bind(offset)
         .fetch_all(&pool)
@@ -1122,7 +1164,11 @@ async fn comment_list(
         let cid: i64 = r.get("id");
         views.push(comment_view(&pool, cid, None).await?);
     }
-    let next_page = if views.len() as i64 == max { Some(page + 1) } else { None };
+    let next_page = if views.len() as i64 == max {
+        Some(page + 1)
+    } else {
+        None
+    };
     Ok(Json(json!({"comments": views, "next_page": next_page})))
 }
 
@@ -1131,7 +1177,9 @@ async fn create_comment(
     auth: AuthUser,
     Json(body): Json<CommentCreateBody>,
 ) -> AppResult<Json<Value>> {
-    let post_id = body.post_id.ok_or_else(|| AppError::Validation("post_id required".into()))?;
+    let post_id = body
+        .post_id
+        .ok_or_else(|| AppError::Validation("post_id required".into()))?;
     let content = body.content.unwrap_or_default();
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -1153,7 +1201,9 @@ async fn create_comment(
     let post_author: i64 = post.get("user_id");
     let comments_enabled: Option<bool> = post.get("comments_enabled");
     if comments_enabled == Some(false) {
-        return Err(AppError::Validation("Comments are disabled on this post".into()));
+        return Err(AppError::Validation(
+            "Comments are disabled on this post".into(),
+        ));
     }
     // Determine community for the reply
     let community_id = if let Some(par) = parent_id {
@@ -1165,10 +1215,14 @@ async fn create_comment(
     } else {
         post_community
     };
+    // Provenance, as in `comment::create_comment` and `post::insert_post`. The
+    // alpha reply list filters on this column; without it the filter is inert.
+    let (from_bot, _from_reposter) = crate::post::author_provenance(&pool, auth.user_id).await?;
+
     let row = sqlx::query(
         r#"
-        INSERT INTO post_reply (user_id, post_id, community_id, parent_id, root_id, depth, path, body, body_html, score, indexable, nsfw, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, TRUE, FALSE, NOW())
+        INSERT INTO post_reply (user_id, post_id, community_id, parent_id, root_id, depth, path, body, body_html, score, indexable, nsfw, created_at, from_bot)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, TRUE, FALSE, NOW(), $10)
         RETURNING id
         "#,
     )
@@ -1181,6 +1235,7 @@ async fn create_comment(
     .bind(if parent_id.is_some() { vec![post_id as i32] } else { vec![post_id as i32] })
     .bind(trimmed)
     .bind(crate::markdown::to_html(trimmed))
+    .bind(from_bot)
     .fetch_one(&pool)
     .await?;
     let comment_id: i64 = row.get("id");
@@ -1201,7 +1256,9 @@ async fn edit_comment(
     auth: AuthUser,
     Json(body): Json<CommentEditBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let content = body.content.unwrap_or_default();
     let owner: i64 = sqlx::query("SELECT user_id FROM post_reply WHERE id = $1")
         .bind(comment_id)
@@ -1227,7 +1284,9 @@ async fn delete_comment(
     auth: AuthUser,
     Json(body): Json<CommentDeleteBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let row = sqlx::query("SELECT user_id FROM post_reply WHERE id = $1")
         .bind(comment_id)
         .fetch_optional(&pool)
@@ -1249,7 +1308,9 @@ async fn comment_like(
     auth: AuthUser,
     Json(body): Json<CommentLikeBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let score = body.score.unwrap_or(1);
     if score == 0 {
         sqlx::query("DELETE FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2")
@@ -1280,7 +1341,9 @@ async fn comment_save(
     auth: AuthUser,
     Json(body): Json<CommentIdBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let exists: bool = sqlx::query(
         "SELECT EXISTS (SELECT 1 FROM post_reply_bookmark WHERE user_id = $1 AND post_reply_id = $2) AS ok",
     )
@@ -1311,7 +1374,9 @@ async fn comment_subscribe(
     auth: AuthUser,
     Json(body): Json<CommentIdBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let _ = (auth.user_id, comment_id, &pool);
     Ok(Json(json!({"ok": "ok"})))
 }
@@ -1321,7 +1386,9 @@ async fn comment_report(
     auth: AuthUser,
     Json(body): Json<CommentReportBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let reason = body.reason.unwrap_or_default();
     let row = sqlx::query(
         r#"
@@ -1392,7 +1459,11 @@ async fn comment_report_list(
             })
         })
         .collect();
-    let next_page = if items.len() as i64 == max { Some(page + 1) } else { None };
+    let next_page = if items.len() as i64 == max {
+        Some(page + 1)
+    } else {
+        None
+    };
     Ok(Json(json!({"reports": items, "next_page": next_page})))
 }
 
@@ -1401,7 +1472,9 @@ async fn comment_report_resolve(
     auth: AuthUser,
     Json(body): Json<CommentResolveBody>,
 ) -> AppResult<Json<Value>> {
-    let report_id = body.report_id.ok_or_else(|| AppError::Validation("report_id required".into()))?;
+    let report_id = body
+        .report_id
+        .ok_or_else(|| AppError::Validation("report_id required".into()))?;
     let resolved = body.resolved.unwrap_or(true);
     if !is_admin_user(&pool, auth.user_id).await? {
         return Err(AppError::Forbidden("Admin privileges required".into()));
@@ -1419,7 +1492,9 @@ async fn comment_remove(
     auth: AuthUser,
     Json(body): Json<CommentRemoveBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let removed = body.removed.unwrap_or(true);
     let row = sqlx::query(
         r#"
@@ -1478,7 +1553,9 @@ async fn comment_mark_as_answer(
     auth: AuthUser,
     Json(body): Json<CommentIdBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let row = sqlx::query("SELECT post_id FROM post_reply WHERE id = $1")
         .bind(comment_id)
         .fetch_optional(&pool)
@@ -1492,7 +1569,9 @@ async fn comment_mark_as_answer(
         .await?
         .get("user_id");
     if post_author != auth.user_id {
-        return Err(AppError::Forbidden("Only the post author can mark the answer".into()));
+        return Err(AppError::Forbidden(
+            "Only the post author can mark the answer".into(),
+        ));
     }
     sqlx::query("UPDATE post_reply SET is_answer = TRUE WHERE id = $1")
         .bind(comment_id)
@@ -1506,14 +1585,14 @@ async fn comment_distinguish(
     auth: AuthUser,
     Json(body): Json<CommentIdBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
-    let row = sqlx::query(
-        "SELECT pr.community_id FROM post_reply pr WHERE pr.id = $1",
-    )
-    .bind(comment_id)
-    .fetch_optional(&pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("comment".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let row = sqlx::query("SELECT pr.community_id FROM post_reply pr WHERE pr.id = $1")
+        .bind(comment_id)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("comment".into()))?;
     let community_id: Option<i64> = row.get("community_id");
     let is_mod = if let Some(cid) = community_id {
         sqlx::query(
@@ -1542,14 +1621,14 @@ async fn comment_lock(
     auth: AuthUser,
     Json(body): Json<CommentIdBody>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = body.comment_id.ok_or_else(|| AppError::Validation("comment_id required".into()))?;
-    let row = sqlx::query(
-        "SELECT pr.community_id FROM post_reply pr WHERE pr.id = $1",
-    )
-    .bind(comment_id)
-    .fetch_optional(&pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("comment".into()))?;
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let row = sqlx::query("SELECT pr.community_id FROM post_reply pr WHERE pr.id = $1")
+        .bind(comment_id)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("comment".into()))?;
     let community_id: Option<i64> = row.get("community_id");
     let is_mod = if let Some(cid) = community_id {
         sqlx::query(
@@ -1578,7 +1657,8 @@ async fn comment_like_list(
     _auth: AuthUser,
     Query(q): Query<CommentGetQuery>,
 ) -> AppResult<Json<Value>> {
-    let comment_id = q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
+    let comment_id =
+        q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
     let rows = sqlx::query(
         r#"
         SELECT u.id, u.user_name, u.title, u.banned, u.deleted, u.bot,
@@ -1674,14 +1754,12 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
     };
 
     let my_vote: Option<i32> = if let Some(v) = viewer {
-        sqlx::query(
-            "SELECT value FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2",
-        )
-        .bind(v)
-        .bind(comment_id)
-        .fetch_optional(pool)
-        .await?
-        .map(|r| r.get::<i32, _>("value"))
+        sqlx::query("SELECT value FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2")
+            .bind(v)
+            .bind(comment_id)
+            .fetch_optional(pool)
+            .await?
+            .map(|r| r.get::<i32, _>("value"))
     } else {
         None
     };

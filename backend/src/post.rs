@@ -15,7 +15,7 @@ use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
 pub struct ListPostsQuery {
-    pub sort: Option<String>,       // hot | new | top | old
+    pub sort: Option<String>, // hot | new | top | old
     pub community_id: Option<i64>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
@@ -149,11 +149,7 @@ fn slugify(title: &str) -> String {
 // Helpers: permission checks
 // ---------------------------------------------------------------------------
 
-async fn require_community_mod(
-    pool: &PgPool,
-    user_id: i64,
-    community_id: i64,
-) -> AppResult<()> {
+async fn require_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
     // role >= 2 means mod or owner
     let row = sqlx::query_scalar::<_, i32>(
         "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
@@ -200,12 +196,11 @@ async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
 }
 
 async fn require_community_exists(pool: &PgPool, community_id: i64) -> AppResult<()> {
-    let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)",
-    )
-    .bind(community_id)
-    .fetch_one(pool)
-    .await?;
+    let exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)")
+            .bind(community_id)
+            .fetch_one(pool)
+            .await?;
 
     if exists {
         Ok(())
@@ -261,10 +256,7 @@ pub struct ViewerVisibility {
     pub hide_reposters: bool,
 }
 
-pub async fn viewer_visibility(
-    pool: &PgPool,
-    viewer: Option<i64>,
-) -> AppResult<ViewerVisibility> {
+pub async fn viewer_visibility(pool: &PgPool, viewer: Option<i64>) -> AppResult<ViewerVisibility> {
     let Some(user_id) = viewer else {
         return Ok(ViewerVisibility {
             hide_bots: false,
@@ -290,18 +282,43 @@ pub async fn viewer_visibility(
 }
 
 impl ViewerVisibility {
-    /// The `WHERE` fragments this viewer's settings imply. Literal SQL (no
-    /// binds) so a caller can append them to a query already using positional
-    /// parameters without renumbering anything.
-    pub fn predicates(&self) -> Vec<&'static str> {
+    /// The `WHERE` fragments this viewer's settings imply, for a **post** table
+    /// aliased `alias`. Literal SQL (no binds) so a caller can append them to a
+    /// query already using positional parameters without renumbering anything.
+    ///
+    /// The alias is a parameter because this filter has to hold on every
+    /// surface that shows posts — `/api/posts`, topics, tags, feeds, and the
+    /// alpha API — and each of those names the table differently. Hard-coding
+    /// one alias is how a listing ends up quietly unfiltered.
+    pub fn post_predicates(&self, alias: &str) -> Vec<String> {
         let mut out = Vec::new();
         if self.hide_bots {
-            out.push("AND p.from_bot = FALSE");
+            out.push(format!("AND {}.from_bot = FALSE", alias));
         }
         if self.hide_reposters {
-            out.push("AND p.from_reposter = FALSE");
+            out.push(format!("AND {}.from_reposter = FALSE", alias));
         }
         out
+    }
+
+    /// Post listings are aliased `p` throughout, which is what this returns.
+    pub fn predicates(&self) -> Vec<String> {
+        self.post_predicates("p")
+    }
+
+    /// The fragments that apply to a **reply** listing, aliased `alias`.
+    ///
+    /// Upstream collapses the two settings here: a reply carries `from_bot` and
+    /// no reposter flag, so `app/post/util.py` filters `PostReply.from_bot =
+    /// FALSE` when *either* setting is Hide. Filtering on the two flags
+    /// separately, as posts do, would leave a reposter's comments visible to a
+    /// viewer who asked to hide them — the two columns answer one question here.
+    pub fn comment_predicates(&self, alias: &str) -> Vec<String> {
+        if self.hide_bots || self.hide_reposters {
+            vec![format!("AND {}.from_bot = FALSE", alias)]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -311,7 +328,7 @@ impl ViewerVisibility {
 ///      from_reposter=user.reposter or user.reposter_override`
 /// The `*_override` flags exist so a moderator can mark an account that does not
 /// self-identify as one.
-async fn author_provenance(pool: &PgPool, user_id: i64) -> AppResult<(bool, bool)> {
+pub(crate) async fn author_provenance(pool: &PgPool, user_id: i64) -> AppResult<(bool, bool)> {
     let row: Option<(bool, bool)> = sqlx::query_as(
         r#"
         SELECT COALESCE(bot, FALSE) OR COALESCE(bot_override, FALSE),
@@ -627,13 +644,8 @@ pub async fn edit_post(
     // Fetch existing post to check ownership
     let existing = fetch_post(&pool, post_id).await?;
 
-    require_community_mod_or_author(
-        &pool,
-        auth.user_id,
-        existing.user_id,
-        existing.community_id,
-    )
-    .await?;
+    require_community_mod_or_author(&pool, auth.user_id, existing.user_id, existing.community_id)
+        .await?;
 
     // Build dynamic update
     let mut sets: Vec<String> = Vec::new();
@@ -683,9 +695,10 @@ pub async fn edit_post(
         query = query.bind(nsfw);
     }
 
-    query.fetch_optional(&pool).await?.ok_or_else(|| {
-        AppError::NotFound(format!("Post {} not found", post_id))
-    })?;
+    query
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Post {} not found", post_id)))?;
 
     // Recalculate slug if title was changed
     if let Some(ref title) = req.title {
@@ -757,14 +770,13 @@ pub async fn lock_post(
         }
     };
 
-    let rows = sqlx::query(
-        "UPDATE post SET comments_enabled = $1 WHERE id = $2 AND deleted = FALSE",
-    )
-    .bind(enabled)
-    .bind(post_id)
-    .execute(&pool)
-    .await?
-    .rows_affected();
+    let rows =
+        sqlx::query("UPDATE post SET comments_enabled = $1 WHERE id = $2 AND deleted = FALSE")
+            .bind(enabled)
+            .bind(post_id)
+            .execute(&pool)
+            .await?
+            .rows_affected();
 
     if rows == 0 {
         return Err(AppError::NotFound(format!("Post {} not found", post_id)));
@@ -809,10 +821,7 @@ pub async fn feature_post(
     }
 
     Ok(Json(MessageResponse {
-        message: format!(
-            "Post {}",
-            if sticky { "featured" } else { "unfeatured" }
-        ),
+        message: format!("Post {}", if sticky { "featured" } else { "unfeatured" }),
     }))
 }
 
@@ -831,31 +840,23 @@ pub async fn pin_post(
     let pinned = match mode.as_str() {
         "pin" => true,
         "unpin" => false,
-        _ => {
-            return Err(AppError::BadRequest(
-                "Mode must be 'pin' or 'unpin'".into(),
-            ))
-        }
+        _ => return Err(AppError::BadRequest("Mode must be 'pin' or 'unpin'".into())),
     };
 
-    let rows = sqlx::query(
-        "UPDATE post SET instance_sticky = $1 WHERE id = $2 AND deleted = FALSE",
-    )
-    .bind(pinned)
-    .bind(post_id)
-    .execute(&pool)
-    .await?
-    .rows_affected();
+    let rows =
+        sqlx::query("UPDATE post SET instance_sticky = $1 WHERE id = $2 AND deleted = FALSE")
+            .bind(pinned)
+            .bind(post_id)
+            .execute(&pool)
+            .await?
+            .rows_affected();
 
     if rows == 0 {
         return Err(AppError::NotFound(format!("Post {} not found", post_id)));
     }
 
     Ok(Json(MessageResponse {
-        message: format!(
-            "Post {}",
-            if pinned { "pinned" } else { "unpinned" }
-        ),
+        message: format!("Post {}", if pinned { "pinned" } else { "unpinned" }),
     }))
 }
 
@@ -920,14 +921,12 @@ pub async fn toggle_bookmark(
     fetch_post(&pool, post_id).await?;
 
     // Try to delete existing bookmark
-    let deleted = sqlx::query(
-        "DELETE FROM post_bookmark WHERE user_id = $1 AND post_id = $2",
-    )
-    .bind(auth.user_id)
-    .bind(post_id)
-    .execute(&pool)
-    .await?
-    .rows_affected();
+    let deleted = sqlx::query("DELETE FROM post_bookmark WHERE user_id = $1 AND post_id = $2")
+        .bind(auth.user_id)
+        .bind(post_id)
+        .execute(&pool)
+        .await?
+        .rows_affected();
 
     let bookmarked = if deleted > 0 {
         false

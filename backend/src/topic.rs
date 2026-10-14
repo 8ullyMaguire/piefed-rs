@@ -244,11 +244,10 @@ async fn build_topic_response(pool: &PgPool, row: &TopicRow) -> AppResult<TopicR
 /// Recursively gather a topic's id plus all descendant topic ids.
 async fn topic_and_child_ids(pool: &PgPool, topic_id: i64) -> AppResult<Vec<i64>> {
     let mut ids = vec![topic_id];
-    let children: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM topic WHERE parent_id = $1")
-            .bind(topic_id)
-            .fetch_all(pool)
-            .await?;
+    let children: Vec<i64> = sqlx::query_scalar("SELECT id FROM topic WHERE parent_id = $1")
+        .bind(topic_id)
+        .fetch_all(pool)
+        .await?;
     // Box the recursive future to keep the async fn's size finite.
     let child_ids: Vec<i64> = Box::pin(async move {
         let mut acc = Vec::new();
@@ -370,7 +369,13 @@ pub async fn list_topics(
     let mut nodes: std::collections::HashMap<i64, TopicNode> = std::collections::HashMap::new();
     for row in &rows {
         let topic = build_topic_response(&pool, row).await?;
-        nodes.insert(row.id, TopicNode { topic, children: vec![] });
+        nodes.insert(
+            row.id,
+            TopicNode {
+                topic,
+                children: vec![],
+            },
+        );
     }
     let mut roots: Vec<TopicNode> = Vec::new();
     for row in &rows {
@@ -390,7 +395,10 @@ pub async fn list_topics(
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM topic")
         .fetch_one(&pool)
         .await?;
-    Ok(Json(TopicListResponse { topics: roots, total }))
+    Ok(Json(TopicListResponse {
+        topics: roots,
+        total,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -401,11 +409,7 @@ pub async fn get_topic_by_path(
     State(pool): State<PgPool>,
     Path(path): Path<String>,
 ) -> AppResult<Json<TopicResponse>> {
-    let last_segment = path
-        .split('/')
-        .next_back()
-        .unwrap_or(&path)
-        .to_string();
+    let last_segment = path.split('/').next_back().unwrap_or(&path).to_string();
     let row = topic_row_by_machine_name(&pool, &last_segment).await?;
     let resp = build_topic_response(&pool, &row).await?;
     Ok(Json(resp))
@@ -428,11 +432,7 @@ pub async fn topic_posts(
     Path(path): Path<String>,
     Query(params): Query<TopicPostsQuery>,
 ) -> AppResult<Json<TopicPostsResponse>> {
-    let last_segment = path
-        .split('/')
-        .next_back()
-        .unwrap_or(&path)
-        .to_string();
+    let last_segment = path.split('/').next_back().unwrap_or(&path).to_string();
     let row = topic_row_by_machine_name(&pool, &last_segment).await?;
     let community_ids = topic_community_ids(&pool, &row, true).await?;
     if community_ids.is_empty() {
@@ -454,9 +454,18 @@ pub async fn topic_posts(
         _ => "p.posted_at DESC",
     };
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post WHERE community_id = ANY($1) AND deleted = FALSE",
-    )
+    // The viewer's bot/reposter settings apply to this listing as they do on
+    // the main one: pyfedi filters `show_topic` and the shared
+    // `get_deduped_post_ids` helper (`app/utils.py`) that this corresponds to.
+    let visibility =
+        crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
+    let post_filter = visibility.predicates().join(" ");
+
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM post p \
+         WHERE p.community_id = ANY($1) AND p.deleted = FALSE {}",
+        post_filter
+    ))
     .bind(&community_ids)
     .fetch_one(&pool)
     .await?;
@@ -492,11 +501,11 @@ pub async fn topic_posts(
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
-        WHERE p.community_id = ANY($1) AND p.deleted = FALSE
+        WHERE p.community_id = ANY($1) AND p.deleted = FALSE {}
         ORDER BY {}
         LIMIT {} OFFSET {}
         "#,
-        order_clause, per_page, offset
+        post_filter, order_clause, per_page, offset
     );
 
     let rows: Vec<serde_json::Value> = sqlx::query(&sql)
@@ -563,7 +572,9 @@ pub async fn create_topic(
         .map(|m| slugify(&m))
         .unwrap_or_else(|| slugify(&name));
     if machine_name.is_empty() {
-        return Err(AppError::Validation("Topic machine_name must not be empty".into()));
+        return Err(AppError::Validation(
+            "Topic machine_name must not be empty".into(),
+        ));
     }
 
     let exists = sqlx::query_scalar::<_, bool>(
@@ -651,9 +662,7 @@ pub async fn edit_topic(
         None => row.machine_name.clone(),
     };
 
-    let parent_id: Option<i64> = req
-        .parent_id
-        .unwrap_or(row.parent_id);
+    let parent_id: Option<i64> = req.parent_id.unwrap_or(row.parent_id);
     if parent_id == Some(topic_id) {
         return Err(AppError::Validation(
             "A topic cannot be its own parent".into(),
@@ -701,12 +710,11 @@ pub async fn delete_topic(
     require_admin(&pool, auth.user_id).await?;
     let row = topic_row_by_id(&pool, topic_id).await?;
 
-    let community_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM community WHERE topic_id = $1",
-    )
-    .bind(topic_id)
-    .fetch_one(&pool)
-    .await?;
+    let community_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM community WHERE topic_id = $1")
+            .bind(topic_id)
+            .fetch_one(&pool)
+            .await?;
     if community_count > 0 {
         return Err(AppError::Conflict(
             "Cannot delete a topic that still has communities assigned".into(),
@@ -792,11 +800,7 @@ pub async fn topic_submit_communities(
     State(pool): State<PgPool>,
     Path(path): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let last_segment = path
-        .split('/')
-        .next_back()
-        .unwrap_or(&path)
-        .to_string();
+    let last_segment = path.split('/').next_back().unwrap_or(&path).to_string();
     let row = topic_row_by_machine_name(&pool, &last_segment).await?;
 
     let own = sqlx::query_as::<_, (i64, String, Option<String>)>(

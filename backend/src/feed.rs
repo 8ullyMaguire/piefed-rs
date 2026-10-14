@@ -354,11 +354,10 @@ async fn build_feed_response(
 /// `get_all_child_feed_ids`).
 async fn feed_and_child_ids(pool: &PgPool, feed_id: i64) -> AppResult<Vec<i64>> {
     let mut ids = vec![feed_id];
-    let children: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM feed WHERE parent_feed_id = $1")
-            .bind(feed_id)
-            .fetch_all(pool)
-            .await?;
+    let children: Vec<i64> = sqlx::query_scalar("SELECT id FROM feed WHERE parent_feed_id = $1")
+        .bind(feed_id)
+        .fetch_all(pool)
+        .await?;
     // Box the recursive future to keep the async fn's size finite.
     let child_ids: Vec<i64> = Box::pin(async move {
         let mut acc = Vec::new();
@@ -454,7 +453,9 @@ pub async fn list_feeds(
 
     let rows: Vec<FeedRow> = if let Some(ref search) = params.search {
         if search.trim().is_empty() {
-            sqlx::query_as::<_, FeedRow>(&data_sql).fetch_all(&pool).await?
+            sqlx::query_as::<_, FeedRow>(&data_sql)
+                .fetch_all(&pool)
+                .await?
         } else {
             sqlx::query_as::<_, FeedRow>(&data_sql)
                 .bind(search)
@@ -462,7 +463,9 @@ pub async fn list_feeds(
                 .await?
         }
     } else {
-        sqlx::query_as::<_, FeedRow>(&data_sql).fetch_all(&pool).await?
+        sqlx::query_as::<_, FeedRow>(&data_sql)
+            .fetch_all(&pool)
+            .await?
     };
 
     let mut feeds = Vec::with_capacity(rows.len());
@@ -565,7 +568,11 @@ pub async fn create_feed(
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(db_err) => {
-            if db_err.constraint().map(|c| c.contains("unique")).unwrap_or(false) {
+            if db_err
+                .constraint()
+                .map(|c| c.contains("unique"))
+                .unwrap_or(false)
+            {
                 AppError::Conflict(format!("A feed named '{}' already exists", name))
             } else {
                 AppError::Database(e)
@@ -624,7 +631,9 @@ pub async fn add_remote_feed(
 ) -> AppResult<Json<FeedResponse>> {
     let address = req.address.trim().to_lowercase();
     if address.is_empty() {
-        return Err(AppError::Validation("Feed address must not be empty".into()));
+        return Err(AppError::Validation(
+            "Feed address must not be empty".into(),
+        ));
     }
     // Parse the remote actor name + server from the address.
     // Accepts `~feed@server` or `https://server/f/feed`.
@@ -725,7 +734,9 @@ pub async fn edit_feed(
 ) -> AppResult<Json<FeedResponse>> {
     let row = feed_row_by_id(&pool, feed_id).await?;
     if row.user_id != Some(auth.user_id) {
-        return Err(AppError::Forbidden("Only the feed owner can edit it".into()));
+        return Err(AppError::Forbidden(
+            "Only the feed owner can edit it".into(),
+        ));
     }
 
     // If community_ids supplied, replace the set
@@ -794,7 +805,9 @@ pub async fn delete_feed(
 ) -> AppResult<Json<SuccessResponse>> {
     let row = feed_row_by_id(&pool, feed_id).await?;
     if row.user_id != Some(auth.user_id) {
-        return Err(AppError::Forbidden("Only the feed owner can delete it".into()));
+        return Err(AppError::Forbidden(
+            "Only the feed owner can delete it".into(),
+        ));
     }
 
     let mut txn = pool.begin().await?;
@@ -869,9 +882,18 @@ pub async fn feed_items(
         _ => "p.posted_at DESC",
     };
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post WHERE community_id = ANY($1) AND deleted = FALSE",
-    )
+    // Feed items are posts, so the viewer's bot/reposter settings apply here as
+    // they do on the main listing: pyfedi's feeds are paginated through the same
+    // `get_deduped_post_ids` helper (`app/utils.py`) that filters them.
+    let visibility =
+        crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
+    let post_filter = visibility.predicates().join(" ");
+
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM post p \
+         WHERE p.community_id = ANY($1) AND p.deleted = FALSE {}",
+        post_filter
+    ))
     .bind(&community_ids)
     .fetch_one(&pool)
     .await?;
@@ -907,11 +929,11 @@ pub async fn feed_items(
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
-        WHERE p.community_id = ANY($1) AND p.deleted = FALSE
+        WHERE p.community_id = ANY($1) AND p.deleted = FALSE {}
         ORDER BY {}
         LIMIT {} OFFSET {}
         "#,
-        order_clause, per_page, offset
+        post_filter, order_clause, per_page, offset
     );
 
     let rows: Vec<serde_json::Value> = sqlx::query(&sql)
@@ -1019,7 +1041,9 @@ pub async fn add_feed_communities(
 ) -> AppResult<Json<SuccessResponse>> {
     let row = feed_row_by_id(&pool, feed_id).await?;
     if row.user_id != Some(auth.user_id) {
-        return Err(AppError::Forbidden("Only the feed owner can edit it".into()));
+        return Err(AppError::Forbidden(
+            "Only the feed owner can edit it".into(),
+        ));
     }
     if req.community_ids.is_empty() {
         return Err(AppError::Validation(
@@ -1033,15 +1057,18 @@ pub async fn add_feed_communities(
     }))
 }
 
-async fn add_communities_to_feed(pool: &PgPool, feed_id: i64, community_ids: &[i64]) -> AppResult<()> {
+async fn add_communities_to_feed(
+    pool: &PgPool,
+    feed_id: i64,
+    community_ids: &[i64],
+) -> AppResult<()> {
     for community_id in community_ids {
         // Verify the community exists
-        let exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)",
-        )
-        .bind(community_id)
-        .fetch_one(pool)
-        .await?;
+        let exists =
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)")
+                .bind(community_id)
+                .fetch_one(pool)
+                .await?;
         if !exists {
             return Err(AppError::NotFound(format!(
                 "Community {} not found",
@@ -1057,11 +1084,10 @@ async fn add_communities_to_feed(pool: &PgPool, feed_id: i64, community_ids: &[i
         .await?;
     }
     // Recompute num_communities
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM feed_item WHERE feed_id = $1")
-            .bind(feed_id)
-            .fetch_one(pool)
-            .await?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM feed_item WHERE feed_id = $1")
+        .bind(feed_id)
+        .fetch_one(pool)
+        .await?;
     sqlx::query("UPDATE feed SET num_communities = $1 WHERE id = $2")
         .bind(count)
         .bind(feed_id)
@@ -1081,7 +1107,9 @@ pub async fn remove_feed_community(
 ) -> AppResult<Json<SuccessResponse>> {
     let row = feed_row_by_id(&pool, feed_id).await?;
     if row.user_id != Some(auth.user_id) {
-        return Err(AppError::Forbidden("Only the feed owner can edit it".into()));
+        return Err(AppError::Forbidden(
+            "Only the feed owner can edit it".into(),
+        ));
     }
     let deleted = sqlx::query("DELETE FROM feed_item WHERE feed_id = $1 AND community_id = $2")
         .bind(feed_id)
@@ -1094,11 +1122,10 @@ pub async fn remove_feed_community(
             "Community is not a member of this feed".into(),
         ));
     }
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM feed_item WHERE feed_id = $1")
-            .bind(feed_id)
-            .fetch_one(&pool)
-            .await?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM feed_item WHERE feed_id = $1")
+        .bind(feed_id)
+        .fetch_one(&pool)
+        .await?;
     sqlx::query("UPDATE feed SET num_communities = $1 WHERE id = $2")
         .bind(count)
         .bind(feed_id)
@@ -1140,12 +1167,10 @@ pub async fn subscribe_feed(
         .bind(&req.message)
         .execute(&pool)
         .await?;
-        sqlx::query(
-            "UPDATE feed SET subscriptions_count = subscriptions_count + 1 WHERE id = $1",
-        )
-        .bind(feed_id)
-        .execute(&pool)
-        .await?;
+        sqlx::query("UPDATE feed SET subscriptions_count = subscriptions_count + 1 WHERE id = $1")
+            .bind(feed_id)
+            .execute(&pool)
+            .await?;
         Ok(Json(SuccessResponse {
             success: true,
             message: "Subscribed to feed".into(),
@@ -1209,13 +1234,11 @@ pub async fn unsubscribe_feed(
         .bind(feed_id)
         .execute(&pool)
         .await?;
-    sqlx::query(
-        "DELETE FROM notification_subscription WHERE user_id = $1 AND feed_id = $2",
-    )
-    .bind(auth.user_id)
-    .bind(feed_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("DELETE FROM notification_subscription WHERE user_id = $1 AND feed_id = $2")
+        .bind(auth.user_id)
+        .bind(feed_id)
+        .execute(&pool)
+        .await?;
     Ok(Json(SuccessResponse {
         success: true,
         message: "Unsubscribed from feed".into(),
@@ -1235,12 +1258,11 @@ pub async fn feed_members(
 
     // Owner
     if let Some(owner_id) = row.user_id {
-        if let Some(username) = sqlx::query_scalar::<_, String>(
-            "SELECT user_name FROM \"user\" WHERE id = $1",
-        )
-        .bind(owner_id)
-        .fetch_optional(&pool)
-        .await?
+        if let Some(username) =
+            sqlx::query_scalar::<_, String>("SELECT user_name FROM \"user\" WHERE id = $1")
+                .bind(owner_id)
+                .fetch_optional(&pool)
+                .await?
         {
             members.push(FeedMemberRow {
                 user_id: owner_id,
@@ -1288,7 +1310,9 @@ pub async fn feed_join_requests(
 ) -> AppResult<Json<FeedJoinRequestsResponse>> {
     let row = feed_row_by_id(&pool, feed_id).await?;
     if row.user_id != Some(auth.user_id) {
-        return Err(AppError::Forbidden("Only the feed owner can view requests".into()));
+        return Err(AppError::Forbidden(
+            "Only the feed owner can view requests".into(),
+        ));
     }
     let requests = sqlx::query_as::<_, FeedJoinRequestRow>(
         r#"
@@ -1325,7 +1349,9 @@ pub async fn decide_feed_join_request(
 ) -> AppResult<Json<SuccessResponse>> {
     let row = feed_row_by_id(&pool, feed_id).await?;
     if row.user_id != Some(auth.user_id) {
-        return Err(AppError::Forbidden("Only the feed owner can decide requests".into()));
+        return Err(AppError::Forbidden(
+            "Only the feed owner can decide requests".into(),
+        ));
     }
 
     // Fetch the request to know the user
@@ -1338,13 +1364,11 @@ pub async fn decide_feed_join_request(
     .await?
     .ok_or_else(|| AppError::NotFound("Join request not found".into()))?;
 
-    sqlx::query(
-        "UPDATE feed_join_request SET processed = TRUE, accepted = $1 WHERE id = $2",
-    )
-    .bind(req.accept)
-    .bind(request_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("UPDATE feed_join_request SET processed = TRUE, accepted = $1 WHERE id = $2")
+        .bind(req.accept)
+        .bind(request_id)
+        .execute(&pool)
+        .await?;
 
     if req.accept {
         if let Some(uid) = request.1 {

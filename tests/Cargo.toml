@@ -69,3 +69,7 @@ path = "integration/t2_admin_community_delete_tests.rs"
 [[test]]
 name = "t2_rss_ingest_tests"
 path = "integration/t2_rss_ingest_tests.rs"
+
+[[test]]
+name = "t2_viewer_filter_surfaces_tests"
+path = "integration/t2_viewer_filter_surfaces_tests.rs"
