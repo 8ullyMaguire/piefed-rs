@@ -96,6 +96,21 @@ pub struct CommunityResponse {
     pub nsfl: bool,
     pub rules: Option<String>,
     pub content_warning: Option<String>,
+    /// The moderator's warning for this community ('' = none). pyfedi stores
+    /// this as text and shows it on the create-post page; see
+    /// `effective_posting_warnings` for how it combines with the override and
+    /// the instance's own warning.
+    pub posting_warning: String,
+    /// Replaces `posting_warning` when non-empty.
+    pub posting_warning_override: String,
+    /// Hashtag appended to new posts in this community, if the client wants to
+    /// prefill one (pyfedi: `form.tags.data = community.default_hashtag`).
+    pub default_hashtag: String,
+    /// The warnings to show a poster *before* they post, in display order:
+    /// the community's own (override wins), then the hosting instance's. Empty
+    /// when there is nothing to warn about. Resolved here rather than left to
+    /// each client so the order cannot be got wrong twice.
+    pub posting_warnings: Vec<String>,
     pub theme: Option<String>,
     pub local_only: bool,
     pub private: bool,
@@ -125,6 +140,9 @@ struct CommunityRow {
     nsfl: bool,
     rules: Option<String>,
     content_warning: Option<String>,
+    posting_warning: String,
+    posting_warning_override: String,
+    default_hashtag: Option<String>,
     theme: Option<String>,
     local_only: bool,
     private: bool,
@@ -189,7 +207,8 @@ async fn fetch_community_by_id(pool: &PgPool, id: i64) -> AppResult<CommunityRow
         r#"
         SELECT id, name, title, description, icon_id, image_id, user_id,
                subscriptions_count, post_count, nsfw, nsfl, rules,
-               content_warning, theme, local_only, private, encrypted,
+               content_warning, posting_warning, posting_warning_override,
+               default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,
                topic_id, created_at, last_active
         FROM community
@@ -208,7 +227,8 @@ async fn fetch_community_by_name(pool: &PgPool, name: &str) -> AppResult<Communi
         r#"
         SELECT id, name, title, description, icon_id, image_id, user_id,
                subscriptions_count, post_count, nsfw, nsfl, rules,
-               content_warning, theme, local_only, private, encrypted,
+               content_warning, posting_warning, posting_warning_override,
+               default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,
                topic_id, created_at, last_active
         FROM community
@@ -257,6 +277,11 @@ async fn build_community_response(
         (None, None, None)
     };
 
+    // pyfedi reads `community.instance.posting_warning` on the create-post page.
+    // Resolved per request rather than stored on the row so that an admin
+    // changing the instance warning takes effect immediately.
+    let instance_warning = posting_warning_for_community_instance(pool, row.id).await?;
+
     Ok(CommunityResponse {
         id: row.id,
         name: row.name.clone(),
@@ -272,6 +297,14 @@ async fn build_community_response(
         nsfl: row.nsfl,
         rules: row.rules.clone(),
         content_warning: row.content_warning.clone(),
+        posting_warning: row.posting_warning.clone(),
+        posting_warning_override: row.posting_warning_override.clone(),
+        default_hashtag: row.default_hashtag.clone().unwrap_or_default(),
+        posting_warnings: effective_posting_warnings(
+            &row.posting_warning_override,
+            &row.posting_warning,
+            &instance_warning,
+        ),
         theme: row.theme.clone(),
         local_only: row.local_only,
         private: row.private,
@@ -297,6 +330,77 @@ async fn user_role(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<
     .fetch_optional(pool)
     .await?;
     Ok(role.flatten())
+}
+
+/// The warnings a poster should see before posting in this community, in the
+/// order pyfedi shows them.
+///
+/// pyfedi `app/community/routes.py`, on the create-post page: it flashes
+/// `posting_warning_override or posting_warning` — the override *replaces* the
+/// community's own warning rather than adding to it — and then, if the instance
+/// hosting the community has its own warning, flashes that too. Both can be
+/// shown at once, so this returns a list rather than one string.
+///
+/// Empty strings are dropped: an empty warning is not a warning, and returning
+/// `[""]` would have every client render an empty banner. Nothing is trimmed or
+/// otherwise rewritten — the moderator's text is shown as authored.
+pub fn effective_posting_warnings(
+    community_override: &str,
+    community_warning: &str,
+    instance_warning: &str,
+) -> Vec<String> {
+    let community = if community_override.is_empty() {
+        community_warning
+    } else {
+        community_override
+    };
+
+    let mut warnings = Vec::new();
+    if !community.is_empty() {
+        warnings.push(community.to_string());
+    }
+    if !instance_warning.is_empty() {
+        warnings.push(instance_warning.to_string());
+    }
+    warnings
+}
+
+/// The posting warning on the instance that hosts this community.
+///
+/// pyfedi reads `community.instance.posting_warning`. In this port a *local*
+/// community has `instance_id IS NULL` (checked against the dev database: every
+/// local community, and the only two instance rows are the local one and
+/// `example.org`), so the local instance row — found by the configured `DOMAIN`,
+/// exactly as the ActivityPub code finds it — is the fallback. That is what
+/// makes an admin's site-wide warning reach posters in local communities, which
+/// is the case pyfedi's own row exists to serve.
+///
+/// A community that *does* link an instance uses that instance's warning even
+/// when it is empty: a remote instance's silence must not be filled in with the
+/// local site's warning.
+async fn posting_warning_for_community_instance(
+    pool: &PgPool,
+    community_id: i64,
+) -> AppResult<String> {
+    let domain = std::env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string());
+
+    let warning = sqlx::query_scalar::<_, Option<String>>(
+        r#"
+        SELECT COALESCE(
+            (SELECT i.posting_warning FROM instance i WHERE i.id = c.instance_id),
+            (SELECT i.posting_warning FROM instance i WHERE i.domain = $2)
+        )
+        FROM community c
+        WHERE c.id = $1
+        "#,
+    )
+    .bind(community_id)
+    .bind(&domain)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+
+    Ok(warning.unwrap_or_default())
 }
 
 /// Ensure the user is owner (role=3) or moderator (role >= 2) of the community.
@@ -371,7 +475,8 @@ pub async fn list(
             r#"
             SELECT id, name, title, description, icon_id, image_id, user_id,
                    subscriptions_count, post_count, nsfw, nsfl, rules,
-                   content_warning, theme, local_only, private, encrypted,
+                   content_warning, posting_warning, posting_warning_override,
+                   default_hashtag, theme, local_only, private, encrypted,
                    restricted_to_mods, new_mods_wanted, searchable,
                    topic_id, created_at, last_active
             FROM community
@@ -385,7 +490,8 @@ pub async fn list(
             r#"
             SELECT id, name, title, description, icon_id, image_id, user_id,
                    subscriptions_count, post_count, nsfw, nsfl, rules,
-                   content_warning, theme, local_only, private, encrypted,
+                   content_warning, posting_warning, posting_warning_override,
+                   default_hashtag, theme, local_only, private, encrypted,
                    restricted_to_mods, new_mods_wanted, searchable,
                    topic_id, created_at, last_active
             FROM community
@@ -480,7 +586,8 @@ pub async fn create(
         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
         RETURNING id, name, title, description, icon_id, image_id, user_id,
                   subscriptions_count, post_count, nsfw, nsfl, rules,
-                  content_warning, theme, local_only, private, encrypted,
+                  content_warning, posting_warning, posting_warning_override,
+                  default_hashtag, theme, local_only, private, encrypted,
                   restricted_to_mods, new_mods_wanted, searchable,
                   topic_id, created_at, last_active
         "#,
@@ -562,7 +669,8 @@ pub async fn edit(
         WHERE id = $1
         RETURNING id, name, title, description, icon_id, image_id, user_id,
                   subscriptions_count, post_count, nsfw, nsfl, rules,
-                  content_warning, theme, local_only, private, encrypted,
+                  content_warning, posting_warning, posting_warning_override,
+                  default_hashtag, theme, local_only, private, encrypted,
                   restricted_to_mods, new_mods_wanted, searchable,
                   topic_id, created_at, last_active
         "#,
@@ -654,7 +762,8 @@ pub async fn join(
         r#"
         SELECT id, name, title, description, icon_id, image_id, user_id,
                subscriptions_count, post_count, nsfw, nsfl, rules,
-               content_warning, theme, local_only, private, encrypted,
+               content_warning, posting_warning, posting_warning_override,
+               default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,
                topic_id, created_at, last_active
         FROM community
@@ -1237,6 +1346,68 @@ pub async fn report_community(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── effective_posting_warnings ───────────────────────────────────────────
+    // pyfedi flashes `posting_warning_override or posting_warning`, then the
+    // instance's warning. Each test pins one clause of that, because a mistake
+    // here shows a poster the wrong text (or none) rather than failing loudly.
+
+    #[test]
+    fn warnings_empty_when_nothing_is_set() {
+        assert!(effective_posting_warnings("", "", "").is_empty());
+    }
+
+    #[test]
+    fn community_warning_is_shown_alone() {
+        assert_eq!(
+            effective_posting_warnings("", "Be nice", ""),
+            vec!["Be nice".to_string()]
+        );
+    }
+
+    #[test]
+    fn override_replaces_the_community_warning() {
+        // Not appended: pyfedi shows `override or warning`, one or the other.
+        assert_eq!(
+            effective_posting_warnings("Read the pinned rules", "Be nice", ""),
+            vec!["Read the pinned rules".to_string()]
+        );
+    }
+
+    #[test]
+    fn override_alone_still_shows() {
+        assert_eq!(
+            effective_posting_warnings("Read the pinned rules", "", ""),
+            vec!["Read the pinned rules".to_string()]
+        );
+    }
+
+    #[test]
+    fn instance_warning_follows_the_communitys_own() {
+        assert_eq!(
+            effective_posting_warnings("", "Be nice", "This instance is unmoderated"),
+            vec!["Be nice".to_string(), "This instance is unmoderated".to_string()]
+        );
+    }
+
+    #[test]
+    fn instance_warning_is_not_suppressed_by_an_override() {
+        // The override replaces the community's warning only. pyfedi flashes the
+        // instance warning on its own line whatever the community says.
+        assert_eq!(
+            effective_posting_warnings("Read the pinned rules", "Be nice", "Watch out"),
+            vec!["Read the pinned rules".to_string(), "Watch out".to_string()]
+        );
+    }
+
+    #[test]
+    fn warning_text_is_shown_as_authored() {
+        // Whitespace is the moderator's, not ours to tidy: a warning that ends
+        // in a newline is still shown, and is not silently emptied.
+        let w = effective_posting_warnings("", "  ", "");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0], "  ");
+    }
 
     #[test]
     fn test_create_request_deserialize() {

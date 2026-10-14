@@ -24,7 +24,8 @@ struct CommunitySettingsRow {
     low_quality: Option<bool>,
     default_layout: Option<String>,
     default_post_type: Option<String>,
-    posting_warning: Option<bool>,
+    posting_warning: String,
+    posting_warning_override: String,
     downvote_accept_mode: Option<String>,
     rss_url: Option<String>,
     can_be_archived: Option<bool>,
@@ -65,7 +66,13 @@ pub struct CommunitySettingsResponse {
     pub low_quality: bool,
     pub default_layout: Option<String>,
     pub default_post_type: Option<String>,
-    pub posting_warning: bool,
+    /// The warning a moderator wrote for this community. Text, not a flag:
+    /// pyfedi `app/models.py` declares `posting_warning = db.Column(db.String(512))`
+    /// and flashes the string on the create-post page.
+    pub posting_warning: String,
+    /// Shown instead of `posting_warning` when set — pyfedi
+    /// `community/routes.py` flashes `posting_warning_override or posting_warning`.
+    pub posting_warning_override: String,
     pub downvote_accept_mode: Option<String>,
     pub rss_url: Option<String>,
     pub can_be_archived: bool,
@@ -103,7 +110,8 @@ impl From<CommunitySettingsRow> for CommunitySettingsResponse {
             low_quality: r.low_quality.unwrap_or(false),
             default_layout: r.default_layout,
             default_post_type: r.default_post_type,
-            posting_warning: r.posting_warning.unwrap_or(false),
+            posting_warning: r.posting_warning,
+            posting_warning_override: r.posting_warning_override,
             downvote_accept_mode: r.downvote_accept_mode,
             rss_url: r.rss_url,
             can_be_archived: r.can_be_archived.unwrap_or(false),
@@ -144,7 +152,11 @@ pub struct UpdateCommunitySettingsRequest {
     pub low_quality: Option<bool>,
     pub default_layout: Option<String>,
     pub default_post_type: Option<String>,
-    pub posting_warning: Option<bool>,
+    /// The moderator's warning for this community ('' = none). See
+    /// `CommunitySettingsResponse::posting_warning`.
+    pub posting_warning: Option<String>,
+    /// Replaces `posting_warning` when non-empty.
+    pub posting_warning_override: Option<String>,
     pub downvote_accept_mode: Option<String>,
     pub rss_url: Option<String>,
     pub can_be_archived: Option<bool>,
@@ -202,6 +214,7 @@ pub async fn get_settings(
             id, name, title, description, rules, content_warning,
             nsfw, nsfl, ai_generated, low_quality,
             default_layout, default_post_type, posting_warning,
+            posting_warning_override,
             downvote_accept_mode, rss_url, can_be_archived,
             always_translate, post_url_type, question_answer,
             show_popular, show_all, ignore_remote_language,
@@ -249,6 +262,30 @@ pub async fn update_settings(
     // Must be a moderator
     require_community_mod(&pool, auth.user_id, community_id).await?;
 
+    // pyfedi validates these in the form (`app/admin/forms.py`):
+    //     posting_warning          = StringField(..., [Optional(), Length(min=3, max=512)])
+    //     posting_warning_override = StringField(..., [Optional(), Length(min=0, max=512)])
+    // `Optional()` skips the other validators when the field is empty, so an
+    // empty string is *allowed* and means "clear it" — only a non-empty value
+    // has to be 3 characters. Counted in characters, not bytes: the column is
+    // VARCHAR(512), which counts characters, so a 400-character warning with
+    // accents is fine and must not be rejected here.
+    if let Some(warning) = req.posting_warning.as_deref() {
+        let len = warning.chars().count();
+        if !warning.is_empty() && !(3..=512).contains(&len) {
+            return Err(AppError::Validation(
+                "posting_warning must be empty or 3-512 characters".to_string(),
+            ));
+        }
+    }
+    if let Some(override_text) = req.posting_warning_override.as_deref() {
+        if override_text.chars().count() > 512 {
+            return Err(AppError::Validation(
+                "posting_warning_override must be at most 512 characters".to_string(),
+            ));
+        }
+    }
+
     // Build dynamic SET clauses for only the fields that were provided.
     // We use COALESCE to keep the existing value when the field is None.
     sqlx::query(
@@ -282,7 +319,8 @@ pub async fn update_settings(
             new_mods_wanted         = COALESCE($27, new_mods_wanted),
             searchable              = COALESCE($28, searchable),
             private_mods            = COALESCE($29, private_mods),
-            un_moderated            = COALESCE($30, un_moderated)
+            un_moderated            = COALESCE($30, un_moderated),
+            posting_warning_override = COALESCE($31, posting_warning_override)
         WHERE id = $1
         "#,
     )
@@ -316,6 +354,7 @@ pub async fn update_settings(
     .bind(req.searchable)
     .bind(req.private_mods)
     .bind(req.un_moderated)
+    .bind(&req.posting_warning_override)
     .execute(&pool)
     .await?;
 
@@ -357,7 +396,8 @@ mod tests {
             low_quality: None,
             default_layout: None,
             default_post_type: Some("link".to_string()),
-            posting_warning: None,
+            posting_warning: String::new(),
+            posting_warning_override: String::new(),
             downvote_accept_mode: Some("anyone".to_string()),
             rss_url: None,
             can_be_archived: None,

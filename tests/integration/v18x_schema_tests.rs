@@ -48,6 +48,31 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
 
 const REQUIRED_TABLES: &[&str] = &["rss_feed", "rss_feed_item"];
 
+/// Columns whose *type* is load-bearing: (table, column, sql_type).
+///
+/// Existing is not the same as being right, and this file proved it. The
+/// presence check above passed for `community.posting_warning` for months while
+/// the column was BOOLEAN and pyfedi's is VARCHAR(512) — a mismatch that is
+/// invisible until something reads it, at which point sqlx fails with a
+/// ColumnDecode error, which is precisely what the doc comment at the top of
+/// this file says these tests exist to prevent. A moderator could only set the
+/// warning to `true`; there was no message for anyone to read.
+///
+/// So: anything that stores *text* a human wrote goes here with its type. Only
+/// list columns where getting the type wrong breaks behaviour — a wrong type on
+/// a counter is a rounding question, a wrong type on a message is a feature that
+/// cannot exist.
+const REQUIRED_COLUMN_TYPES: &[(&str, &str, &str)] = &[
+    // The posting warnings (migration 010). pyfedi `app/models.py`: all three
+    // are `db.Column(db.String(512))`.
+    ("community", "posting_warning", "character varying"),
+    ("community", "posting_warning_override", "character varying"),
+    ("instance", "posting_warning", "character varying"),
+    // pyfedi `77af2bc5bc3b_community_hashtag`: a hashtag, not a flag.
+    ("community", "default_hashtag", "character varying"),
+    ("community_flair", "default_hashtag", "character varying"),
+];
+
 #[tokio::test]
 async fn v18x_columns_exist() {
     let pool = pool().await;
@@ -71,6 +96,37 @@ async fn v18x_columns_exist() {
 
     pool.close().await;
     assert!(missing.is_empty(), "missing v1.8.x columns: {missing:?}");
+}
+
+#[tokio::test]
+async fn v18x_text_columns_have_the_right_type() {
+    let pool = pool().await;
+    let mut wrong = Vec::new();
+
+    for (table, column, expected) in REQUIRED_COLUMN_TYPES {
+        let actual: Option<String> = sqlx::query_scalar(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_optional(&pool)
+        .await
+        .expect("information_schema query failed");
+
+        match actual {
+            Some(ty) if ty == *expected => {}
+            Some(ty) => wrong.push(format!("{table}.{column} is {ty}, expected {expected}")),
+            None => wrong.push(format!("{table}.{column} does not exist")),
+        }
+    }
+
+    pool.close().await;
+    assert!(
+        wrong.is_empty(),
+        "columns with the wrong type — these are written by humans, so a wrong \
+         type means the feature cannot work: {wrong:?}"
+    );
 }
 
 #[tokio::test]

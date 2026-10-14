@@ -18,6 +18,7 @@ use sqlx::PgPool;
 use sqlx::Row;
 
 use crate::auth_middleware::{AuthUser, OptionalAuthUser};
+use crate::community::effective_posting_warnings;
 use crate::error::{AppError, AppResult};
 
 pub fn router() -> axum::Router<PgPool> {
@@ -134,6 +135,24 @@ fn community_view_json(row: &sqlx::postgres::PgRow, subscribed: &str, blocked: b
             "instance_id": row.get::<Option<i64>, _>("instance_id"),
             "ap_domain": ap_domain(),
             "description": row.get::<Option<String>, _>("description"),
+            // The moderator's warning and its override, plus the resolved list
+            // a posting client should show. Resolved here from all three inputs
+            // so every caller gets pyfedi's order (override or warning, then the
+            // hosting instance's) without reimplementing it.
+            "posting_warning": row.try_get::<String, _>("posting_warning").unwrap_or_default(),
+            "posting_warning_override": row
+                .try_get::<String, _>("posting_warning_override")
+                .unwrap_or_default(),
+            "default_hashtag": row
+                .try_get::<Option<String>, _>("default_hashtag")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            "posting_warnings": effective_posting_warnings(
+                &row.try_get::<String, _>("posting_warning_override").unwrap_or_default(),
+                &row.try_get::<String, _>("posting_warning").unwrap_or_default(),
+                &row.try_get::<String, _>("instance_posting_warning").unwrap_or_default(),
+            ),
         },
         "subscribed": subscribed,
         "blocked": blocked,
@@ -162,11 +181,17 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
                c.private, c.restricted_to_mods, c.question_answer, c.ai_generated,
                c.subscriptions_count, c.total_subscriptions_count, c.post_count,
                c.post_reply_count, c.created_at, c.last_active, c.ap_id, c.instance_id,
-               c.icon_id, c.image_id
-        FROM community c WHERE c.id = $1
+               c.icon_id, c.image_id,
+               c.posting_warning, c.posting_warning_override, c.default_hashtag,
+               COALESCE(i.posting_warning, (SELECT posting_warning FROM instance WHERE domain = $2))
+                   AS instance_posting_warning
+        FROM community c
+        LEFT JOIN instance i ON i.id = c.instance_id
+        WHERE c.id = $1
         "#,
     )
     .bind(community_id)
+    .bind(ap_domain())
     .fetch_optional(pool)
     .await?;
 
@@ -272,6 +297,17 @@ async fn get_site(State(pool): State<PgPool>, _auth: OptionalAuthUser) -> AppRes
     })
     .collect();
 
+    // pyfedi's `Instance.posting_warning` for this site: the row a local
+    // community's `community.instance` resolves to. Served with the site payload
+    // so a client can show it wherever posting happens, not only on a community
+    // page — the same warning `CommunityResponse::posting_warnings` appends.
+    let posting_warning: String =
+        sqlx::query_scalar("SELECT posting_warning FROM instance WHERE domain = $1")
+            .bind(ap_domain())
+            .fetch_optional(&pool)
+            .await?
+            .unwrap_or_default();
+
     Ok(Json(json!({
         "version": site_version(),
         "admins": admins,
@@ -282,6 +318,7 @@ async fn get_site(State(pool): State<PgPool>, _auth: OptionalAuthUser) -> AppRes
             "name": site_name,
             "actor_id": format!("{}/site", ap_base()),
             "user_count": user_count,
+            "posting_warning": posting_warning,
             "all_languages": [
                 {"id": 1, "code": "und", "name": "Undetermined"},
                 {"id": 2, "code": "en", "name": "English"}
@@ -822,14 +859,19 @@ async fn list_communities(
                c.private, c.restricted_to_mods, c.question_answer, c.ai_generated,
                c.subscriptions_count, c.total_subscriptions_count, c.post_count,
                c.post_reply_count, c.created_at, c.last_active, c.ap_id, c.instance_id,
-               c.icon_id, c.image_id
+               c.icon_id, c.image_id,
+               c.posting_warning, c.posting_warning_override, c.default_hashtag,
+               COALESCE(i.posting_warning, (SELECT posting_warning FROM instance WHERE domain = $3))
+                   AS instance_posting_warning
         FROM community c
+        LEFT JOIN instance i ON i.id = c.instance_id
         WHERE c.banned = FALSE AND c.searchable = TRUE
         ORDER BY {order} LIMIT $1 OFFSET $2
         "#
     ))
     .bind(per_page as i64)
     .bind(offset as i64)
+    .bind(ap_domain())
     .fetch_all(&pool)
     .await?;
 

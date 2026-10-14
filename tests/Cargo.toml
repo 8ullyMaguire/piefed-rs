@@ -73,3 +73,7 @@ path = "integration/t2_rss_ingest_tests.rs"
 [[test]]
 name = "t2_viewer_filter_surfaces_tests"
 path = "integration/t2_viewer_filter_surfaces_tests.rs"
+
+[[test]]
+name = "posting_warning_tests"
+path = "integration/posting_warning_tests.rs"
