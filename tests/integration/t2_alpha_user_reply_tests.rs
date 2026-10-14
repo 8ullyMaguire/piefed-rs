@@ -406,3 +406,80 @@ async fn alpha_user_notifications() {
     assert!(v["items"].is_array(), "items not array");
     assert!(v["counts"]["unread"].is_number(), "unread missing");
 }
+
+// The moderator's reply-collapse toggle (upstream post_reply_options.html). A moderator
+// may undo the author-based stamp a reply got at insert; nobody else may, and the change
+// is what a reader then sees.
+#[tokio::test]
+async fn a_moderator_can_change_a_replys_collapsibility() {
+    let client = reqwest::Client::new();
+    // The community's creator is its OWNER, which is one of the two halves of the one
+    // moderator rule -- so this also pins that the owner branch admits them.
+    let owner = register(&client, &unique("modowner")).await;
+    let comm = create_community(&client, &unique("modcomm"), &owner).await;
+    let comm_id = comm["id"].as_i64().expect("no community id");
+    let post = create_post(&client, comm_id, &unique("modpost"), &owner).await;
+    let post_id = post["id"].as_i64().expect("no post id");
+
+    // Someone who is not the post's author replies. At insert their reply IS
+    // collapsible, which is the fact this route exists to let a moderator change.
+    let other = register(&client, &unique("modother")).await;
+    let resp = client
+        .post(format!("{}/api/alpha/comment", base_url()))
+        .header("Authorization", format!("Bearer {other}"))
+        .json(&json!({"post_id": post_id, "content": "a reply from someone else"}))
+        .send()
+        .await
+        .expect("reply failed");
+    assert_eq!(resp.status(), 200, "create reply: {}", resp.text().await.unwrap_or_default());
+    let v: Value = resp.json().await.expect("non-JSON reply");
+    let cid = v["comment_view"]["comment"]["id"].as_i64().expect("no comment id");
+
+    // An ordinary user may not change it.
+    let resp = client
+        .post(format!("{}/api/alpha/comment/collapsible", base_url()))
+        .header("Authorization", format!("Bearer {other}"))
+        .json(&json!({"comment_id": cid, "collapsible": false}))
+        .send()
+        .await
+        .expect("toggle failed");
+    assert_eq!(
+        resp.status(),
+        403,
+        "an ordinary user changed a reply's collapsibility: {}",
+        resp.text().await.unwrap_or_default()
+    );
+
+    // The moderator may, and the response says what the stored fact now is.
+    let resp = client
+        .post(format!("{}/api/alpha/comment/collapsible", base_url()))
+        .header("Authorization", format!("Bearer {owner}"))
+        .json(&json!({"comment_id": cid, "collapsible": false}))
+        .send()
+        .await
+        .expect("moderator toggle failed");
+    assert_eq!(
+        resp.status(),
+        200,
+        "moderator toggle: {}",
+        resp.text().await.unwrap_or_default()
+    );
+    let v: Value = resp.json().await.expect("non-JSON toggle response");
+    assert_eq!(v["collapsible"], json!(false), "response: {v}");
+
+    // And the change reaches a reader: this is the difference between a working toggle
+    // and a row nobody reads. The check is deliberately shape-agnostic (a substring on
+    // the body) because this test's business is the FACT changing, not where the field
+    // sits in the view -- the collapse suite already pins the reader-facing shape.
+    let resp = client
+        .get(format!("{}/api/alpha/comment?id={}", base_url(), cid))
+        .send()
+        .await
+        .expect("get comment failed");
+    assert_eq!(resp.status(), 200, "get comment failed");
+    let body = resp.text().await.expect("body");
+    assert!(
+        body.contains("\"collapsible\":false"),
+        "the moderator's change is not visible to a reader: {body}"
+    );
+}

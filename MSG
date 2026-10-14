@@ -1,0 +1,25 @@
+tests: the collapse toggle, verified end to end (and the lane script honours its usage)
+
+Closes the gap left open when the route landed: it compiled and was mounted by
+construction, but nothing had exercised it. a_moderator_can_change_a_replys_collapsibility
+does, through the API on a live backend:
+
+  * someone who is not the post's author replies, and the reply is collapsible at insert
+  * an ordinary user POSTs the toggle and gets 403 -- the permission is the crate's one
+    moderator check
+  * the community's OWNER POSTs it and gets 200 with {collapsible: false} -- which also
+    pins that the owner branch of that rule admits them, the branch a second copy of the
+    rule used to omit
+  * a reader then sees the new fact, because a toggle whose result no surface reads is
+    the defect this whole area started with
+
+The reader check is deliberately shape-agnostic (a substring on the response body): this
+test's business is that the FACT changes and reaches someone, not where the field sits in
+the view -- reply_collapse_tests already pins the reader-facing shape.
+
+Also: scripts/test-lane.sh now honours the usage its own header documents (targets as
+arguments, defaults to the moderator/reply suites). It documented a thing it did not do,
+which is the same class of defect as a rule declared twice.
+
+Verified: cd tests && cargo test --test t2_alpha_user_reply_tests -- --test-threads=1 ->
+12 passed, 0 failed (11 before this test existed, so the new one ran and passed).

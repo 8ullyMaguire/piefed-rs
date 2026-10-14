@@ -50,11 +50,16 @@ if [ "$ready" != "1" ]; then
 fi
 
 cd "$REPO/tests" || exit 1
-echo "== t2_alpha_post_pm_tests =="
-cargo test --test t2_alpha_post_pm_tests -- --test-threads=1 2>&1 | tail -14
-
-echo "== moderator-rule surfaces (regression check on 11062ac) =="
-cargo test --test t2_alpha_user_reply_tests -- --test-threads=1 2>&1 | tail -6
+# The targets are arguments, as this script's own header says. The default set is the
+# ones that touch the moderator rule every surface shares.
+TARGETS=("$@")
+if [ ${#TARGETS[@]} -eq 0 ]; then
+  TARGETS=(t2_alpha_post_pm_tests t2_alpha_user_reply_tests)
+fi
+for t in "${TARGETS[@]}"; do
+  echo "== $t =="
+  cargo test --test "$t" -- --test-threads=1 2>&1 | tail -14
+done
 
 pkill -f 'target/debug/ferrisfeed-backend' 2>/dev/null
 echo "== lane done =="
