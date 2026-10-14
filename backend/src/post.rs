@@ -326,19 +326,45 @@ async fn require_not_banned(pool: &PgPool, user_id: i64, community_id: i64) -> A
 pub struct ViewerVisibility {
     pub hide_bots: bool,
     pub hide_reposters: bool,
+    /// The score at or below which this viewer's reply listings *hide* a reply
+    /// (pyfedi's `reply_hide_threshold`). `None` when the viewer has no such
+    /// setting, which upstream treats as "no filtering" — the filter is applied
+    /// only `if viewer.reply_hide_threshold`.
+    pub reply_hide_threshold: Option<i32>,
+    /// The score at or below which a reply renders collapsed, resolved the way
+    /// pyfedi resolves it before rendering a thread (`app/post/routes.py:235`):
+    /// a logged-in viewer's own value, `-10` when they are logged out, and
+    /// **`-1000` when a logged-in viewer's value is falsy** — so a threshold of
+    /// 0 means "never collapse", not "collapse everything at or below zero".
+    pub reply_collapse_threshold: i32,
+    /// Whether anyone is logged in. The collapse rule has one term that differs:
+    /// a deleted reply is collapsed only for a signed-in viewer.
+    pub authenticated: bool,
 }
+
+/// The two thresholds for a viewer who is not signed in, in one place because
+/// they are read from two directions (the listing filter and the rendering rule)
+/// and a second copy of either is a second answer.
+const ANON_REPLY_HIDE_THRESHOLD: Option<i32> = None;
+const ANON_REPLY_COLLAPSE_THRESHOLD: i32 = -10;
+/// A signed-in viewer whose threshold is falsy never sees a reply collapsed —
+/// upstream's `if current_user.reply_collapse_threshold else -1000`.
+const NEVER_COLLAPSE: i32 = -1000;
 
 pub async fn viewer_visibility(pool: &PgPool, viewer: Option<i64>) -> AppResult<ViewerVisibility> {
     let Some(user_id) = viewer else {
         return Ok(ViewerVisibility {
             hide_bots: false,
             hide_reposters: false,
+            reply_hide_threshold: ANON_REPLY_HIDE_THRESHOLD,
+            reply_collapse_threshold: ANON_REPLY_COLLAPSE_THRESHOLD,
+            authenticated: false,
         });
     };
 
-    let row: Option<(Option<i32>, Option<i32>)> = sqlx::query_as(
+    let row: Option<(Option<i32>, Option<i32>, Option<i32>, Option<i32>)> = sqlx::query_as(
         r#"
-        SELECT ignore_bots, ignore_reposters
+        SELECT ignore_bots, ignore_reposters, reply_hide_threshold, reply_collapse_threshold
         FROM "user" WHERE id = $1
         "#,
     )
@@ -346,10 +372,16 @@ pub async fn viewer_visibility(pool: &PgPool, viewer: Option<i64>) -> AppResult<
     .fetch_optional(pool)
     .await?;
 
-    let (ignore_bots, ignore_reposters) = row.unwrap_or((None, None));
+    let (ignore_bots, ignore_reposters, reply_hide_threshold, reply_collapse_threshold) =
+        row.unwrap_or((None, None, None, None));
     Ok(ViewerVisibility {
         hide_bots: ignore_bots == Some(1),
         hide_reposters: ignore_reposters == Some(1),
+        reply_hide_threshold: reply_hide_threshold.filter(|t| *t != 0),
+        reply_collapse_threshold: reply_collapse_threshold
+            .filter(|t| *t != 0)
+            .unwrap_or(NEVER_COLLAPSE),
+        authenticated: true,
     })
 }
 
@@ -391,6 +423,132 @@ impl ViewerVisibility {
         } else {
             Vec::new()
         }
+    }
+
+    /// The same predicates, plus the viewer's own low-score hide rule.
+    ///
+    /// pyfedi filters reply listings by the viewer's threshold
+    /// (`app/post/util.py:162`):
+    ///
+    /// ```text
+    /// if viewer.reply_hide_threshold and not (viewer.is_admin_or_staff()
+    ///                                         or post.community.is_moderator()):
+    ///     comments = comments.filter(or_(PostReply.score > threshold,
+    ///                                    PostReply.collapsible == False))
+    /// ```
+    /// Three parts, each of which changes the behaviour, and the third is the one
+    /// a summary would drop: **a reply that is not collapsible is never hidden**.
+    /// That is what protects the post's own author's replies, which are stamped
+    /// non-collapsible at insert.
+    ///
+    /// The moderator exemption is the community moderator's. Upstream also
+    /// exempts instance admins and staff, which this port cannot express: it has
+    /// no instance-role table, so on a single instance there is no such user to
+    /// exempt. Named rather than silently narrowed.
+    pub fn reply_predicates(&self, alias: &str, moderator: bool) -> Vec<String> {
+        let mut predicates = self.comment_predicates(alias);
+        if let Some(threshold) = self.reply_hide_threshold {
+            if !moderator {
+                predicates.push(format!(
+                    "AND ({alias}.score > {threshold} OR {alias}.collapsible = FALSE)"
+                ));
+            }
+        }
+        predicates
+    }
+
+    /// Whether this viewer receives a reply collapsed.
+    ///
+    /// pyfedi's rendering rule, `app/templates/post/_post_reply_teaser.html:12`:
+    ///
+    /// ```text
+    /// collapsed = ((score <= reply_collapse_threshold and collapsible)
+    ///              or deleted) and not no_collapse                       # signed in
+    /// collapsed = (score <= -10 and collapsible) and not no_collapse     # not signed in
+    /// ```
+    /// `no_collapse` is set for the admin and moderator views, which is the same
+    /// exemption the hide filter makes — a moderator reads the thread as it is.
+    /// The `deleted` term is the signed-in branch only; upstream does not collapse
+    /// a deleted reply for a reader who is not signed in.
+    pub fn reply_is_collapsed(
+        &self,
+        score: i32,
+        collapsible: bool,
+        deleted: bool,
+        moderator: bool,
+    ) -> bool {
+        if moderator {
+            return false;
+        }
+        let low = score <= self.reply_collapse_threshold && collapsible;
+        if self.authenticated {
+            low || deleted
+        } else {
+            low
+        }
+    }
+
+    /// Whether the viewer moderates the community this thread belongs to, which
+    /// both halves of the rule above exempt. One query, and the caller may hold
+    /// the answer for a whole listing.
+    pub async fn moderates(
+        pool: &PgPool,
+        viewer: Option<i64>,
+        community_id: Option<i64>,
+    ) -> AppResult<bool> {
+        let (Some(user_id), Some(community_id)) = (viewer, community_id) else {
+            return Ok(false);
+        };
+        let role: Option<Option<i32>> = sqlx::query_scalar(
+            "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
+        )
+        .bind(user_id)
+        .bind(community_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(role.flatten().unwrap_or(0) >= 2)
+    }
+}
+
+/// A viewer's view of one thread: their settings, and whether they moderate the
+/// community it lives in.
+///
+/// Both halves of pyfedi's collapse behaviour exempt a moderator, so the answer
+/// belongs with the settings rather than being re-derived per reply — a listing
+/// resolves it once and every reply in it agrees.
+pub struct ThreadView {
+    pub visibility: ViewerVisibility,
+    pub moderator: bool,
+}
+
+impl ThreadView {
+    pub async fn for_community(
+        pool: &PgPool,
+        viewer: Option<i64>,
+        community_id: Option<i64>,
+    ) -> AppResult<Self> {
+        let visibility = viewer_visibility(pool, viewer).await?;
+        let moderator = ViewerVisibility::moderates(pool, viewer, community_id).await?;
+        Ok(Self {
+            visibility,
+            moderator,
+        })
+    }
+
+    /// Resolve the view from a post id, for handlers that hold a reply and not
+    /// its community.
+    pub async fn for_post(pool: &PgPool, viewer: Option<i64>, post_id: i64) -> AppResult<Self> {
+        let community_id: Option<i64> =
+            sqlx::query_scalar("SELECT community_id FROM post WHERE id = $1")
+                .bind(post_id)
+                .fetch_optional(pool)
+                .await?;
+        Self::for_community(pool, viewer, community_id).await
+    }
+
+    pub fn collapsed(&self, score: i32, collapsible: bool, deleted: bool) -> bool {
+        self.visibility
+            .reply_is_collapsed(score, collapsible, deleted, self.moderator)
     }
 }
 

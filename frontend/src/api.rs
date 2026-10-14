@@ -239,6 +239,15 @@ pub struct Comment {
     pub answer: bool,
     pub deleted: bool,
     pub replies_enabled: bool,
+    /// The stored fact — may a reader collapse this reply? False for a reply by
+    /// the post's own author.
+    #[serde(default)]
+    pub collapsible: bool,
+    /// Whether *this* viewer receives it collapsed. The server resolves it, so
+    /// the rule lives in one place rather than being re-derived here from a
+    /// threshold this module would have to fetch.
+    #[serde(default)]
+    pub collapsed: bool,
     pub edited_at: Option<String>,
     pub created_at: String,
 }

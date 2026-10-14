@@ -1079,12 +1079,14 @@ async fn user_get_captcha() -> AppResult<Json<Value>> {
 
 async fn get_comment(
     State(pool): State<PgPool>,
-    _auth: OptionalAuthUser,
+    auth: OptionalAuthUser,
     Query(q): Query<CommentGetQuery>,
 ) -> AppResult<Json<Value>> {
     let id =
         q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
-    let cv = comment_view(&pool, id, None).await?;
+    // The viewer was available and dropped here, so the alpha read of one comment
+    // answered for nobody: a reply that viewer had asked to hide came back.
+    let cv = comment_view(&pool, id, auth.0.as_ref().map(|u| u.user_id)).await?;
     Ok(Json(json!({"comment_view": cv})))
 }
 
@@ -1103,9 +1105,21 @@ async fn comment_list(
     // reposter content meets it in an alpha listing too (pyfedi filters reply
     // listings in `app/post/util.py`). The table is unaliased in these three
     // queries, so the predicate carries its name.
-    let visibility =
-        crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
-    let reply_filter = visibility.comment_predicates("post_reply").join(" ");
+    let viewer = auth.0.as_ref().map(|u| u.user_id);
+    // The community comes from whichever of the two filters this request used, so
+    // the moderator exemption is answered for the thread actually being read.
+    let community_id: Option<i64> = sqlx::query_scalar(
+        "SELECT community_id FROM post WHERE id = $1 OR id = (SELECT post_id FROM post_reply WHERE id = $1)",
+    )
+    .bind(post_id.or(parent_id))
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    let view = crate::post::ThreadView::for_community(&pool, viewer, community_id).await?;
+    let reply_filter = view
+        .visibility
+        .reply_predicates("post_reply", view.moderator)
+        .join(" ");
 
     let rows = if let Some(pid) = post_id {
         sqlx::query(&format!(
@@ -1155,7 +1169,7 @@ async fn comment_list(
     let mut views = Vec::new();
     for r in &rows {
         let cid: i64 = r.get("id");
-        views.push(comment_view(&pool, cid, None).await?);
+        views.push(comment_view(&pool, cid, viewer).await?);
     }
     let next_page = if views.len() as i64 == max {
         Some(page + 1)
@@ -1214,8 +1228,9 @@ async fn create_comment(
 
     let row = sqlx::query(
         r#"
-        INSERT INTO post_reply (user_id, post_id, community_id, parent_id, root_id, depth, path, body, body_html, score, indexable, nsfw, created_at, from_bot)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, TRUE, FALSE, NOW(), $10)
+        INSERT INTO post_reply (user_id, post_id, community_id, parent_id, root_id, depth, path, body, body_html, score, indexable, nsfw, created_at, from_bot, collapsible)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, TRUE, FALSE, NOW(), $10,
+                $1 IS DISTINCT FROM (SELECT user_id FROM post WHERE id = $2))
         RETURNING id
         "#,
     )
@@ -1678,7 +1693,7 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
         r#"
         SELECT pr.id, pr.user_id, pr.post_id, pr.community_id, pr.parent_id, pr.body,
                pr.score, pr.created_at, pr.deleted, pr.distinguished,
-               pr.child_count, pr.nsfw, pr.answer, pr.from_bot,
+               pr.child_count, pr.nsfw, pr.answer, pr.from_bot, pr.collapsible,
                u.id AS creator_id, u.user_name AS creator_name, u.title AS creator_title,
                u.banned AS creator_banned, u.deleted AS creator_deleted, u.bot AS creator_bot,
                u.created AS creator_created, u.ap_profile_id AS creator_ap_profile_id,
@@ -1783,6 +1798,23 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
         false
     };
 
+    // Resolved before the payload: `json!` takes expressions, and an `await` in a
+    // block inside it is a macro parse error rather than a type error — it fails
+    // the build while `cargo check` of the same file had passed, because the check
+    // ran before this line existed.
+    let collapsible = row.get::<Option<bool>, _>("collapsible").unwrap_or(false);
+    let collapsed = crate::post::ThreadView::for_community(
+        pool,
+        viewer,
+        row.get::<Option<i64>, _>("community_id"),
+    )
+    .await?
+    .collapsed(
+        row.get::<i32, _>("score"),
+        collapsible,
+        row.get::<Option<bool>, _>("deleted").unwrap_or(false),
+    );
+
     let comment = json!({
         "id": row.get::<i64, _>("id"),
         "creator_id": row.get::<i64, _>("creator_id"),
@@ -1801,6 +1833,12 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
         // The reply's own provenance, not the author's current setting: a viewer
         // on Blur has to be told which comments are a bot's.
         "from_bot": row.get::<bool, _>("from_bot"),
+        // The same pair the core view sends, and for the same reason: the client
+        // renders one thread with one card, so a field that is only on one surface
+        // is a field missing from a page. `collapsible` is the stored fact;
+        // `collapsed` is this viewer's view of it.
+        "collapsible": collapsible,
+        "collapsed": collapsed,
     });
 
     let counts = json!({

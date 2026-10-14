@@ -58,6 +58,15 @@ pub struct CommentResponse {
     pub deleted_by: Option<i64>,
     pub replies_enabled: bool,
     pub from_bot: bool,
+    /// The stored fact: may a reader collapse this reply? False for a reply by
+    /// the post's own author (`app/models.py:2933`).
+    pub collapsible: bool,
+    /// What *this* viewer's thread looks like: the collapse rule applied to the
+    /// reply, per `app/templates/post/_post_reply_teaser.html:12`. Sent by the
+    /// server rather than computed in the client, so the rule has one definition
+    /// — the client that renders it is a wasm module that cannot see the other
+    /// viewer's settings, and a second copy of the rule is a second answer.
+    pub collapsed: bool,
     pub edited_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -128,6 +137,7 @@ struct CommentRow {
     /// difference: without it a blurred viewer sees a bot's comment as an
     /// ordinary one, which is the same as not having the setting.
     from_bot: bool,
+    collapsible: bool,
     edited_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
 }
@@ -157,7 +167,7 @@ struct BoolRow {
 // Helper: build CommentResponse from a CommentRow + username
 // ---------------------------------------------------------------------------
 
-fn row_to_response(row: &CommentRow, username: &str) -> CommentResponse {
+fn row_to_response(row: &CommentRow, username: &str, view: Option<&crate::post::ThreadView>) -> CommentResponse {
     CommentResponse {
         id: row.id,
         post_id: row.post_id,
@@ -181,6 +191,12 @@ fn row_to_response(row: &CommentRow, username: &str) -> CommentResponse {
         deleted_by: row.deleted_by,
         replies_enabled: row.replies_enabled,
         from_bot: row.from_bot,
+        collapsible: row.collapsible,
+        // No view means no viewer to answer for; a reply is then shown as it is,
+        // which is what an anonymous read of a deleted reply looks like upstream.
+        collapsed: view
+            .map(|v| v.collapsed(row.score, row.collapsible, row.deleted))
+            .unwrap_or(false),
         edited_at: row.edited_at,
         created_at: row.created_at,
     }
@@ -199,7 +215,7 @@ async fn fetch_comment_with_username(
         SELECT id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                score, up_votes, down_votes, child_count,
                distinguished, answer, deleted, deleted_by,
-               replies_enabled, from_bot, edited_at, created_at
+               replies_enabled, from_bot, collapsible, edited_at, created_at
         FROM post_reply
         WHERE id = $1
         "#,
@@ -321,9 +337,9 @@ pub async fn list_comments(
     // in a thread either: pyfedi filters reply listings too (`post_replies` and
     // `get_comment_branch`, `app/post/util.py`). The count takes the same filter
     // as the page, or `total` would promise comments the page cannot show.
-    let visibility =
-        crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
-    let reply_filter = visibility.comment_predicates("pr").join(" ");
+    let viewer = auth.0.as_ref().map(|u| u.user_id);
+    let view = crate::post::ThreadView::for_post(&pool, viewer, params.post_id).await?;
+    let reply_filter = view.visibility.reply_predicates("pr", view.moderator).join(" ");
 
     // Count total comments for this post
     let total: i64 = sqlx::query_as::<_, CountRow>(&format!(
@@ -342,7 +358,7 @@ pub async fn list_comments(
                pr.parent_id, pr.root_id, pr.depth,
                pr.score, pr.up_votes, pr.down_votes, pr.child_count,
                pr.distinguished, pr.answer, pr.deleted, pr.deleted_by,
-               pr.replies_enabled, pr.from_bot, pr.edited_at, pr.created_at
+               pr.replies_enabled, pr.from_bot, pr.collapsible, pr.edited_at, pr.created_at
         FROM post_reply pr
         WHERE pr.post_id = $1
         {}
@@ -380,7 +396,7 @@ pub async fn list_comments(
                 .get(&row.user_id)
                 .cloned()
                 .unwrap_or_else(|| "[deleted]".to_string());
-            row_to_response(row, &username)
+            row_to_response(row, &username, Some(&view))
         })
         .collect();
 
@@ -398,10 +414,13 @@ pub async fn list_comments(
 
 pub async fn get_comment(
     State(pool): State<PgPool>,
+    auth: OptionalAuthUser,
     Path(comment_id): Path<i64>,
 ) -> AppResult<Json<CommentWithPostResponse>> {
     let (row, username) = fetch_comment_with_username(&pool, comment_id).await?;
-    let comment = row_to_response(&row, &username);
+    let viewer = auth.0.as_ref().map(|u| u.user_id);
+    let view = crate::post::ThreadView::for_post(&pool, viewer, row.post_id).await?;
+    let comment = row_to_response(&row, &username, Some(&view));
 
     // Fetch the parent post info
     let post_row = sqlx::query_as::<_, PostInfoRow>(
@@ -434,7 +453,7 @@ pub async fn get_comment(
         match fetch_comment_with_username(&pool, pid).await {
             Ok((parent_row, parent_username)) => {
                 current_parent_id = parent_row.parent_id;
-                parent_chain.push(row_to_response(&parent_row, &parent_username));
+                parent_chain.push(row_to_response(&parent_row, &parent_username, Some(&view)));
             }
             Err(_) => break,
         }
@@ -520,7 +539,7 @@ pub async fn create_comment(
             SELECT id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                    score, up_votes, down_votes, child_count,
                    distinguished, answer, deleted, deleted_by,
-                   replies_enabled, from_bot, edited_at, created_at
+                   replies_enabled, from_bot, collapsible, edited_at, created_at
             FROM post_reply
             WHERE id = $1 AND post_id = $2
             "#,
@@ -579,16 +598,21 @@ pub async fn create_comment(
         r#"
         INSERT INTO post_reply (
             user_id, post_id, community_id, parent_id, root_id,
-            depth, path, body, body_html, created_at, posted_at, from_bot
+            depth, path, body, body_html, created_at, posted_at, from_bot, collapsible
         )
         VALUES (
             $1, $2, $3, $4, $5,
-            $6, $7, $8, $9, NOW(), NOW(), $10
+            $6, $7, $8, $9, NOW(), NOW(), $10,
+            -- pyfedi stamps this at insert (`app/models.py:2933`): a reply by the
+            -- post's own author is never collapsible, everyone else's is. It is
+            -- decidable here and not later, because it is a fact about the
+            -- author, not about the reader.
+            $1 IS DISTINCT FROM (SELECT user_id FROM post WHERE id = $2)
         )
         RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                   score, up_votes, down_votes, child_count,
                   distinguished, answer, deleted, deleted_by,
-                  replies_enabled, from_bot, edited_at, created_at
+                  replies_enabled, from_bot, collapsible, edited_at, created_at
         "#,
     )
     .bind(auth.user_id)
@@ -630,7 +654,8 @@ pub async fn create_comment(
         .execute(&pool)
         .await?;
 
-    let response = row_to_response(&row, &auth.username);
+    let view = crate::post::ThreadView::for_post(&pool, Some(auth.user_id), row.post_id).await?;
+    let response = row_to_response(&row, &auth.username, Some(&view));
 
     // ── ActivityPub: enqueue a Create activity for the comment ──
     crate::activitypub::enqueue_comment_create(&pool, auth.user_id, row.id).await?;
@@ -686,7 +711,7 @@ pub async fn edit_comment(
         RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                   score, up_votes, down_votes, child_count,
                   distinguished, answer, deleted, deleted_by,
-                  replies_enabled, from_bot, edited_at, created_at
+                  replies_enabled, from_bot, collapsible, edited_at, created_at
         "#,
     )
     .bind(trimmed)
@@ -695,7 +720,8 @@ pub async fn edit_comment(
     .await?
     .ok_or_else(|| AppError::NotFound("Comment not found".to_string()))?;
 
-    let response = row_to_response(&row, &auth.username);
+    let view = crate::post::ThreadView::for_post(&pool, Some(auth.user_id), row.post_id).await?;
+    let response = row_to_response(&row, &auth.username, Some(&view));
 
     Ok(Json(response))
 }
@@ -1118,6 +1144,8 @@ mod tests {
             deleted_by: None,
             replies_enabled: true,
             from_bot: false,
+            collapsible: true,
+            collapsed: true,
             edited_at: None,
             created_at: Utc::now(),
         };

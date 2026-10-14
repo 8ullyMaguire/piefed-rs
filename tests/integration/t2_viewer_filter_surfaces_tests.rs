@@ -1028,7 +1028,14 @@ fn every_viewer_aware_listing_applies_the_filter() {
             continue;
         }
         assert!(
-            body.contains("viewer_visibility("),
+            // A `ThreadView` resolves the viewer's visibility *and* their moderator
+            // exemption, so it consults the settings — by the same call this asserts
+            // on, one level down. Accepting it keeps the invariant (a registered
+            // listing filters for its viewer) while allowing the resolution to move
+            // somewhere both halves of the rule can see it.
+            body.contains("viewer_visibility(")
+                || body.contains("ThreadView::for_post(")
+                || body.contains("ThreadView::for_community("),
             "{}:{} is registered as filtered but does not consult the viewer's \
              settings",
             file,
@@ -1036,7 +1043,10 @@ fn every_viewer_aware_listing_applies_the_filter() {
         );
         let applies = body.contains("predicates()")
             || body.contains("post_predicates(")
-            || body.contains("comment_predicates(");
+            || body.contains("comment_predicates(")
+            // `reply_predicates` is `comment_predicates` plus the viewer's own
+            // low-score hide rule, which is the predicate this assertion is about.
+            || body.contains("reply_predicates(");
         assert!(
             applies,
             "{}:{} reads the viewer's settings and then discards them — nothing \

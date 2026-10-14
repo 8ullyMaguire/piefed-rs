@@ -1,0 +1,394 @@
+//! A thread behaviour whose two halves cancelled into "nothing happens".
+//!
+//! `post_reply.collapsible` was in the schema with no consumer, declared
+//! `BOOLEAN DEFAULT FALSE` where pyfedi declares `default=True`, and no reply
+//! insert named it — so every reply in this port was permanently
+//! non-collapsible. The viewer's `reply_hide_threshold` was stored, exposed on
+//! two settings surfaces, and read by nothing.
+//!
+//! Those two omissions cancel. pyfedi's hide filter is
+//! `score > threshold OR collapsible == false` (`app/post/util.py:163`): a reply
+//! that is not collapsible is never hidden. With every reply non-collapsible, the
+//! filter could not have hidden anything even if it had been implemented — and
+//! with no filter, the wrong default was invisible. Each bug hid the other, so
+//! any test of one alone would have passed.
+//!
+//! The rule as upstream actually states it, three parts:
+//!   * stamped at insert: `collapsible = user.id != post.user_id` (`models.py:2933`)
+//!   * hide: `reply_hide_threshold` and not a moderator of the post's community
+//!   * collapse: `(score <= reply_collapse_threshold and collapsible) or deleted`
+//!     (`templates/post/_post_reply_teaser.html:12`), `-10` for a reader who is
+//!     not signed in, and `-1000` — never — when a signed-in viewer's threshold is
+//!     falsy (`app/post/routes.py:235`); both halves exempt a moderator.
+
+use reqwest;
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL").unwrap_or_else(|_| {
+        panic!(
+            "PIEFED_TEST_URL must point at a running ferrisfeed-backend, e.g. \
+             PIEFED_TEST_URL=http://localhost:8099"
+        )
+    })
+}
+
+fn unique(suffix: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{}_{}_{:x}", suffix, std::process::id(), ts as u64)
+}
+
+async fn register(client: &reqwest::Client, suffix: &str) -> (String, String) {
+    let username = unique(suffix);
+    let password = "piefed-test-pw-1";
+    let resp = client
+        .post(format!("{}/api/auth/register", base_url()))
+        .json(&json!({
+            "username": &username,
+            "email": format!("{}@example.org", username),
+            "password": password
+        }))
+        .send()
+        .await
+        .expect("register failed");
+    assert!(resp.status().is_success(), "register: {}", resp.status());
+    let resp = client
+        .post(format!("{}/api/auth/login", base_url()))
+        .json(&json!({"username": username, "password": password}))
+        .send()
+        .await
+        .expect("login failed");
+    let body: Value = resp.json().await.expect("login returned no json");
+    let token = body["token"].as_str().expect("no token").to_string();
+    (username, token)
+}
+
+async fn create_community(client: &reqwest::Client, token: &str) -> i64 {
+    let name = unique("collapse");
+    let resp = client
+        .post(format!("{}/api/communities", base_url()))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&json!({"name": name, "title": "Collapse", "description": "threads"}))
+        .send()
+        .await
+        .expect("create community failed");
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    body["id"]
+        .as_i64()
+        .or_else(|| body["community"]["id"].as_i64())
+        .unwrap_or_else(|| panic!("no community id in {body}"))
+}
+
+async fn create_post(client: &reqwest::Client, token: &str, community_id: i64) -> i64 {
+    let resp = client
+        .post(format!("{}/api/posts", base_url()))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&json!({"title": unique("thread"), "community_id": community_id, "body": "a thread"}))
+        .send()
+        .await
+        .expect("create post failed");
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    body["id"].as_i64().unwrap_or_else(|| panic!("no post id in {body}"))
+}
+
+async fn reply(client: &reqwest::Client, token: &str, post_id: i64, body: &str) -> i64 {
+    let resp = client
+        .post(format!("{}/api/comments", base_url()))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&json!({"post_id": post_id, "body": body}))
+        .send()
+        .await
+        .expect("reply failed");
+    let status = resp.status();
+    let created: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "reply ({status}): {created}");
+    created["id"]
+        .as_i64()
+        .or_else(|| created["comment"]["id"].as_i64())
+        .unwrap_or_else(|| panic!("no reply id in {created}"))
+}
+
+async fn set_thresholds(
+    client: &reqwest::Client,
+    token: &str,
+    hide: Option<i32>,
+    collapse: Option<i32>,
+) {
+    let mut body = json!({});
+    if let Some(h) = hide {
+        body["reply_hide_threshold"] = json!(h);
+    }
+    if let Some(c) = collapse {
+        body["reply_collapse_threshold"] = json!(c);
+    }
+    let resp = client
+        .post(format!("{}/api/settings", base_url()))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&body)
+        .send()
+        .await
+        .expect("settings failed");
+    assert!(
+        resp.status().is_success(),
+        "settings returned {}",
+        resp.status()
+    );
+}
+
+/// The core listing, as a given viewer (or as nobody).
+async fn core_comments(client: &reqwest::Client, post_id: i64, token: Option<&str>) -> Value {
+    let mut req = client.get(format!("{}/api/comments?post_id={}", base_url(), post_id));
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {}", t));
+    }
+    let resp = req.send().await.expect("comment listing failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "listing ({status}): {body}");
+    body
+}
+
+/// The alpha listing, which carries the same fields (a field on one surface and
+/// not the other is a field missing from a page).
+async fn alpha_comments(client: &reqwest::Client, post_id: i64, token: Option<&str>) -> Value {
+    let mut req = client.get(format!(
+        "{}/api/alpha/comment/list?post_id={}",
+        base_url(),
+        post_id
+    ));
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {}", t));
+    }
+    let resp = req.send().await.expect("alpha listing failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "alpha listing ({status}): {body}");
+    body
+}
+
+fn core_of_opt<'a>(body: &'a Value, id: i64) -> Option<&'a Value> {
+    body["comments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no comments array in {body}"))
+        .iter()
+        .find(|c| c["id"].as_i64() == Some(id))
+}
+
+fn core_of<'a>(body: &'a Value, id: i64) -> &'a Value {
+    core_of_opt(body, id).unwrap_or_else(|| panic!("reply {id} missing from {body}"))
+}
+
+/// The alpha listing returns each reply as a card with the reply nested under
+/// `comment`, so the fields under test are one level down from the core shape —
+/// a difference worth stating rather than flattening, because a client reads both.
+fn alpha_of<'a>(body: &'a Value, id: i64) -> Option<&'a Value> {
+    body["comments"]
+        .as_array()
+        .or_else(|| body["replies"].as_array())?
+        .iter()
+        .find(|c| c["comment"]["id"].as_i64() == Some(id))
+        .map(|card| &card["comment"])
+}
+
+/// The stamp: a reply by the post's own author is not collapsible, everyone
+/// else's is — on both surfaces, because the client renders one thread.
+#[tokio::test]
+async fn a_replys_collapsibility_is_decided_by_who_wrote_the_post() {
+    let client = reqwest::Client::new();
+    let (author, author_token) = register(&client, "tcauthor").await;
+    let (_other, other_token) = register(&client, "tcother").await;
+    let community_id = create_community(&client, &author_token).await;
+    let post_id = create_post(&client, &author_token, community_id).await;
+
+    let by_author = reply(&client, &author_token, post_id, "the author answers").await;
+    let by_other = reply(&client, &other_token, post_id, "somebody else answers").await;
+
+    let core = core_comments(&client, post_id, None).await;
+    assert_eq!(
+        core_of(&core, by_author)["collapsible"],
+        json!(false),
+        "the post's own author's reply is never collapsible — `collapsible=user.id != \
+         post.user_id`, and it is the half of the rule that carries meaning: it is what \
+         keeps an author's answers out of the low-score hide filter: {core}"
+    );
+    assert_eq!(
+        core_of(&core, by_other)["collapsible"],
+        json!(true),
+        "anyone else's reply is collapsible: {core}"
+    );
+
+    let alpha = alpha_comments(&client, post_id, None).await;
+    for (id, expected, who) in [
+        (by_author, false, "the author's"),
+        (by_other, true, "the other writer's"),
+    ] {
+        let row = alpha_of(&alpha, id)
+            .unwrap_or_else(|| panic!("reply {id} missing from the alpha listing: {alpha}"));
+        assert_eq!(
+            row["collapsible"],
+            json!(expected),
+            "the alpha listing says something different about {who} reply than the core \
+             listing does: {row}"
+        );
+    }
+    let _ = author;
+}
+
+/// The hide filter, and the exemption that makes it safe: a reply the filter
+/// would drop is kept when it cannot be collapsed.
+#[tokio::test]
+async fn a_low_scoring_reply_is_hidden_unless_it_cannot_be_collapsed() {
+    let client = reqwest::Client::new();
+    let (_author, author_token) = register(&client, "hdauthor").await;
+    let (_writer, writer_token) = register(&client, "hdwriter").await;
+    let (_viewer, viewer_token) = register(&client, "hdviewer").await;
+    let community_id = create_community(&client, &author_token).await;
+    let post_id = create_post(&client, &author_token, community_id).await;
+
+    let by_author = reply(&client, &author_token, post_id, "the author's own answer").await;
+    let by_writer = reply(&client, &writer_token, post_id, "a stranger's answer").await;
+
+    // Both replies score 0, and the viewer wants replies at or below 5 hidden.
+    set_thresholds(&client, &viewer_token, Some(5), None).await;
+
+    let core = core_comments(&client, post_id, Some(&viewer_token)).await;
+    let ids: Vec<i64> = core["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_i64())
+        .collect();
+    assert!(
+        !ids.contains(&by_writer),
+        "a reply at or below the viewer's hide threshold is not in their listing: {core}"
+    );
+    assert!(
+        ids.contains(&by_author),
+        "and a reply that cannot be collapsed is never hidden, which is what protects \
+         the post author's own answers: {core}"
+    );
+    assert_eq!(
+        core["total"].as_i64(),
+        Some(ids.len() as i64),
+        "`total` counts what the page shows: {core}"
+    );
+
+    // Anonymous readers have no hide threshold, so both are there for them.
+    let anon = core_comments(&client, post_id, None).await;
+    let anon_ids: Vec<i64> = anon["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_i64())
+        .collect();
+    assert!(
+        anon_ids.contains(&by_writer) && anon_ids.contains(&by_author),
+        "a reader with no threshold set sees both: {anon}"
+    );
+
+    // The same rule on the alpha listing.
+    let alpha = alpha_comments(&client, post_id, Some(&viewer_token)).await;
+    assert!(
+        alpha_of(&alpha, by_writer).is_none(),
+        "the alpha listing applies the viewer's hide rule too: {alpha}"
+    );
+    assert!(
+        alpha_of(&alpha, by_author).is_some(),
+        "and the same exemption: {alpha}"
+    );
+}
+
+/// The collapse rule per viewer, including the value that means "never".
+#[tokio::test]
+async fn a_reply_collapses_at_the_viewers_own_threshold_and_a_moderator_sees_it_open() {
+    let client = reqwest::Client::new();
+    let (_author, author_token) = register(&client, "ccauthormod").await;
+    let (_writer, writer_token) = register(&client, "ccwriter").await;
+    let (_viewer, viewer_token) = register(&client, "ccviewer").await;
+    let community_id = create_community(&client, &author_token).await;
+    let post_id = create_post(&client, &author_token, community_id).await;
+
+    // A creation normally scores 0, so a threshold of 1 is "collapse replies at
+    // 0 or below" without needing eleven downvotes to reach -10.
+    let by_writer = reply(&client, &writer_token, post_id, "a stranger's answer").await;
+
+    // Nothing is collapsed for a reader with the default threshold: 0 > -10.
+    let anon = core_comments(&client, post_id, None).await;
+    assert_eq!(
+        core_of(&anon, by_writer)["collapsed"],
+        json!(false),
+        "the default threshold is -10, and a reply at 0 is above it: {anon}"
+    );
+
+    set_thresholds(&client, &viewer_token, None, Some(1)).await;
+    let raised = core_comments(&client, post_id, Some(&viewer_token)).await;
+    assert_eq!(
+        core_of(&raised, by_writer)["collapsed"],
+        json!(true),
+        "a reply at or below this viewer's threshold arrives collapsed: {raised}"
+    );
+
+    // A threshold of 0 is FALSY, and upstream reads a falsy threshold as -1000 —
+    // "never collapse". Read as a number it would mean "collapse everything at or
+    // below zero", which is the opposite.
+    set_thresholds(&client, &viewer_token, None, Some(0)).await;
+    let zero = core_comments(&client, post_id, Some(&viewer_token)).await;
+    assert_eq!(
+        core_of(&zero, by_writer)["collapsed"],
+        json!(false),
+        "a threshold of 0 means never, not always: {zero}"
+    );
+
+    // The author moderates this community, and both halves of the rule exempt a
+    // moderator — otherwise the person who has to read the thread cannot.
+    set_thresholds(&client, &author_token, None, Some(1)).await;
+    let moderator = core_comments(&client, post_id, Some(&author_token)).await;
+    assert_eq!(
+        core_of(&moderator, by_writer)["collapsed"],
+        json!(false),
+        "a moderator reads the thread as it is: {moderator}"
+    );
+}
+
+/// A deleted reply is collapsed for a signed-in reader, which is upstream's
+/// signed-in branch only.
+#[tokio::test]
+async fn a_deleted_reply_is_collapsed_for_a_signed_in_reader_and_open_for_nobody() {
+    let client = reqwest::Client::new();
+    let (_author, author_token) = register(&client, "dlauthor").await;
+    let (_writer, writer_token) = register(&client, "dlwriter").await;
+    let (_viewer, viewer_token) = register(&client, "dlviewer").await;
+    let community_id = create_community(&client, &author_token).await;
+    let post_id = create_post(&client, &author_token, community_id).await;
+
+    let doomed = reply(&client, &writer_token, post_id, "this will go").await;
+    let deleted = client
+        .delete(format!("{}/api/comments/{}", base_url(), doomed))
+        .header("Authorization", format!("Bearer {}", writer_token))
+        .send()
+        .await
+        .expect("delete failed");
+    assert!(
+        deleted.status().is_success(),
+        "delete returned {}",
+        deleted.status()
+    );
+
+    let signed_in = core_comments(&client, post_id, Some(&viewer_token)).await;
+    assert_eq!(
+        core_of(&signed_in, doomed)["collapsed"],
+        json!(true),
+        "a deleted reply is collapsed for a signed-in reader: {signed_in}"
+    );
+
+    let anon = core_comments(&client, post_id, None).await;
+    assert_eq!(
+        core_of(&anon, doomed)["collapsed"],
+        json!(false),
+        "and, as upstream writes it, not for a reader who is not signed in: {anon}"
+    );
+}

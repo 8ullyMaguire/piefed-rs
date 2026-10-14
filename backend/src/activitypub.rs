@@ -2562,9 +2562,14 @@ async fn handle_create(
             INSERT INTO post_reply (
                 user_id, post_id, community_id, parent_id, root_id, depth, path,
                 body, body_html, created_at, posted_at, nsfw, instance_id,
-                ap_id, ap_create_id, ap_updated, distinguished
+                ap_id, ap_create_id, ap_updated, distinguished, collapsible
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW(), FALSE)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW(), FALSE,
+                    -- The same rule as every local write path: upstream stamps it
+                    -- in its ActivityPub handler too (`app/models.py:2933`), so a
+                    -- reply by the post's author federates as non-collapsible
+                    -- however it reached the instance.
+                    $1 IS DISTINCT FROM (SELECT user_id FROM post WHERE id = $2))
             ON CONFLICT (ap_id) DO NOTHING
             "#,
         )

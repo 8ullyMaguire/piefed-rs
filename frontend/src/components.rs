@@ -364,6 +364,8 @@ pub fn CommentThread(
             {rows.into_iter().map(|(comment, depth)| {
                 let id = comment.id;
                 let reply_open = RwSignal::new(false);
+                let comment_collapsed = RwSignal::new(comment.collapsed);
+                let expanded = RwSignal::new(false);
                 let draft = RwSignal::new(String::new());
                 let score = comment.score;
                 let deleted = comment.deleted;
@@ -380,9 +382,39 @@ pub fn CommentThread(
                                 <span>{format!("{} replies", comment.child_count)}</span>
                             })}
                         </div>
-                        <div class="mt-1 whitespace-pre-wrap text-sm text-slate-200">
-                            {if deleted { "[deleted]".to_string() } else { body }}
-                        </div>
+                        // pyfedi renders a collapsed reply as the same block with
+                        // its body out of the way and a way to open it
+                        // (`_post_reply_teaser.html`, the `collapsed` class). The
+                        // state is local: opening one reply is the reader's
+                        // business, not a request.
+                        {move || {
+                            let opened = expanded.get();
+                            if comment_collapsed.get() && !opened {
+                                view! {
+                                    <div class="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                                        <button
+                                            class="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:border-slate-500 hover:text-white"
+                                            on:click=move |_| expanded.set(true)
+                                        >
+                                            {format!("show (score {})", score)}
+                                        </button>
+                                        <span>"collapsed"</span>
+                                    </div>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <div class="mt-1 whitespace-pre-wrap text-sm text-slate-200">
+                                        {if deleted { "[deleted]".to_string() } else { body.clone() }}
+                                    </div>
+                                    {(comment_collapsed.get() && opened).then(|| view! {
+                                        <button
+                                            class="mt-1 text-xs text-slate-500 hover:text-slate-300"
+                                            on:click=move |_| expanded.set(false)
+                                        >"collapse"</button>
+                                    })}
+                                }.into_any()
+                            }
+                        }}
                         <div class="mt-1 flex items-center gap-3">
                             <VoteButtons kind=VoteKind::Comment id=id initial_score=Signal::derive(move || score) />
                             {move || can_reply.get().then(|| view! {
