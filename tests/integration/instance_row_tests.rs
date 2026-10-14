@@ -36,9 +36,29 @@ fn local_domain() -> String {
         .unwrap_or_else(|| "localhost".to_string())
 }
 
+/// The test database. Required, like `PIEFED_TEST_URL` and for the same reason.
+///
+/// The fallback here used to be `postgres://piefed@localhost:5432/piefed` — the
+/// **deployed** instance's own URL. The integration targets register users,
+/// create communities and post, so on any host whose Postgres trusts local
+/// connections a run without this variable set would have written test data into
+/// the live database. It failed loudly on the deployment only because that role
+/// needs a password (`28P01 password authentication failed`) — the failure was
+/// the accident that protected production, not a guarantee.
+fn database_url() -> String {
+    std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DATABASE_URL must point at a throwaway database, not the deployed one: \
+             the integration tests write. There is no default on purpose — the previous \
+             fallback was the deployed instance's URL, so a run on the deployment host \
+             without this set would have written test users and communities into the live \
+             database. Use e.g. postgres://piefed@127.0.0.1:5455/piefed_test"
+        )
+    })
+}
+
 async fn pool() -> PgPool {
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://piefed@localhost:5432/piefed".to_string());
+    let url = database_url();
     PgPool::connect(&url).await.expect("db connect")
 }
 
