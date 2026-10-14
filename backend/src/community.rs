@@ -141,7 +141,15 @@ pub struct CommunityResponse {
 struct CommunityRow {
     id: i64,
     name: String,
-    title: String,
+    /// Nullable **in upstream** too (`Community.title = db.Column(db.String(256))`, no
+    /// `nullable=False`), so a remote actor that arrives without a `name` stores NULL —
+    /// and a template renders that as empty, while a non-`Option` decode here returned
+    /// **500 for the whole community list**. One nameless federated actor could take
+    /// the listing down for everyone; observed exactly that way, as
+    /// `ColumnDecode { index: "\"title\"", source: UnexpectedNullError }` in the server
+    /// log with two NULL rows in the database. Decoded permissively on purpose: making
+    /// the column NOT NULL would be a deviation, since upstream permits the value.
+    title: Option<String>,
     description: Option<String>,
     icon_id: Option<i64>,
     image_id: Option<i64>,
@@ -307,7 +315,7 @@ async fn build_community_response(
     Ok(CommunityResponse {
         id: row.id,
         name: row.name.clone(),
-        title: row.title.clone(),
+        title: row.title.clone().unwrap_or_default(),
         description: row.description.clone(),
         icon_id: row.icon_id,
         image_id: row.image_id,

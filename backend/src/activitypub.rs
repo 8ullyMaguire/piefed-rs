@@ -155,6 +155,10 @@ pub struct CommunityActorRow {
     pub new_mods_wanted: Option<bool>,
     pub question_answer: Option<bool>,
     pub default_post_type: Option<String>,
+    /// The community's default hashtag. A field a *remote* instance reads, which is the
+    /// whole reason the column exists (`77af2bc5bc3b_community_hashtag`, upstream
+    /// `app/activitypub/routes.py:531`).
+    pub default_hashtag: Option<String>,
     pub created_at: Option<DateTime<Utc>>,
     pub last_active: Option<DateTime<Utc>>,
     pub ap_id: Option<String>,
@@ -1009,6 +1013,7 @@ pub async fn community_actor(
             new_mods_wanted,
             question_answer,
             default_post_type,
+            default_hashtag,
             created_at,
             last_active,
             ap_id,
@@ -1073,6 +1078,11 @@ pub async fn community_actor(
         "newModsWanted": community.new_mods_wanted.unwrap_or(false),
         "questionAnswer": community.question_answer.unwrap_or(false),
         "defaultPostType": community.default_post_type.clone().unwrap_or_else(|| "link".to_string()),
+        // Upstream sends this key unconditionally, with `''` when the community has not
+        // set a hashtag (`app/activitypub/routes.py:531`, and the model's `default=''`),
+        // so a remote instance can tell "no hashtag" from "an instance that does not
+        // send this field" — which is what its inbound handler acts on.
+        "defaultHashtag": community.default_hashtag.clone().unwrap_or_default(),
         "sensitive": community.nsfw.unwrap_or(false) || community.nsfw.unwrap_or(false),
         "url": actor_id.clone(),
         "manuallyApprovesFollowers": false,
@@ -1146,7 +1156,7 @@ pub async fn community_outbox(
             ap_preferred_username, ap_public_url, ap_inbox_url, ap_outbox_url,
             ap_followers_url, ap_moderators_url, nsfw, nsfl, ai_generated,
             local_only, private, restricted_to_mods, new_mods_wanted,
-            question_answer, default_post_type, created_at, last_active,
+            question_answer, default_post_type, default_hashtag, created_at, last_active,
             ap_id, banned
         FROM community
         WHERE name = $1 AND ap_id IS NULL
@@ -1263,7 +1273,7 @@ pub async fn community_followers(
             ap_preferred_username, ap_public_url, ap_inbox_url, ap_outbox_url,
             ap_followers_url, ap_moderators_url, nsfw, nsfl, ai_generated,
             local_only, private, restricted_to_mods, new_mods_wanted,
-            question_answer, default_post_type, created_at, last_active,
+            question_answer, default_post_type, default_hashtag, created_at, last_active,
             ap_id, banned
         FROM community
         WHERE name = $1 AND ap_id IS NULL
@@ -1434,7 +1444,7 @@ pub async fn community_featured(
             ap_preferred_username, ap_public_url, ap_inbox_url, ap_outbox_url,
             ap_followers_url, ap_moderators_url, nsfw, nsfl, ai_generated,
             local_only, private, restricted_to_mods, new_mods_wanted,
-            question_answer, default_post_type, created_at, last_active,
+            question_answer, default_post_type, default_hashtag, created_at, last_active,
             ap_id, banned
         FROM community
         WHERE name = $1 AND ap_id IS NULL
@@ -1510,7 +1520,7 @@ pub async fn community_moderators(
             ap_preferred_username, ap_public_url, ap_inbox_url, ap_outbox_url,
             ap_followers_url, ap_moderators_url, nsfw, nsfl, ai_generated,
             local_only, private, restricted_to_mods, new_mods_wanted,
-            question_answer, default_post_type, created_at, last_active,
+            question_answer, default_post_type, default_hashtag, created_at, last_active,
             ap_id, banned
         FROM community
         WHERE name = $1 AND ap_id IS NULL
@@ -1891,6 +1901,15 @@ pub async fn upsert_remote_actor(
         .get("summary")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    // Upstream reads this one as `... if 'defaultHashtag' in activity_json else ''`
+    // (`app/activitypub/util.py:761`) — the absent case **clears** the stored value
+    // rather than preserving it. That is not the usual upsert shape and it is easy to
+    // write the other way round, so it is what the test below pins.
+    let default_hashtag = actor_json
+        .get("defaultHashtag")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
 
     if actor_type == "Group" {
         // remote community
@@ -1900,9 +1919,9 @@ pub async fn upsert_remote_actor(
                 name, title, description, description_html, public_key, instance_id,
                 ap_id, ap_profile_id, ap_public_url, ap_inbox_url, ap_outbox_url,
                 ap_followers_url, ap_preferred_username, ap_fetched_at, ap_domain,
-                first_federated_at, last_active
+                first_federated_at, last_active, default_hashtag
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), $14, NOW(), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), $14, NOW(), NOW(), $15)
             ON CONFLICT (ap_profile_id) DO UPDATE SET
                 title = EXCLUDED.title,
                 description = EXCLUDED.description,
@@ -1911,6 +1930,7 @@ pub async fn upsert_remote_actor(
                 ap_inbox_url = EXCLUDED.ap_inbox_url,
                 ap_outbox_url = EXCLUDED.ap_outbox_url,
                 ap_followers_url = EXCLUDED.ap_followers_url,
+                default_hashtag = EXCLUDED.default_hashtag,
                 ap_fetched_at = NOW(),
                 banned = FALSE
             RETURNING id
@@ -1930,6 +1950,7 @@ pub async fn upsert_remote_actor(
         .bind(followers_url)
         .bind(&preferred)
         .bind(&domain)
+        .bind(&default_hashtag)
         .fetch_optional(pool)
         .await?;
         if let Some((id,)) = community {
@@ -3183,6 +3204,101 @@ mod tests {
         let b = gibberish(15);
         assert_eq!(a.len(), 15);
         assert_ne!(a, b);
+    }
+
+    /// A remote community's `defaultHashtag` arrives on its actor document, and its
+    /// **absence clears** the stored value.
+    ///
+    /// That second half is upstream's exact shape —
+    /// `community.default_hashtag = activity_json['defaultHashtag'] if
+    /// 'defaultHashtag' in activity_json else ''` (`app/activitypub/util.py:761`) — and
+    /// it is the opposite of what an upsert normally does with a missing field, so it
+    /// is pinned here rather than left to the next reader to infer.
+    #[tokio::test]
+    async fn remote_community_default_hashtag_is_applied_and_absence_clears_it() {
+        let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://piefed@localhost/piefed".to_string()
+        });
+        let pool = match sqlx::PgPool::connect(&db_url).await {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("SKIP: no database at {}", db_url);
+                return;
+            }
+        };
+
+        let remote = format!("{}/c/remote_{}", "https://remote.example", gibberish(8));
+        // The community's name is derived from `preferredUsername` (`c{preferred}`), and
+        // test data accumulates across runs, so a constant here collides with the
+        // previous run's row on `community_name_key` — a unique constraint the
+        // `ON CONFLICT (ap_profile_id)` clause does not cover.
+        let preferred = format!("remote_comm_{}", gibberish(8));
+        let actor = |hashtag: Option<&str>| {
+            let mut doc = json!({
+                "id": remote,
+                "type": "Group",
+                "preferredUsername": preferred,
+                "inbox": format!("{remote}/inbox"),
+                "outbox": format!("{remote}/outbox"),
+                "endpoints": {"sharedInbox": format!("{remote}/inbox")},
+                "publicKey": {"publicKeyPem": "-----BEGIN PUBLIC KEY-----"}
+            });
+            if let Some(h) = hashtag {
+                doc["defaultHashtag"] = json!(h);
+            }
+            doc
+        };
+
+        let (kind, id, _) = upsert_remote_actor(&pool, &actor(Some("remote-default")))
+            .await
+            .unwrap();
+        assert_eq!(kind, "community");
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT default_hashtag FROM community WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored.as_deref(),
+            Some("remote-default"),
+            "a remote community's hashtag is stored when it sends one"
+        );
+
+        // The actor above has no `name`, so the community's title is NULL — which is
+        // legal in upstream and was not survivable here: the listing decoded it into a
+        // `String` and returned 500, so one nameless remote actor took the community
+        // list down for every reader. A template renders NULL as empty; this must too.
+        let listed = crate::community::list(
+            axum::extract::State(pool.clone()),
+            axum::extract::Query(crate::community::ListCommunitiesQuery {
+                sort: None,
+                search: None,
+                page: Some(1),
+                per_page: Some(50),
+            }),
+        )
+        .await;
+        assert!(
+            listed.is_ok(),
+            "a community with a NULL title must not break the listing: {:?}",
+            listed.err()
+        );
+
+        let (_kind, again, _) = upsert_remote_actor(&pool, &actor(None)).await.unwrap();
+        assert_eq!(again, id, "the same actor id is the same community");
+        let cleared: Option<String> =
+            sqlx::query_scalar("SELECT default_hashtag FROM community WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            cleared.as_deref(),
+            Some(""),
+            "an actor that does not send defaultHashtag CLEARS the stored value — upstream \
+             writes '' for the absent case rather than preserving what was there"
+        );
     }
 
     /// Full signed round-trip through the inbox: a Follow signed with a

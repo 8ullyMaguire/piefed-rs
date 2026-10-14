@@ -175,6 +175,66 @@ async fn test_actor_json_shape_community() {
     assert!(actor["publicKey"]["publicKeyPem"].as_str().unwrap().starts_with("-----BEGIN"));
 }
 
+/// The community's default hashtag travels with its actor, because a remote
+/// instance is the only reader that field has (upstream
+/// `app/activitypub/routes.py:531`; the column arrived in
+/// `77af2bc5bc3b_community_hashtag`). The key is sent **unconditionally**, with the
+/// empty string when the community has not set one — a remote can then tell "no
+/// hashtag" from "an instance that does not send this field", which is exactly what
+/// its inbound handler acts on.
+#[tokio::test]
+async fn test_community_actor_carries_its_default_hashtag() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "ap_htag_owner").await;
+
+    // Set through the edit route, not at creation: upstream carries `default_hashtag`
+    // on `EditCommunityForm` only (`app/community/forms.py:119`), so a create that
+    // accepted it would be a deviation rather than a convenience.
+    let (with_id, with_one) = create_community(&client, &token, "ap_htag_set").await;
+    let resp = client
+        .post(&format!("{}/api/communities/{}", base_url(), with_id))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&json!({"default_hashtag": "permanentmarker"}))
+        .send()
+        .await
+        .expect("edit community failed");
+    assert!(
+        resp.status().is_success(),
+        "edit community ({}) does not accept a default hashtag",
+        resp.status()
+    );
+
+    let (_id, without) = create_community(&client, &token, "ap_htag_unset").await;
+
+    let actor = |name: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(&format!("{}/c/{}", base_url(), name))
+                .header("Accept", "application/activity+json")
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    let set = actor(with_one).await;
+    assert_eq!(
+        set["defaultHashtag"], "permanentmarker",
+        "the community's own hashtag is what a remote instance reads: {set}"
+    );
+
+    let unset = actor(without).await;
+    assert_eq!(
+        unset["defaultHashtag"], "",
+        "and a community with none still sends the key, empty, rather than omitting it — \
+         which is what makes its absence meaningful inbound: {unset}"
+    );
+}
+
 // ══════════════════════════════════════════════════════════════
 // 2. Webfinger
 // ══════════════════════════════════════════════════════════════
