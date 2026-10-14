@@ -1,0 +1,229 @@
+//! Post hashtags: a write path that had no reader.
+//!
+//! `POST /api/tags` could create a tag and attach it to a post, `tag` and
+//! `post_tag` were in the schema with indexes, and `/api/hashtags/trending` and
+//! the search surface both queried them — but no post view on either surface
+//! exposed a post's tags, and post creation could not accept one at all. So a tag
+//! was invisible the moment it was applied, and the only way to tag a post was a
+//! second request per tag.
+//!
+//! The community's `default_hashtag` was in the same state from the other side: it
+//! was stored, exposed on both community views, and (since the write path was
+//! added) settable, while nothing composed a post with it — upstream's
+//! `form.tags.data = community.default_hashtag` had nothing here to attach to.
+
+use reqwest;
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL").unwrap_or_else(|_| {
+        panic!(
+            "PIEFED_TEST_URL must point at a running ferrisfeed-backend, e.g. \
+             PIEFED_TEST_URL=http://localhost:8099"
+        )
+    })
+}
+
+fn unique(suffix: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{}_{}_{:x}", suffix, std::process::id(), ts as u64)
+}
+
+async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (String, String) {
+    let username = unique(suffix);
+    let password = "piefed-test-pw-1";
+    let resp = client
+        .post(format!("{}/api/auth/register", base_url()))
+        .json(&json!({
+            "username": &username,
+            "email": format!("{}@example.org", username),
+            "password": password
+        }))
+        .send()
+        .await
+        .expect("register failed");
+    assert!(
+        resp.status().is_success(),
+        "register returned {}: {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+    let resp = client
+        .post(format!("{}/api/auth/login", base_url()))
+        .json(&json!({"username": username, "password": password}))
+        .send()
+        .await
+        .expect("login failed");
+    let body: Value = resp.json().await.expect("login returned no json");
+    let token = body["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no token in {body}"))
+        .to_string();
+    (username, token)
+}
+
+/// A community, optionally with the default hashtag applied through the edit
+/// endpoint — the route that sets it, so the test uses the same door a moderator
+/// would.
+async fn create_community(
+    client: &reqwest::Client,
+    token: &str,
+    default_hashtag: Option<&str>,
+) -> (i64, String) {
+    let name = unique("posttag");
+    let body = json!({"name": name, "title": "Tag test", "description": "tags"});
+    let resp = client
+        .post(format!("{}/api/communities", base_url()))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&body)
+        .send()
+        .await
+        .expect("create community failed");
+    let status = resp.status();
+    let created: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "create community ({status}): {created}");
+    let id = created["community"]["id"]
+        .as_i64()
+        .or_else(|| created["id"].as_i64())
+        .unwrap_or_else(|| panic!("no community id in {created}"));
+
+    if let Some(tag) = default_hashtag {
+        let resp = client
+            .post(format!("{}/api/communities/{}", base_url(), id))
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&json!({"default_hashtag": tag}))
+            .send()
+            .await
+            .expect("set default_hashtag failed");
+        let status = resp.status();
+        assert!(status.is_success(), "set default_hashtag ({status})");
+    }
+    (id, name)
+}
+
+async fn create_post(
+    client: &reqwest::Client,
+    token: &str,
+    community_id: i64,
+    tags: Option<Vec<&str>>,
+) -> Value {
+    let mut body = json!({"title": unique("tagged"), "community_id": community_id});
+    if let Some(tags) = tags {
+        body["tags"] = json!(tags);
+    }
+    let resp = client
+        .post(format!("{}/api/posts", base_url()))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&body)
+        .send()
+        .await
+        .expect("create post failed");
+    let status = resp.status();
+    let created: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "create post ({status}): {created}");
+    created
+}
+
+async fn core_post(client: &reqwest::Client, id: i64) -> Value {
+    let body: Value = client
+        .get(format!("{}/api/posts/{}", base_url(), id))
+        .send()
+        .await
+        .expect("post read failed")
+        .json()
+        .await
+        .expect("post read returned no json");
+    body.get("post").cloned().unwrap_or(body)
+}
+
+async fn alpha_post(client: &reqwest::Client, id: i64) -> Value {
+    let resp = client
+        .get(format!("{}/api/alpha/post?id={}", base_url(), id))
+        .send()
+        .await
+        .expect("alpha post read failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "alpha post read ({status}): {body}");
+    // `post_view` *is* the post object on the alpha surface — unlike the community
+    // view, which nests its object under `community`.
+    body["post_view"].clone()
+}
+
+fn tags_of(v: &Value) -> Vec<String> {
+    v["tags"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tags array in {v}"))
+        .iter()
+        .map(|t| t.as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_post_carries_the_tags_it_was_created_with() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "posttagger").await;
+    let (cid, _name) = create_community(&client, &token, None).await;
+
+    // Created with the sloppy spellings a user actually types.
+    let created = create_post(&client, &token, cid, Some(vec!["Photo", "#wildlife"])).await;
+    let id = created["id"].as_i64().expect("no post id");
+
+    assert_eq!(
+        tags_of(&created),
+        vec!["photo".to_string(), "wildlife".to_string()],
+        "the response to the create must carry the tags it just stored: {created}"
+    );
+
+    // And they are readable afterwards, on both surfaces: the point of the slice
+    // is that a tag stops being invisible the moment it is applied.
+    let core = core_post(&client, id).await;
+    assert_eq!(
+        tags_of(&core),
+        vec!["photo".to_string(), "wildlife".to_string()],
+        "a post's tags must survive the round trip: {core}"
+    );
+    let alpha = alpha_post(&client, id).await;
+    assert_eq!(tags_of(&alpha), tags_of(&core), "both surfaces: {alpha}");
+}
+
+#[tokio::test]
+async fn a_community_default_hashtag_applies_to_posts_that_bring_none() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "defaulthash").await;
+    let (cid, _name) = create_community(&client, &token, Some("Photography")).await;
+
+    let created = create_post(&client, &token, cid, None).await;
+    let id = created["id"].as_i64().expect("no post id");
+
+    assert_eq!(
+        tags_of(&created),
+        vec!["photography".to_string()],
+        "a post with no tags of its own takes the community's default hashtag — \
+         the consumer `default_hashtag` was stored for: {created}"
+    );
+    assert_eq!(tags_of(&core_post(&client, id).await), vec!["photography".to_string()]);
+    assert_eq!(tags_of(&alpha_post(&client, id).await), vec!["photography".to_string()]);
+}
+
+#[tokio::test]
+async fn a_posts_own_tags_win_over_the_default() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "owntags").await;
+    let (cid, _name) = create_community(&client, &token, Some("photography")).await;
+
+    // Upstream pre-fills the compose box with the default and lets the author
+    // replace it; the replacement is what must be stored, not both, and not the
+    // default instead.
+    let created = create_post(&client, &token, cid, Some(vec!["film"])).await;
+    assert_eq!(
+        tags_of(&created),
+        vec!["film".to_string()],
+        "the author's own tag replaces the pre-filled default rather than joining \
+         it: {created}"
+    );
+}

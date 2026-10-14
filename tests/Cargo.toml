@@ -85,3 +85,7 @@ path = "integration/site_counts_tests.rs"
 [[test]]
 name = "instance_row_tests"
 path = "integration/instance_row_tests.rs"
+
+[[test]]
+name = "post_tag_tests"
+path = "integration/post_tag_tests.rs"

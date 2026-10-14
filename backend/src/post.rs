@@ -67,6 +67,12 @@ pub struct PostResponse {
     /// (pyfedi's `Post.flair_id`).
     pub flair_id: Option<i64>,
     pub r#type: String,
+    /// The post's hashtags, by name. `#[sqlx(default)]` because a post's tags live
+    /// behind `post_tag`, so a query returns them only if it asks: the two that
+    /// build this type select the array, and any future caller that does not gets
+    /// an empty list rather than a decode error.
+    #[sqlx(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +85,10 @@ pub struct CreatePostRequest {
     pub language_id: Option<i64>,
     #[serde(rename = "type")]
     pub post_type: Option<String>,
+    /// Hashtags for this post, by name (`#` optional, case-insensitive). Empty or
+    /// absent means the community's `default_hashtag` applies — the value a
+    /// compose form is pre-filled with upstream.
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,6 +353,57 @@ pub(crate) async fn author_provenance(pool: &PgPool, user_id: i64) -> AppResult<
     Ok(row.unwrap_or((false, false)))
 }
 
+/// pyfedi's tag rules, applied once, where tags enter: trimmed, no leading `#`,
+/// lowercased, non-empty, at most 100 characters, deduplicated.
+///
+/// Normalising on the way in rather than on the way out is what makes `#Photo`
+/// and `photo` the same tag instead of two — and it is the same rule
+/// `POST /api/tags` applies, so both routes agree on what a tag name is.
+fn normalise_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in tags {
+        let name = raw.trim().trim_start_matches('#').trim().to_lowercase();
+        if name.is_empty() || name.len() > 100 {
+            continue;
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Attach hashtags to a post, creating any tag that does not exist yet.
+async fn attach_tags(pool: &PgPool, post_id: i64, tags: &[String]) -> AppResult<()> {
+    for name in tags {
+        let tag_id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO tag (name) VALUES ($1) \
+             ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+        )
+        .bind(name)
+        .fetch_one(pool)
+        .await?;
+        sqlx::query("INSERT INTO post_tag (post_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(post_id)
+            .bind(tag_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The community's default hashtag, if it has one. `NULLIF(TRIM(...), '')` because
+/// the column is `NOT NULL DEFAULT ''`, and an empty hashtag is not a hashtag.
+async fn community_default_hashtag(pool: &PgPool, community_id: i64) -> AppResult<Option<String>> {
+    let found: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT NULLIF(TRIM(default_hashtag), '') FROM community WHERE id = $1",
+    )
+    .bind(community_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.flatten())
+}
+
 /// Fetch a single post by id, joined with community name and author username.
 /// Returns NotFound if the post doesn't exist or is soft-deleted.
 async fn fetch_post(pool: &PgPool, post_id: i64) -> AppResult<PostResponse> {
@@ -381,7 +442,10 @@ async fn fetch_post(pool: &PgPool, post_id: i64) -> AppResult<PostResponse> {
             p.from_bot,
             p.from_reposter,
             p.flair_id,
-            p.type
+            p.type,
+            COALESCE((SELECT array_agg(t.name ORDER BY t.name)
+                      FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
+                      WHERE pt.post_id = p.id), ARRAY[]::text[]) AS tags
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
@@ -490,7 +554,10 @@ pub async fn list_posts(
             p.from_bot,
             p.from_reposter,
             p.flair_id,
-            p.type
+            p.type,
+            COALESCE((SELECT array_agg(t.name ORDER BY t.name)
+                      FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
+                      WHERE pt.post_id = p.id), ARRAY[]::text[]) AS tags
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
@@ -574,6 +641,23 @@ pub async fn create_post(
     .await?;
 
     // Fetch the full post with joined names for the response
+    // Tags: the post's own, or the community's default when it brings none.
+    //
+    // The default is upstream's `form.tags.data = community.default_hashtag`, but
+    // applied on the server rather than only in the compose form, so it holds for
+    // API clients and federated deliveries too: a community about photography
+    // should federate under #photography whatever wrote the post. Applied before
+    // the read below, so the response is the post as stored rather than as sent.
+    let mut tags = normalise_tags(req.tags.clone().unwrap_or_default());
+    if tags.is_empty() {
+        if let Some(default) = community_default_hashtag(&pool, req.community_id).await? {
+            tags = normalise_tags(std::iter::once(default));
+        }
+    }
+    if !tags.is_empty() {
+        attach_tags(&pool, post_id, &tags).await?;
+    }
+
     let full_post = fetch_post(&pool, post_id).await?;
 
     // ── ActivityPub: enqueue a Create activity to the author's followers ──

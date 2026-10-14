@@ -250,23 +250,41 @@ async fn a_moderator_can_set_the_warning_the_app_resolves() {
     );
 
     // The override replaces the warning; both surfaces agree, as they must.
-    edit(json!({ "posting_warning_override": "Rule of the day: photographs only" })).await;
+    //
+    // Asserted by membership rather than by an exact list: pyfedi's order appends
+    // the hosting instance's own site-wide warning after the community's, and this
+    // file's fixture sets one on the very row a community's warnings resolve
+    // through. An exact-list assertion here passes or fails on whether a sibling
+    // test happened to be running — the first run passed on timing, which is worse
+    // than failing. What this test is about is which of *its own* two warnings
+    // survives.
+    const OVERRIDE: &str = "Rule of the day: photographs only";
+    const WARNING: &str = "This community is for photographs only";
+
+    edit(json!({ "posting_warning_override": OVERRIDE })).await;
     let core = warnings_of(&get_community(&client, &name).await);
     let alpha = alpha_warnings_of(&get_alpha_community(&client, cid).await);
-    assert_eq!(
-        core,
-        vec!["Rule of the day: photographs only".to_string()],
-        "the override replaces the community's own warning"
+    assert!(
+        core.contains(&OVERRIDE.to_string()),
+        "the override must be the warning shown: {core:?}"
+    );
+    assert!(
+        !core.contains(&WARNING.to_string()),
+        "the override replaces the community's own warning rather than joining it: {core:?}"
     );
     assert_eq!(alpha, core, "the two surfaces must resolve this the same way");
 
     // Clearing it is what the override's `""`-not-NULL shape is for: it falls
     // back to the warning rather than disabling warnings for this community.
     edit(json!({ "posting_warning_override": "" })).await;
-    assert_eq!(
-        warnings_of(&get_community(&client, &name).await),
-        vec!["This community is for photographs only".to_string()],
-        "an empty override is not a clear of the warning underneath it"
+    let core = warnings_of(&get_community(&client, &name).await);
+    assert!(
+        core.contains(&WARNING.to_string()),
+        "an empty override is not a clear of the warning underneath it: {core:?}"
+    );
+    assert!(
+        !core.contains(&OVERRIDE.to_string()),
+        "and the override is gone once it is cleared: {core:?}"
     );
 }
 

@@ -59,6 +59,116 @@ async fn register_and_get_token(client: &reqwest::Client, suffix: &str) -> (Stri
 
 // ────────────────────────────── Site ──────────────────────────────
 
+/// The alpha edit wrote four columns and answered 200 to a request carrying a
+/// dozen fields, so a client editing through this surface lost most of its edit
+/// without an error. The fields asserted here are exactly the ones it dropped —
+/// ones the core API already accepted, `content_warning`, `default_hashtag` and
+/// `posting_warning` among them.
+///
+/// The assertion is deliberately against the *core* view: the row is what must
+/// have changed. A fix that answered 200 while writing nothing would satisfy the
+/// alpha view if the alpha view had been built from the request.
+#[tokio::test]
+async fn alpha_community_edit_applies_fields_the_core_accepts() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "alphaedit").await;
+    let name = unique("alphaedit");
+
+    let created: Value = client
+        .post(format!("{}/api/communities", base_url()))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&json!({"name": name, "title": "before", "description": "before"}))
+        .send()
+        .await
+        .expect("create community failed")
+        .json()
+        .await
+        .expect("create returned no json");
+    let id = created["community"]["id"]
+        .as_i64()
+        .or_else(|| created["id"].as_i64())
+        .unwrap_or_else(|| panic!("no community id in {created}"));
+
+    let resp = client
+        .put(format!("{}/api/alpha/community", base_url()))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&json!({
+            "community_id": id,
+            "title": "after",
+            "content_warning": "spoilers ahead",
+            "default_hashtag": "photography",
+            "posting_warning": "photographs only",
+        }))
+        .send()
+        .await
+        .expect("alpha edit failed");
+    let status = resp.status();
+    let edited: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "alpha edit failed ({status}): {edited}");
+
+    let core: Value = client
+        .get(format!("{}/api/communities/by-name/{}", base_url(), name))
+        .send()
+        .await
+        .expect("community read failed")
+        .json()
+        .await
+        .expect("community read returned no json");
+    let c = core.get("community").unwrap_or(&core);
+    assert_eq!(c["title"], "after", "the field the old handler did write: {core}");
+    assert_eq!(
+        c["content_warning"], "spoilers ahead",
+        "content_warning was in the request and dropped: {core}"
+    );
+    assert_eq!(
+        c["default_hashtag"], "photography",
+        "default_hashtag was in the request and dropped: {core}"
+    );
+    assert_eq!(
+        c["posting_warnings"],
+        json!(["photographs only"]),
+        "the posting warning was in the request and dropped: {core}"
+    );
+
+    let alpha: Value = client
+        .get(format!("{}/api/alpha/community?id={}", base_url(), id))
+        .send()
+        .await
+        .expect("alpha community read failed")
+        .json()
+        .await
+        .expect("alpha community read returned no json");
+    let ac = &alpha["community_view"]["community"];
+    assert_eq!(
+        ac["content_warning"], "spoilers ahead",
+        "and the surface that took the edit must show it: {alpha}"
+    );
+
+    // The rule, checked structurally: the alpha view exposes every field the
+    // alpha edit accepts. Two of these were selected by the view's own query and
+    // dropped on the floor, and the rest were never selected at all — so an edit
+    // could be stored correctly and still be unreadable on the surface that took
+    // it. Aliases are the names pyfedi's alpha API uses for the same column
+    // (`private` is published as `hidden`) or fields the view carries in its
+    // sibling `counts`/`subscribed` objects rather than on the community.
+    let editable = [
+        "title", "description", "rules", "nsfw", "nsfl", "content_warning", "theme",
+        "local_only", "restricted_to_mods", "question_answer", "ai_generated",
+        "new_mods_wanted", "searchable", "default_hashtag", "posting_warning",
+        "posting_warning_override", "icon_id", "image_id", "topic_id",
+    ];
+    for field in editable {
+        assert!(
+            ac.get(field).is_some(),
+            "the alpha community view must expose `{field}`, which the alpha edit \
+             accepts — otherwise the edit round-trips through storage no client can \
+             read: {alpha}"
+        );
+    }
+
+    assert_eq!(ac["hidden"], false, "`private` is published as `hidden` here");
+}
+
 #[tokio::test]
 async fn alpha_site_version() {
     let client = reqwest::Client::new();

@@ -262,6 +262,10 @@ fn post_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
         "from_bot": r.get::<Option<bool>, _>("from_bot").unwrap_or(false),
         "from_reposter": r.get::<Option<bool>, _>("from_reposter").unwrap_or(false),
         "post_type": r.get::<Option<String>, _>("type"),
+        // The post's hashtags. `POST /api/tags` could attach these and nothing
+        // read them back: the write path existed with no reader on either
+        // surface, so a tag was invisible the moment it was applied.
+        "tags": r.try_get::<Vec<String>, _>("tags").unwrap_or_default(),
     })
 }
 
@@ -277,7 +281,10 @@ async fn fetch_post_row(pool: &PgPool, post_id: i64) -> AppResult<sqlx::postgres
                p.score, p.up_votes, p.down_votes, p.reply_count,
                p.comments_enabled, p.nsfw, p.nsfl, p.sticky,
                p.instance_sticky, p.deleted, p.ai_generated,
-               p.from_bot, p.from_reposter, p.type
+               p.from_bot, p.from_reposter, p.type,
+               COALESCE((SELECT array_agg(t.name ORDER BY t.name)
+                         FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
+                         WHERE pt.post_id = p.id), ARRAY[]::text[]) AS tags
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id

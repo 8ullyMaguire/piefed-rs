@@ -148,6 +148,43 @@ fn community_view_json(
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
+            // The rule this list exists to keep: the alpha view exposes every
+            // field the alpha edit accepts. It took a delegated edit to show how
+            // far it had drifted — `content_warning` was absent here while the
+            // core view carried it, `nsfl`/`icon_id`/`image_id` were selected by
+            // the query above and then dropped, and the rest were never selected.
+            // An edit that round-trips through storage no client can read back is
+            // the same defect as a read from a column nothing writes.
+            "content_warning": row
+                .try_get::<Option<String>, _>("content_warning")
+                .ok()
+                .flatten(),
+            "nsfl": row
+                .try_get::<Option<bool>, _>("nsfl")
+                .ok()
+                .flatten()
+                .unwrap_or(false),
+            "rules": row.try_get::<Option<String>, _>("rules").ok().flatten(),
+            "local_only": row
+                .try_get::<Option<bool>, _>("local_only")
+                .ok()
+                .flatten()
+                .unwrap_or(false),
+            "topic_id": row.try_get::<Option<i64>, _>("topic_id").ok().flatten(),
+            "new_mods_wanted": row
+                .try_get::<Option<bool>, _>("new_mods_wanted")
+                .ok()
+                .flatten()
+                .unwrap_or(false),
+            "searchable": row
+                .try_get::<Option<bool>, _>("searchable")
+                .ok()
+                .flatten()
+                .unwrap_or(true),
+            "theme": row.try_get::<Option<String>, _>("theme").ok().flatten(),
+            "icon_id": row.try_get::<Option<i64>, _>("icon_id").ok().flatten(),
+            "image_id": row.try_get::<Option<i64>, _>("image_id").ok().flatten(),
+            "owner_id": row.try_get::<Option<i64>, _>("owner_id").ok().flatten(),
             "posting_warnings": effective_posting_warnings(
                 &row.try_get::<String, _>("posting_warning_override").unwrap_or_default(),
                 &row.try_get::<String, _>("posting_warning").unwrap_or_default(),
@@ -182,7 +219,9 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
                c.subscriptions_count, c.total_subscriptions_count, c.post_count,
                c.post_reply_count, c.created_at, c.last_active, c.ap_id, c.instance_id,
                c.icon_id, c.image_id,
-               c.posting_warning, c.posting_warning_override, c.default_hashtag
+               c.posting_warning, c.posting_warning_override, c.default_hashtag,
+               c.content_warning, c.rules, c.local_only, c.topic_id,
+               c.new_mods_wanted, c.searchable, c.theme, c.user_id AS owner_id
         FROM community c
         WHERE c.id = $1
         "#,
@@ -1035,32 +1074,25 @@ async fn edit_community(
     Json(body): Json<EditCommunityRequest>,
 ) -> AppResult<Json<Value>> {
     let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
-    if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
-        return Err(AppError::Forbidden("Moderator privileges required".into()));
-    }
-    let mut set = Vec::new();
-    let mut binds: Vec<Box<dyn sqlx::Encode<'_, sqlx::Postgres> + Send + Sync>> = Vec::new();
-    if let Some(title) = &body.title { set.push("title = $n".to_string()); let _ = title; }
-    // simple approach: update known fields via COALESCE-style
-    sqlx::query(
-        r#"
-        UPDATE community SET
-            title = COALESCE($2, title),
-            description = COALESCE($3, description),
-            nsfw = COALESCE($4, nsfw),
-            nsfl = COALESCE($5, nsfl)
-        WHERE id = $1
-        "#,
+
+    // One implementation, called through its own extractors — the same way
+    // `subscribe_community` below delegates to `follow_community`. This handler
+    // used to write `title`, `description`, `nsfw` and `nsfl` and silently drop
+    // everything else the request carried (`icon_id`, `image_id`,
+    // `content_warning`, `posting_warning*`, `default_hashtag`, the rest), with
+    // the dead `set`/`binds` scaffolding of an abandoned dynamic-UPDATE attempt
+    // still sitting in it. Answering 200 after discarding most of the payload is
+    // the same failure as reading a column no write path produces, one step
+    // earlier: a write nothing performs.
+    crate::community::edit(
+        auth.clone(),
+        State(pool.clone()),
+        // The core handler takes the id in the path; this surface takes it in the
+        // body, so the extractor is constructed here rather than imported.
+        axum::extract::Path(community_id),
+        Json(body.edit),
     )
-    .bind(community_id)
-    .bind(&body.title)
-    .bind(&body.description)
-    .bind(body.nsfw)
-    .bind(body.nsfl)
-    .execute(&pool)
     .await?;
-    let _ = set;
-    let _ = binds;
     let cv = community_view(&pool, community_id, Some(auth.user_id)).await?;
     Ok(Json(json!({"community_view": cv, "discussion_languages": []})))
 }
@@ -1698,11 +1730,15 @@ pub struct CreateCommunityRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct EditCommunityRequest {
+    /// The alpha surface carries the id in the body (pyfedi's form does too),
+    /// where the core API takes it in the path.
     pub community_id: Option<i64>,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub nsfw: Option<bool>,
-    pub nsfl: Option<bool>,
+    /// Every field the core edit accepts, flattened in. Listing a subset here is
+    /// how this endpoint came to drop edits silently: the request would carry
+    /// `icon_id`, `content_warning`, `posting_warning` and the rest, and the
+    /// handler would update four columns and answer 200.
+    #[serde(flatten)]
+    pub edit: crate::community::EditCommunityRequest,
 }
 
 #[derive(Debug, Deserialize)]
