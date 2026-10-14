@@ -38,18 +38,21 @@ async fn index_html() -> String {
 
 /// The URL the shell points at for the asset ending in `suffix`.
 ///
-/// Read out of the served HTML rather than hardcoded, so renaming the asset in
-/// index.html fails here instead of silently making this test fetch whatever
-/// path it was written with years ago.
+/// Only **quoted attribute values** count. A naive "the first `.js` in the file"
+/// finds `pyfedi.js` in the shell's *prose* — the comment that explains the
+/// initialiser mentions it — and then walks back to a quote inside that comment,
+/// producing a URL that 404s and a failure that looks like a broken asset.
+/// Splitting on the quote character and taking the odd parts is what a parser
+/// does anyway, and it cannot be fooled by text.
 fn asset_path(html: &str, suffix: &str) -> String {
-    let end = html
-        .find(suffix)
-        .unwrap_or_else(|| panic!("no {suffix} reference in the served HTML:\n{html}"));
-    let start = html[..end]
-        .rfind(['"', '\''])
-        .map(|i| i + 1)
-        .expect("asset reference should be a quoted attribute");
-    html[start..end + suffix.len()].to_string()
+    for quote in ['"', '\''] {
+        for part in html.split(quote).skip(1).step_by(2) {
+            if part.starts_with('/') && part.ends_with(suffix) {
+                return part.to_string();
+            }
+        }
+    }
+    panic!("no quoted attribute value ending in {suffix} in the served HTML:\n{html}");
 }
 
 async fn asset(suffix: &str) -> (String, reqwest::StatusCode, String, Vec<u8>) {
@@ -116,5 +119,29 @@ async fn test_frontend_css_accessible() {
     assert!(
         !body.is_empty(),
         "{path} is empty — the Tailwind build did not produce a stylesheet"
+    );
+}
+
+/// A wasm-bindgen `--target web` module **exports** its initialiser and never
+/// calls it: `export { initSync, __wbg_init as default }`. A shell that only
+/// does `<script type="module" src="/pkg/pyfedi.js">` loads the glue, instantiates
+/// nothing, never runs main(), and renders a blank white page — while every asset
+/// still returns 200 with the right content type. That is exactly what shipped
+/// until the owner opened the URL. So assert the *call*, not the reference: this
+/// is the one property no amount of asset checking can see.
+#[tokio::test]
+async fn test_frontend_shell_starts_the_app() {
+    let html = index_html().await;
+    assert!(
+        html.contains("import init"),
+        "the shell must import the wasm initialiser:\n{html}"
+    );
+    assert!(
+        html.contains("await init()"),
+        "the shell must await the initialiser, or the app never mounts:\n{html}"
+    );
+    assert!(
+        !html.contains(r#"<script type="module" src="/pkg/pyfedi.js">"#),
+        "a bare <script src> only fetches the glue and never starts the wasm"
     );
 }
