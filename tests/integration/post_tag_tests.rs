@@ -191,6 +191,61 @@ async fn a_post_carries_the_tags_it_was_created_with() {
     assert_eq!(tags_of(&alpha), tags_of(&core), "both surfaces: {alpha}");
 }
 
+/// A post's object as a remote instance receives it. There is no route serving a
+/// post's ActivityStreams object on its own — `/post/{id}` is the client — so it
+/// travels in the community outbox and in delivery; the outbox is the readable
+/// one, so it is what this asserts on.
+///
+/// The claim is narrow and worth stating: the `tag` array is the *only* place the
+/// delivery path mentions hashtags, so an empty one means a Mastodon- or
+/// Lemmy-side reader never learns the post was tagged, however well the local tag
+/// round-trips through the API.
+#[tokio::test]
+async fn a_tagged_post_federates_its_hashtags() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "fedtag").await;
+    let (cid, name) = create_community(&client, &token, None).await;
+
+    let created = create_post(&client, &token, cid, Some(vec!["photography"])).await;
+    let title = created["title"].as_str().expect("no title").to_string();
+
+    let resp = client
+        .get(format!("{}/c/{}/outbox", base_url(), name))
+        .header("Accept", "application/activity+json")
+        .send()
+        .await
+        .expect("outbox fetch failed");
+    let status = resp.status();
+    let outbox: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "outbox ({status}): {outbox}");
+
+    let page = find_page(&outbox, &title)
+        .unwrap_or_else(|| panic!("no ActivityStreams Page for {title} in the outbox: {outbox}"));
+    let tags = page["tag"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tag array on the post's object: {page}"));
+    assert!(
+        tags.iter()
+            .any(|t| t["type"] == "Hashtag" && t["name"] == "#photography"),
+        "the post's hashtag must be in its federated `tag` array: {page}"
+    );
+}
+
+/// The first object of type Page whose name matches, wherever it sits in the
+/// payload — an outbox can wrap its objects in activities.
+fn find_page<'a>(v: &'a Value, title: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(map) => {
+            if map.get("type") == Some(&json!("Page")) && map.get("name") == Some(&json!(title)) {
+                return Some(v);
+            }
+            map.values().find_map(|child| find_page(child, title))
+        }
+        Value::Array(items) => items.iter().find_map(|child| find_page(child, title)),
+        _ => None,
+    }
+}
+
 #[tokio::test]
 async fn a_community_default_hashtag_applies_to_posts_that_bring_none() {
     let client = reqwest::Client::new();

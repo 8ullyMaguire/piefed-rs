@@ -186,6 +186,11 @@ pub struct OutboxPostRow {
     pub ap_id: Option<String>,
     pub ap_create_id: Option<String>,
     pub ap_announce_id: Option<String>,
+    /// The post's hashtags, by name. `#[sqlx(default)]` so the three queries that
+    /// load this row can opt in: the ones that do select the array, and any other
+    /// caller gets an empty list instead of a decode error.
+    #[sqlx(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -428,7 +433,9 @@ pub fn post_to_page(
         "published": ap_datetime(&post.posted_at),
         "stickied": post.sticky,
         "audience": community_ap_url,
-        "tag": [],
+        "tag": post.tags.iter()
+            .map(|name| json!({"type": "Hashtag", "name": format!("#{}", name)}))
+            .collect::<Vec<_>>(),
         "replies": format!("{}/post/{}/replies", base, post.id),
         "interactionPolicy": {
             "canQuote": {
@@ -572,7 +579,10 @@ pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) ->
             c.ap_profile_id AS community_ap_profile_id,
             u.ap_public_url AS author_ap_public_url,
             u.ap_profile_id AS author_ap_profile_id,
-            p.ap_id, p.ap_create_id, p.ap_announce_id
+            p.ap_id, p.ap_create_id, p.ap_announce_id,
+            COALESCE((SELECT array_agg(t.name ORDER BY t.name)
+                      FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
+                      WHERE pt.post_id = p.id), ARRAY[]::text[]) AS tags
         FROM post p
         JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
@@ -1178,7 +1188,10 @@ pub async fn community_outbox(
             u.ap_profile_id AS author_ap_profile_id,
             p.ap_id,
             p.ap_create_id,
-            p.ap_announce_id
+            p.ap_announce_id,
+            COALESCE((SELECT array_agg(t.name ORDER BY t.name)
+                      FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
+                      WHERE pt.post_id = p.id), ARRAY[]::text[]) AS tags
         FROM post p
         JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
@@ -1448,7 +1461,10 @@ pub async fn community_featured(
             c.ap_profile_id AS community_ap_profile_id,
             u.ap_public_url AS author_ap_public_url,
             u.ap_profile_id AS author_ap_profile_id,
-            p.ap_id, p.ap_create_id, p.ap_announce_id
+            p.ap_id, p.ap_create_id, p.ap_announce_id,
+            COALESCE((SELECT array_agg(t.name ORDER BY t.name)
+                      FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
+                      WHERE pt.post_id = p.id), ARRAY[]::text[]) AS tags
         FROM post p
         JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
@@ -3069,10 +3085,16 @@ mod tests {
             ap_id: Some("https://localhost/post/1".into()),
             ap_create_id: None,
             ap_announce_id: None,
+            tags: vec!["photography".into()],
         };
         let page = post_to_page(&post, "https://localhost/u/alice", "https://localhost/c/test");
         assert_eq!(page["type"], "Page");
         assert_eq!(page["name"], "Hello");
+        // A local tag becomes a federated one in this array and nowhere else: the
+        // delivery path mentions hashtags here only, so an empty list means a
+        // remote reader never learns the post was tagged at all.
+        assert_eq!(page["tag"][0]["type"], "Hashtag");
+        assert_eq!(page["tag"][0]["name"], "#photography");
         assert_eq!(page["attributedTo"], "https://localhost/u/alice");
         assert_eq!(page["to"][1], PUBLIC_COLLECTION);
         assert_eq!(page["sensitive"], false);
@@ -3109,6 +3131,7 @@ mod tests {
             ap_id: Some("https://localhost/post/2".into()),
             ap_create_id: None,
             ap_announce_id: None,
+            tags: vec![],
         };
         let activity = post_to_activity(&post, "https://localhost/c/test", "https://localhost/u/alice");
         assert_eq!(activity["type"], "Announce");
