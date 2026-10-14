@@ -314,19 +314,6 @@ async fn require_admin_user(pool: &PgPool, user_id: i64) -> AppResult<()> {
     }
 }
 
-async fn is_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
-    use sqlx::Row;
-    let r = sqlx::query(
-        "SELECT EXISTS(SELECT 1 FROM community_member WHERE user_id = $1 AND community_id = $2 AND role = 2)",
-    )
-    .bind(user_id)
-    .bind(community_id)
-    .fetch_optional(pool)
-    .await?
-    .map(|r| r.get("exists"))
-    .unwrap_or(false);
-    Ok(r)
-}
 
 // ---------------------------------------------------------------------------
 // Post routes
@@ -735,7 +722,7 @@ async fn delete_post(
     let owner: i64 = row.get("user_id");
     let community_id: Option<i64> = row.get("community_id");
     let is_mod = match community_id {
-        Some(cid) => is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     let is_admin = require_admin_user(&pool, auth.user_id).await.is_ok();
@@ -836,7 +823,7 @@ async fn lock_post(
     let row = fetch_post_row(&pool, post_id).await?;
     let community_id: Option<i64> = row.get("community_id");
     let is_mod = match community_id {
-        Some(cid) => is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     if !is_mod && require_admin_user(&pool, auth.user_id).await.is_err() {
@@ -878,7 +865,7 @@ async fn feature_post(
     let row = fetch_post_row(&pool, post_id).await?;
     let community_id: Option<i64> = row.get("community_id");
     let is_mod = match community_id {
-        Some(cid) => is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     if !is_mod && require_admin_user(&pool, auth.user_id).await.is_err() {
@@ -902,7 +889,7 @@ async fn remove_post(
     let row = fetch_post_row(&pool, post_id).await?;
     let community_id: Option<i64> = row.get("community_id");
     let is_mod = match community_id {
-        Some(cid) => is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     if !is_mod && require_admin_user(&pool, auth.user_id).await.is_err() {
@@ -974,7 +961,7 @@ async fn assign_flair(
     let row = fetch_post_row(&pool, post_id).await?;
     let community_id: Option<i64> = row.get("community_id");
     let is_mod = match community_id {
-        Some(cid) => is_community_mod(&pool, auth.user_id, cid).await?,
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     if !is_mod {
@@ -1118,7 +1105,7 @@ async fn upload_community_image(
         return Err(AppError::BadRequest("No file provided".into()));
     }
     // verify mod
-    let is_mod = is_community_mod(&pool, auth.user_id, community_id).await?;
+    let is_mod = crate::comment::is_community_mod(&pool, auth.user_id, community_id).await?;
     if !is_mod && require_admin_user(&pool, auth.user_id).await.is_err() {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }

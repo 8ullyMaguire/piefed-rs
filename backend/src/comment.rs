@@ -239,7 +239,13 @@ async fn fetch_comment_with_username(
 // Helper: check if user is moderator of the community
 // ---------------------------------------------------------------------------
 
-async fn is_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
+// The crate's ONE answer to "is this user a moderator of this community?", used by
+// every surface. It was declared three times with two different rules: the private
+// message surface required role = 2 exactly and did not recognise a community's owner,
+// so the same question had a different answer there. A same-named check that disagrees
+// with itself is not a narrower rule, it is drift -- and the PM surface had six live
+// call sites on the narrow copy.
+pub(crate) async fn is_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
     let row = sqlx::query_as::<_, BoolRow>(
         r#"
         SELECT EXISTS(
