@@ -1,6 +1,6 @@
 //! Comprehensive integration tests for PieFed-RS API
 //!
-//! These tests make real HTTP requests against a running server at localhost:8006.
+//! These tests make real HTTP requests against a running server at PIEFED_TEST_URL (no default).
 //! Each test is independent: it creates its own data and does not depend on
 //! results from other tests.  Run with:
 //!

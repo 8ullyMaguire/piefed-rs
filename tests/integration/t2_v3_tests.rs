@@ -1,7 +1,7 @@
 //! Tier 2 (v3): Lemmy `/api/v3` + Mastodon `/api/v1` + ban-check compat
 //! endpoints (PieFed-RS).
 //!
-//! Requires a running server at localhost:8006 (PORT env supported) with the
+//! Requires a running server at PIEFED_TEST_URL (no default) (PORT env supported) with the
 //! `lemmy_compat::router()` merged at the TOP level of the app router
 //! (absolute `/api/v1/...`, `/api/v3/...`, `/api/is_...` paths).
 //!

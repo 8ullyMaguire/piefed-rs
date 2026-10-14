@@ -1,13 +1,20 @@
 //! ActivityPub federation integration tests (Tier 0).
 //!
-//! These tests make real HTTP requests against a running server at localhost:8006.
+//! These tests make real HTTP requests against a RUNNING server, whose base URL
+//! comes from PIEFED_TEST_URL and has no default (see base_url()). Do not
+//! "remember" a port for them: the binary's own default is 8006, which an
+//! unrelated service holds on the build host, so a run pointed there reports
+//! API failures that are not bugs -- 404s and rate-limit errors from somebody
+//! else's server.
+//!
 //! They cover: actor JSON shape, webfinger, outbox collections, send-queue
 //! enqueue-on-post-create + drain, nodeinfo variants, host-meta, and inbox
 //! HTTP-signature verification (a signed Follow must create a follow record
 //! and an Accept reply must be enqueued).
 //!
 //! Run with:
-//!   cargo test --package ferrisfeed-tests --test ap_federation_tests -- --test-threads=1
+//!   PIEFED_TEST_URL=http://localhost:8099 PORT=8099 \
+//!     cargo test --package ferrisfeed-tests --test ap_federation_tests
 
 use reqwest;
 use serde_json::{json, Value};

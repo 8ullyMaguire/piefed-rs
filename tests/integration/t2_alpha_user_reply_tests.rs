@@ -1,6 +1,6 @@
 //! Tier 2 integration tests for /api/alpha — User + Comment.
 //!
-//! Requires a running server at localhost:8006 (PORT env supported) with the
+//! Requires a running server at PIEFED_TEST_URL (no default) (PORT env supported) with the
 //! alpha_user_reply router wired under /api/alpha.
 
 use serde_json::{json, Value};

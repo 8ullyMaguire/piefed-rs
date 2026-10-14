@@ -1,6 +1,6 @@
 //! Tier 1 notifications-depth + real chat integration tests.
 //!
-//! Requires a running server at localhost:8006 (see tests/integration/api_tests.rs).
+//! Requires a running server at PIEFED_TEST_URL (no default) (see tests/integration/api_tests.rs).
 //! Each test is independent: it creates its own data. Run with:
 //!
 //!   cargo test --package ferrisfeed-tests --test t1_nc_tests -- --test-threads=1

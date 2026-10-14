@@ -6,7 +6,7 @@
 //!  - password reset round-trip
 //!  - email verification round-trip
 //!
-//! Requires a running server at localhost:8006 (PORT env supported).
+//! Requires a running server at PIEFED_TEST_URL (no default) (PORT env supported).
 
 use reqwest;
 use serde_json::{json, Value};

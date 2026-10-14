@@ -1,6 +1,6 @@
 //! Tier 2 alpha Post+PrivateMessage+Upload+Admin integration tests.
 //!
-//! Requires a running server at localhost:8006 (see tests/integration/api_tests.rs).
+//! Requires a running server at PIEFED_TEST_URL (no default) (see tests/integration/api_tests.rs).
 //! Each test is independent: it creates its own data with unique names.
 //!
 //!   cargo test --package ferrisfeed-tests --test t2_alpha_post_pm_tests -- --test-threads=1

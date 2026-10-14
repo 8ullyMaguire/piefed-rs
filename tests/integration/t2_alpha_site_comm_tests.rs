@@ -1,6 +1,6 @@
 //! Tier 2 integration tests for /api/alpha — Site + Misc + Community + Feed + Topic.
 //!
-//! Requires a running server at localhost:8006 (PORT env supported) with the
+//! Requires a running server at PIEFED_TEST_URL (no default) (PORT env supported) with the
 //! alpha_site_comm router wired in by the main agent under /api/alpha.
 //! Each test is independent (unique names).
 //!
