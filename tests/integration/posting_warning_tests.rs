@@ -197,6 +197,79 @@ const COMMUNITY_TEXT: &str = "Read the pinned rules before posting";
 const OVERRIDE_TEXT: &str = "This community is for photographs only";
 const INSTANCE_TEXT: &str = "Site policy: no AI-generated content";
 
+/// A moderator can now *set* what the app already resolves, shows and filters on.
+///
+/// `EditCommunityRequest` had no field for these and the UPDATE did not touch the
+/// columns, so the whole resolved-warning path was fed only by SQL: a green
+/// `posting_warning_tests` proved the rendering of a value the application could
+/// not produce. This walks the round trip that was missing — set through the API,
+/// resolved by both surfaces, override wins, override clearable — because the
+/// write path is where a "the feature exists" claim is actually testable.
+#[tokio::test]
+async fn a_moderator_can_set_the_warning_the_app_resolves() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "pwsetter").await;
+    let (cid, name) = create_community(&client, &token, "pwsetting").await;
+
+    assert!(
+        warnings_of(&get_community(&client, &name).await).is_empty(),
+        "a brand new community has nothing configured"
+    );
+
+    let edit = |body: Value| {
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            let resp = client
+                .post(&format!("{}/api/communities/{}", base_url(), cid))
+                .header("Authorization", format!("Bearer {}", token))
+                .json(&body)
+                .send()
+                .await
+                .expect("edit community failed");
+            let status = resp.status();
+            let out: Value = resp.json().await.unwrap_or(Value::Null);
+            assert!(status.is_success(), "edit with {body} failed ({status}): {out}");
+            out
+        }
+    };
+
+    let edited = edit(json!({
+        "posting_warning": "This community is for photographs only",
+        "default_hashtag": "photography"
+    }))
+    .await;
+    assert_eq!(
+        edited["posting_warnings"],
+        json!(["This community is for photographs only"]),
+        "the response to the edit must already show the warning it just stored: {edited}"
+    );
+    assert_eq!(
+        edited["default_hashtag"], "photography",
+        "and the hashtag a post here is composed with must round-trip: {edited}"
+    );
+
+    // The override replaces the warning; both surfaces agree, as they must.
+    edit(json!({ "posting_warning_override": "Rule of the day: photographs only" })).await;
+    let core = warnings_of(&get_community(&client, &name).await);
+    let alpha = alpha_warnings_of(&get_alpha_community(&client, cid).await);
+    assert_eq!(
+        core,
+        vec!["Rule of the day: photographs only".to_string()],
+        "the override replaces the community's own warning"
+    );
+    assert_eq!(alpha, core, "the two surfaces must resolve this the same way");
+
+    // Clearing it is what the override's `""`-not-NULL shape is for: it falls
+    // back to the warning rather than disabling warnings for this community.
+    edit(json!({ "posting_warning_override": "" })).await;
+    assert_eq!(
+        warnings_of(&get_community(&client, &name).await),
+        vec!["This community is for photographs only".to_string()],
+        "an empty override is not a clear of the warning underneath it"
+    );
+}
+
 #[tokio::test]
 async fn posting_warnings_reach_the_poster_in_pyfedi_order() {
     let client = reqwest::Client::new();

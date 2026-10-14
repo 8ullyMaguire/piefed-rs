@@ -71,6 +71,18 @@ async fn main() {
         .await
         .expect("Failed to run migrations");
 
+    // pyfedi creates this instance's own row at init. Without it the site-wide
+    // posting warning has nowhere to live (`WHERE domain = $1` matches nothing,
+    // and an empty result reads as "not configured"), federation cannot resolve
+    // the local instance by domain, and the instance lists have to guess which
+    // row is local by id. Not fatal: an instance with no row still serves, it
+    // just cannot be configured as itself.
+    let local_domain = config::stored_domain();
+    match instance::ensure_local_instance(&pool, &local_domain).await {
+        Ok(id) => tracing::info!("local instance row ready: {local_domain} (id {id})"),
+        Err(e) => tracing::error!("could not create the local instance row: {e}"),
+    }
+
     // CORS configured inline on the final router
 
     // ── Auth routes ──────────────────────────────────────────────

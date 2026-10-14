@@ -49,6 +49,18 @@ pub struct EditCommunityRequest {
     pub image_id: Option<Option<i64>>,
     pub default_layout: Option<String>,
     pub default_post_type: Option<String>,
+    /// The moderator's warning, resolved into `posting_warnings` and shown to
+    /// anyone posting here. Readable since it was written, and until now not
+    /// writable: no request field and no column in the UPDATE, so a moderator's
+    /// only route to set it was SQL, and the resolved list could only ever be
+    /// empty from the application's point of view.
+    pub posting_warning: Option<String>,
+    /// Replaces `posting_warning` while it is non-empty; `""` clears it, which is
+    /// why the column is `NOT NULL DEFAULT ''` rather than nullable.
+    pub posting_warning_override: Option<String>,
+    /// The hashtag a post in this community is composed with (pyfedi:
+    /// `form.tags.data = community.default_hashtag`).
+    pub default_hashtag: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -693,6 +705,9 @@ pub async fn edit(
             image_id       = $16,
             default_layout = COALESCE($17, default_layout),
             default_post_type = COALESCE($18, default_post_type),
+            posting_warning = COALESCE($19, posting_warning),
+            posting_warning_override = COALESCE($20, posting_warning_override),
+            default_hashtag = COALESCE($21, default_hashtag),
             last_active    = NOW()
         WHERE id = $1
         RETURNING id, name, title, description, icon_id, image_id, user_id,
@@ -726,6 +741,9 @@ pub async fn edit(
     .bind(req.image_id)
     .bind(&req.default_layout)
     .bind(&req.default_post_type)
+    .bind(&req.posting_warning)
+    .bind(&req.posting_warning_override)
+    .bind(&req.default_hashtag)
     .fetch_optional(&pool)
     .await?
     .ok_or_else(|| AppError::NotFound("Community not found".into()))?;

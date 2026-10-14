@@ -527,15 +527,18 @@ pub async fn lemmy_federated_instances(State(pool): State<PgPool>) -> AppResult<
     .fetch_all(&pool)
     .await?;
 
-    // All known instances except local (id != 1) and gone_forever.
+    // All known instances except local and gone_forever. "Local" is the
+    // configured domain, not `id = 1`: the id is only 1 until something else
+    // inserts a row first, and the local row is created at startup.
     let instances: Vec<InstanceRow> = sqlx::query_as::<_, InstanceRow>(
         r#"
         SELECT id, domain, software, version, created_at, updated_at
         FROM instance
-        WHERE id != 1 AND gone_forever = FALSE
+        WHERE domain <> $1 AND gone_forever = FALSE
         ORDER BY domain
         "#,
     )
+    .bind(crate::config::stored_domain())
     .fetch_all(&pool)
     .await?;
 

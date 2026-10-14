@@ -83,6 +83,43 @@ pub struct InstanceListResponse {
     pub per_page: i64,
 }
 
+/// This port's name, as it appears in the `instance` table.
+pub const SOFTWARE: &str = "piefed-rs";
+
+/// Create this instance's own row if it is missing, and return its id.
+///
+/// pyfedi creates it at init, and nothing in this port did: a fresh database had
+/// **zero** instance rows. Three things then quietly did nothing, and none of
+/// them reported an error, because a missing row is indistinguishable from an
+/// unconfigured one:
+///
+/// - the site-wide posting warning had nowhere to live (`WHERE domain = $1`
+///   matched nothing, and the empty result reads as "no warning configured"), so
+///   the setting could not be read on the instance that owns it;
+/// - resolving the local instance by domain (`SELECT id FROM instance WHERE
+///   domain = $1`) returned nothing;
+/// - the two "federated instances" lists had to guess which row was local, and
+///   both guessed `id = 1` — true only until something else inserts a row first.
+///
+/// `DO UPDATE SET domain = EXCLUDED.domain` is a no-op that still returns the id,
+/// the same shape the federation write path uses: an admin who edits this row
+/// (its posting warning, its description) must not have it reset on every
+/// restart, so the conflict arm deliberately writes nothing else.
+pub async fn ensure_local_instance(pool: &PgPool, domain: &str) -> AppResult<i64> {
+    let id = sqlx::query_scalar::<_, i64>(
+        r#"
+        INSERT INTO instance (domain, software) VALUES ($1, $2)
+        ON CONFLICT (domain) DO UPDATE SET domain = EXCLUDED.domain
+        RETURNING id
+        "#,
+    )
+    .bind(domain)
+    .bind(SOFTWARE)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
 pub async fn list_instances(
     State(pool): State<PgPool>,
     Query(params): Query<InstanceListParams>,

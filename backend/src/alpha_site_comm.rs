@@ -628,11 +628,12 @@ async fn alpha_federated_instances(State(pool): State<PgPool>) -> AppResult<Json
         r#"
         SELECT i.id, i.domain, i.software, i.version
         FROM instance i
-        WHERE i.id <> 1 AND COALESCE(i.gone_forever, FALSE) = FALSE
+        WHERE i.domain <> $1 AND COALESCE(i.gone_forever, FALSE) = FALSE
           AND NOT EXISTS (SELECT 1 FROM banned_instances b WHERE b.domain = i.domain)
         ORDER BY i.domain
         "#,
     )
+    .bind(crate::config::stored_domain())
     .fetch_all(&pool)
     .await?
     .iter()
