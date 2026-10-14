@@ -31,6 +31,7 @@ mod instance;
 mod lemmy_compat;
 mod markdown;
 mod media;
+mod mentions;
 mod modlog;
 mod notification;
 mod poll;

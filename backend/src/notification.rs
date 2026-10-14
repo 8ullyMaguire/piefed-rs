@@ -40,7 +40,8 @@ pub struct NotificationResponse {
     pub author_id: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub notif_type: Option<i32>,
-    pub subtype: Option<i32>,
+    /// pyfedi's notification subtype, a word (`comment_mention`, `chat_message`, …).
+    pub subtype: Option<String>,
     pub targets: Option<JsonValue>,
 }
 
@@ -128,7 +129,9 @@ pub async fn list_notifications(
     .await?;
 
     // Fetch page of notifications
-    let rows: Vec<(i64, Option<String>, Option<String>, bool, i64, Option<i64>, DateTime<Utc>, Option<i32>, Option<i32>, Option<JsonValue>)> =
+    // `subtype` is text since migration 012: it is pyfedi's notification vocabulary
+    // (`comment_mention`, `chat_message`, …) and callers filter on the words.
+    let rows: Vec<(i64, Option<String>, Option<String>, bool, i64, Option<i64>, DateTime<Utc>, Option<i32>, Option<String>, Option<JsonValue>)> =
         if unread_only {
             sqlx::query_as(
                 r#"
@@ -337,7 +340,7 @@ pub struct PreferencesUpdateRequest {
 pub struct GotoResponse {
     pub url: String,
     pub notif_type: Option<i32>,
-    pub subtype: Option<i32>,
+    pub subtype: Option<String>,
     pub targets: Option<JsonValue>,
 }
 
@@ -391,7 +394,7 @@ pub async fn goto_notification(
     let row: Option<(
         String,
         Option<i32>,
-        Option<i32>,
+        Option<String>,
         Option<JsonValue>,
         bool,
     )> = sqlx::query_as(
@@ -612,7 +615,7 @@ mod tests {
             author_id: Some(20),
             created_at: Utc::now(),
             notif_type: Some(0),
-            subtype: Some(1),
+            subtype: Some("new_reply_on_followed_comment".into()),
             targets: None,
         };
         let json = serde_json::to_string(&resp).unwrap();

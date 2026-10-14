@@ -642,6 +642,27 @@ pub async fn create_comment(
     let view = crate::post::ThreadView::for_post(&pool, Some(auth.user_id), row.post_id).await?;
     let response = row_to_response(&row, &auth.username, Some(&view));
 
+    // ── Mentions: notify the local users this reply names ──
+    //
+    // pyfedi notifies here, before the community and ban guards that decide
+    // whether the activity federates at all (`app/shared/tasks/notes.py:118`
+    // precedes `:147`): a notification is about what was written, not about what
+    // could be delivered. The same recipients are resolved again by the enqueue
+    // below, where they become the Note's `Mention` tags and extra inboxes.
+    let parent_author = crate::mentions::parent_author_id(&pool, row.post_id, row.parent_id).await?;
+    let mentions =
+        crate::mentions::resolve(&pool, trimmed, auth.user_id, parent_author).await?;
+    crate::mentions::notify_locals(
+        &pool,
+        &mentions,
+        row.id,
+        row.post_id,
+        auth.user_id,
+        trimmed,
+        parent_author,
+    )
+    .await?;
+
     // ── ActivityPub: enqueue a Create activity for the comment ──
     crate::activitypub::enqueue_comment_create(&pool, auth.user_id, row.id).await?;
 

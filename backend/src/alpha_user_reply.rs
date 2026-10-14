@@ -538,6 +538,14 @@ async fn user_replies(
     Ok(Json(json!({"replies": items, "next_page": next_page})))
 }
 
+/// GET /user/mentions — comments that mention you.
+///
+/// pyfedi `get_user_replies(..., mentions=True)`: `WHERE user_id = :user_id AND
+/// subtype = 'comment_mention'` (`app/api/alpha/utils/user.py:207`). Upstream
+/// filters on the subtype alone — it is NOTIF_MENTION's comment half, the post
+/// half being `post_mention` — so the notif_type here is the same condition said
+/// twice. Until migration 012 the column could not hold that word and nothing
+/// wrote notif_type 6 at all, so this route could only answer "empty".
 async fn user_mentions(
     State(pool): State<PgPool>,
     auth: AuthUser,
@@ -550,7 +558,7 @@ async fn user_mentions(
         r#"
         SELECT id, title, url, read, created_at, notif_type, targets
         FROM notification
-        WHERE user_id = $1 AND notif_type = 6
+        WHERE user_id = $1 AND notif_type = 6 AND subtype = 'comment_mention'
         ORDER BY created_at DESC
         LIMIT $2 OFFSET $3
         "#,

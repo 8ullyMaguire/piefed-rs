@@ -93,3 +93,7 @@ path = "integration/post_tag_tests.rs"
 [[test]]
 name = "reply_collapse_tests"
 path = "integration/reply_collapse_tests.rs"
+
+[[test]]
+name = "mention_tests"
+path = "integration/mention_tests.rs"

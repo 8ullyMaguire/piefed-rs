@@ -22,6 +22,7 @@ use sqlx::PgPool;
 
 use crate::error::{AppError, AppResult};
 use crate::http_signature;
+use crate::mentions::MentionRecipient;
 use crate::send_queue;
 
 // ---------------------------------------------------------------------------
@@ -207,6 +208,12 @@ pub struct OutboxReplyRow {
     pub post_ap_id: Option<String>,
     pub parent_ap_id: Option<String>,
     pub parent_author_ap_public_url: Option<String>,
+    /// The author of what this reply replies to: the parent reply's author when
+    /// there is one, the post's author otherwise — `COALESCE(parent.user_id,
+    /// p.user_id)`, which is pyfedi's `parent.author`
+    /// (`app/shared/tasks/notes.py:89`, `:104-111`). The first recipient of the
+    /// mention list, whether or not the body names anyone.
+    pub parent_author_id: Option<i64>,
     pub community_ap_profile_id: Option<String>,
     pub author_ap_public_url: Option<String>,
     pub author_ap_profile_id: Option<String>,
@@ -494,8 +501,15 @@ pub fn post_to_activity(post: &OutboxPostRow, community_ap_url: &str, author_ap_
     })
 }
 
-/// Render a comment as an ActivityStreams Note (pyfedi's `comment_model_to_json`).
-pub fn reply_to_note(reply: &OutboxReplyRow) -> Value {
+/// The ActivityStreams Note for a comment.
+///
+/// `mentions` is the recipient list — pyfedi's `send_reply` builds it from the
+/// parent's author plus every `@name@server` the body names
+/// (`app/shared/tasks/notes.py:89-111`) and then uses it twice: one `Mention` per
+/// recipient in `tag`, and every recipient's `public_url` appended to `cc`
+/// (`:150-158`). It is a parameter because resolving it needs the database, and
+/// this function is pure — `enqueue_comment_create` is the caller that resolves.
+pub fn reply_to_note(reply: &OutboxReplyRow, mentions: &[MentionRecipient]) -> Value {
     let base = base_url();
     let community_ap_url = reply
         .community_ap_profile_id
@@ -511,6 +525,20 @@ pub fn reply_to_note(reply: &OutboxReplyRow) -> Value {
         .clone()
         .unwrap_or_else(|| PUBLIC_COLLECTION.to_string());
 
+    // The community and the author's followers are this port's own addressing
+    // (upstream's reply Note carries `[community] + recipients`); the mentioned
+    // recipients are appended to whichever set is already here.
+    let mut cc: Vec<String> = vec![
+        community_ap_url.clone(),
+        reply.author_ap_followers_url.clone().unwrap_or_default(),
+    ];
+    cc.extend(mentions.iter().map(|m| m.href.clone()));
+
+    let mention_tags: Vec<Value> = mentions
+        .iter()
+        .map(|m| json!({"type": "Mention", "href": m.href, "name": m.name}))
+        .collect();
+
     let mut note = json!({
         "@context": [
             "https://www.w3.org/ns/activitystreams",
@@ -522,10 +550,7 @@ pub fn reply_to_note(reply: &OutboxReplyRow) -> Value {
         "attributedTo": reply.author_ap_public_url.clone().unwrap_or_default(),
         "inReplyTo": in_reply_to,
         "to": [PUBLIC_COLLECTION, to],
-        "cc": [
-            community_ap_url,
-            reply.author_ap_followers_url.clone().unwrap_or_default()
-        ],
+        "cc": cc,
         "content": reply.body_html.clone().unwrap_or_default(),
         "mediaType": "text/html",
         "source": {"content": reply.body.clone().unwrap_or_default(), "mediaType": "text/markdown"},
@@ -538,7 +563,7 @@ pub fn reply_to_note(reply: &OutboxReplyRow) -> Value {
                 "automaticApproval": [PUBLIC_COLLECTION]
             }
         },
-        "tag": []
+        "tag": mention_tags
     });
     if let Some(edited) = reply.edited_at {
         note["updated"] = json!(ap_datetime(&edited));
@@ -548,13 +573,13 @@ pub fn reply_to_note(reply: &OutboxReplyRow) -> Value {
 
 /// The full Note + Create activity for a comment (used by outboxes and when
 /// announcing new comments to followers).
-pub fn reply_to_activity(reply: &OutboxReplyRow) -> Value {
+pub fn reply_to_activity(reply: &OutboxReplyRow, mentions: &[MentionRecipient]) -> Value {
     let base = base_url();
     let create_id = reply
         .ap_create_id
         .clone()
         .unwrap_or_else(|| format!("{}/activities/create/{}", base, gibberish(15)));
-    let note = reply_to_note(reply);
+    let note = reply_to_note(reply, mentions);
     json!({
         "@context": activitystreams_context(),
         "id": create_id,
@@ -625,6 +650,7 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
             p.ap_id AS post_ap_id,
             parent.ap_id AS parent_ap_id,
             pu.ap_public_url AS parent_author_ap_public_url,
+            COALESCE(parent.user_id, p.user_id) AS parent_author_id,
             c.ap_profile_id AS community_ap_profile_id,
             u.ap_public_url AS author_ap_public_url,
             u.ap_profile_id AS author_ap_profile_id,
@@ -646,10 +672,43 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
     .await?;
     let Some(reply) = reply else { return Ok(()); };
 
-    let activity = reply_to_activity(&reply);
+    // pyfedi's `send_reply` resolves the recipients before it renders anything:
+    // the parent's author, plus every handle the body names
+    // (`app/shared/tasks/notes.py:89-117`). The same list becomes the Note's
+    // `Mention` tags, its `cc` entries, and the extra inboxes below.
+    let mentions = crate::mentions::resolve(
+        pool,
+        reply.body.as_deref().unwrap_or(""),
+        author_id,
+        reply.parent_author_id,
+    )
+    .await?;
+
+    let activity = reply_to_activity(&reply, &mentions);
     // Deliver to the author's remote followers
-    let _ = author_id;
     enqueue_to_user_followers(pool, reply.author_ap_followers_url.as_deref(), &activity).await?;
+
+    // …and a copy to each *remote* mentioned recipient, whose inbox the followers
+    // delivery does not necessarily reach (`notes.py:224-227`: "send copy of the
+    // Create to anyone else Mentioned in reply, but not on an instance that's
+    // already sent to"). Upstream skips instances it has already addressed by
+    // domain; this dedupes by inbox within the call, so a mentioned user who also
+    // follows the author may receive the activity twice. A receiver treats the
+    // repeat as the same object, not as a second comment.
+    let mut delivered: Vec<&str> = Vec::new();
+    for recipient in &mentions {
+        if recipient.is_local {
+            continue; // a local recipient is notified in-process, never POSTed to
+        }
+        let Some(inbox) = recipient.inbox_url.as_deref() else {
+            continue; // a remote actor whose inbox this instance has never seen
+        };
+        if inbox.is_empty() || delivered.contains(&inbox) {
+            continue;
+        }
+        delivered.push(inbox);
+        enqueue_to_inbox(pool, inbox, &activity, author_id).await?;
+    }
     Ok(())
 }
 
@@ -3178,6 +3237,7 @@ mod tests {
             post_ap_id: Some("https://localhost/post/2".into()),
             parent_ap_id: None,
             parent_author_ap_public_url: Some("https://localhost/u/alice".into()),
+            parent_author_id: Some(1),
             community_ap_profile_id: Some("https://localhost/c/test".into()),
             author_ap_public_url: Some("https://localhost/u/bob".into()),
             author_ap_profile_id: Some("https://localhost/u/bob".into()),
@@ -3191,11 +3251,68 @@ mod tests {
             ap_create_id: None,
             ap_announce_id: None,
         };
-        let note = reply_to_note(&reply);
+        let note = reply_to_note(&reply, &[]);
         assert_eq!(note["type"], "Note");
         assert_eq!(note["inReplyTo"], "https://localhost/post/2");
         assert_eq!(note["attributedTo"], "https://localhost/u/bob");
         assert!(note["to"].as_array().unwrap().contains(&json!(PUBLIC_COLLECTION)));
+        // A reply that names nobody carries no Mention. This is the assertion the
+        // port satisfied by hardcoding `"tag": []`, and it has to keep passing —
+        // an empty array here means "nobody", not "not implemented".
+        assert_eq!(note["tag"].as_array().unwrap().len(), 0);
+        assert_eq!(note["cc"].as_array().unwrap().len(), 2);
+    }
+
+    /// A mentioned recipient reaches the federated Note twice: as a `Mention` in
+    /// `tag`, and as an entry in `cc`.
+    ///
+    /// pyfedi does both on every recipient — `tag.append({'href':
+    /// recipient.public_url(), 'name': recipient.mention_tag(), 'type': 'Mention'})`
+    /// and `cc.append(recipient.public_url())` (`app/shared/tasks/notes.py:155-158`)
+    /// — and a remote instance reads the first to render the link. Before this,
+    /// `tag` was the literal `[]` and a mention was invisible in federation even
+    /// though the body text named someone.
+    #[test]
+    fn test_reply_to_note_carries_a_mention_in_tag_and_cc() {
+        let reply = OutboxReplyRow {
+            id: 5,
+            post_id: 2,
+            body: Some("hi @carol@localhost".into()),
+            body_html: Some("<p>hi @carol@localhost</p>".into()),
+            parent_id: None,
+            post_ap_id: Some("https://localhost/post/2".into()),
+            parent_ap_id: None,
+            parent_author_ap_public_url: Some("https://localhost/u/alice".into()),
+            parent_author_id: Some(1),
+            community_ap_profile_id: Some("https://localhost/c/test".into()),
+            author_ap_public_url: Some("https://localhost/u/bob".into()),
+            author_ap_profile_id: Some("https://localhost/u/bob".into()),
+            author_ap_followers_url: Some("https://localhost/u/bob/followers".into()),
+            community_name: "test".into(),
+            created_at: Utc::now(),
+            edited_at: None,
+            distinguished: false,
+            replies_enabled: true,
+            ap_id: Some("https://localhost/comment/5".into()),
+            ap_create_id: None,
+            ap_announce_id: None,
+        };
+        let carol = MentionRecipient {
+            user_id: 3,
+            href: "https://localhost/u/carol".into(),
+            name: "@carol@localhost".into(),
+            is_local: true,
+            inbox_url: None,
+        };
+
+        let note = reply_to_note(&reply, std::slice::from_ref(&carol));
+        assert_eq!(note["tag"][0]["type"], "Mention");
+        assert_eq!(note["tag"][0]["href"], "https://localhost/u/carol");
+        assert_eq!(note["tag"][0]["name"], "@carol@localhost");
+        assert!(note["cc"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("https://localhost/u/carol")));
     }
 
     #[test]

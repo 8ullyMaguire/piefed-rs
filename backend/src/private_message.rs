@@ -408,10 +408,12 @@ async fn notify_admins(pool: &PgPool, reporter_id: i64, targets: &serde_json::Va
     .await?;
 
     for admin_id in admin_ids {
+        // pyfedi: NOTIF_REPORT (20), subtype 'chat_conversation_reported'
+        // (app/api/alpha/utils/private_message.py:254).
         sqlx::query(
             r#"
             INSERT INTO notification (user_id, author_id, title, url, notif_type, subtype, targets, read)
-            VALUES ($1, $2, $3, '/admin/reports', 20, 30, $4, FALSE)
+            VALUES ($1, $2, $3, '/admin/reports', 20, 'chat_conversation_reported', $4, FALSE)
             "#,
         )
         .bind(admin_id)
@@ -776,11 +778,12 @@ pub async fn create(
         .execute(&pool)
         .await?;
 
-    // Notify the recipient (notif_type 7 = NOTIF_MESSAGE).
+    // Notify the recipient (notif_type 7 = NOTIF_MESSAGE, subtype 'chat_message'
+    // — app/api/alpha/utils/private_message.py:171).
     sqlx::query(
         r#"
         INSERT INTO notification (user_id, author_id, title, url, notif_type, subtype, targets, read)
-        VALUES ($1, $2, $3, $4, 7, 7, $5, FALSE)
+        VALUES ($1, $2, $3, $4, 7, 'chat_message', $5, FALSE)
         "#,
     )
     .bind(req.recipient_id)

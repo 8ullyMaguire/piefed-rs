@@ -198,19 +198,20 @@ pub async fn persist_and_notify(
     .await?;
 
     for recipient_id in recipients {
+        // pyfedi: NOTIF_MESSAGE with subtype 'chat_message'
+        // (app/api/alpha/utils/private_message.py:171).
         sqlx::query(
             r#"
             INSERT INTO notification (
                 user_id, author_id, title, url, notif_type, subtype, targets, read
             )
-            VALUES ($1, $2, $3, $4, 7, $5::int, $6, FALSE)
+            VALUES ($1, $2, $3, $4, 7, 'chat_message', $5, FALSE)
             "#,
         )
         .bind(recipient_id)
         .bind(sender_id)
         .bind(format!("New message from {}", sender_username))
         .bind(format!("/chat/{conversation_id}#message_{message_id}"))
-        .bind(7)
         .bind(&targets)
         .execute(pool)
         .await?;
@@ -942,19 +943,20 @@ pub async fn report_conversation(
     .await?;
 
     for admin_id in admins {
+        // pyfedi: NOTIF_REPORT (20) with subtype 'chat_conversation_reported'
+        // (app/api/alpha/utils/private_message.py:254).
         sqlx::query(
             r#"
             INSERT INTO notification (
                 user_id, author_id, title, url, notif_type, subtype, targets, read
             )
-            VALUES ($1, $2, $3, $4, 20, $5::int, $6, FALSE)
+            VALUES ($1, $2, $3, $4, 20, 'chat_conversation_reported', $5, FALSE)
             "#,
         )
         .bind(admin_id)
         .bind(auth_user.user_id)
         .bind("Reported conversation with user")
         .bind("/admin/reports")
-        .bind(1)
         .bind(&targets)
         .execute(&pool)
         .await?;

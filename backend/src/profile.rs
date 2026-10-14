@@ -754,19 +754,22 @@ pub async fn follow_user(
         .execute(&pool)
         .await?;
 
-        // Create notification for the target user
+        // Create notification for the target user.
+        //
+        // pyfedi: NOTIF_FOLLOW (13, app/constants.py:69) with subtype
+        // 'new_follower' (app/models.py:1033). This row said 7 — NOTIF_MESSAGE,
+        // "I have a new chat message" — so a new follower was filed as an
+        // unread chat message. Migration 012 repairs the rows that predate it.
         sqlx::query(
             r#"
             INSERT INTO notification (user_id, author_id, title, url, notif_type, subtype)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            VALUES ($1, $2, $3, $4, 13, 'new_follower')
             "#,
         )
         .bind(target)
         .bind(auth.user_id)
         .bind(format!("{} followed you", auth.username))
         .bind(format!("/user/{}", auth.username))
-        .bind(7) // follow notification type
-        .bind(0) // follow subtype
         .execute(&pool)
         .await?;
     }
