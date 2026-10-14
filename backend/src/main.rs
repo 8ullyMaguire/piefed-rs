@@ -341,7 +341,11 @@ async fn main() {
         .unwrap_or_else(|_| "8006".to_string())
         .parse()
         .expect("PORT must be a valid u16");
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    // BIND_ADDR lets a deployment keep the app on loopback and leave nginx as
+    // the only public listener (the pattern every other service on the deploy
+    // host uses), without which the app is reachable directly on whatever the
+    // LAN can route to. Unset means 0.0.0.0 — local dev unchanged.
+    let addr = bind_addr(port);
     tracing::info!("PieFed-RS server running on {}", addr);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -457,6 +461,25 @@ async fn health() -> Json<Value> {
     }))
 }
 
+/// The address to bind, from `BIND_ADDR` when it is set and parseable.
+///
+/// `BIND_ADDR` takes a full `host:port` (`127.0.0.1:8021`), matching the
+/// environment of every other service on the deploy host, and defaults to
+/// `0.0.0.0:PORT` so local runs are unchanged. A **malformed** value is a hard
+/// error rather than a silent fallback: a deployment that asked for loopback and
+/// got 0.0.0.0 because of a typo has no symptom until something reaches it, and
+/// "the app is reachable from the LAN" is not a failure anyone notices from the
+/// inside.
+fn bind_addr(default_port: u16) -> SocketAddr {
+    match std::env::var("BIND_ADDR") {
+        Ok(raw) if !raw.trim().is_empty() => raw.trim().parse().unwrap_or_else(|e| {
+            eprintln!("BIND_ADDR must be host:port (e.g. 127.0.0.1:8021), got {raw:?}: {e}");
+            std::process::exit(1);
+        }),
+        _ => SocketAddr::from(([0, 0, 0, 0], default_port)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +490,32 @@ mod tests {
         let value = resp.0;
         assert_eq!(value["status"], "ok");
         assert_eq!(value["version"], "1.7.0");
+    }
+
+    /// One test, not two: `BIND_ADDR` is process environment, and cargo runs the
+    /// tests in a binary on parallel threads, so two env-mutating tests would
+    /// race each other and fail for reasons unrelated to the code.
+    #[test]
+    fn bind_addr_defaults_to_all_interfaces_and_honours_an_explicit_address() {
+        std::env::remove_var("BIND_ADDR");
+        assert_eq!(
+            bind_addr(8021).to_string(),
+            "0.0.0.0:8021",
+            "unset must keep local runs on every interface, as before"
+        );
+
+        std::env::set_var("BIND_ADDR", "127.0.0.1:8021");
+        assert_eq!(
+            bind_addr(9999).to_string(),
+            "127.0.0.1:8021",
+            "BIND_ADDR carries the whole address, port included — the deployment \
+             sets it so the app is not publicly reachable, and PORT must not \
+             override the port half of it"
+        );
+
+        std::env::set_var("BIND_ADDR", "  127.0.0.1:8022  ");
+        assert_eq!(bind_addr(9999).to_string(), "127.0.0.1:8022");
+
+        std::env::remove_var("BIND_ADDR");
     }
 }
