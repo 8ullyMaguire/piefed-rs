@@ -4,8 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PieFed-RS</title>
-    <link rel="stylesheet" href="/pkg/pyfedi.css" />
-    <link rel="modulepreload" href="/pkg/pyfedi_bg.wasm" />
+    <link rel="stylesheet" href="/pkg/pyfedi.css?v=__BUILD__" />
+    <link rel="modulepreload" href="/pkg/pyfedi_bg.wasm?v=__BUILD__" />
 </head>
 <body>
     <main id="root"></main>
@@ -15,9 +15,13 @@
          instantiated, main() never ran, mount_to_body never executed, and the
          page was blank white with nothing in the console but the network log. -->
     <script type="module">
-      import init from "/pkg/pyfedi.js";
+      import init from "/pkg/pyfedi.js?v=__BUILD__";
       try {
-        await init();   // instantiates the wasm and runs main()
+        // Pass the wasm URL in: the glue would otherwise resolve
+        // "pyfedi_bg.wasm" against this module's own URL, and resolving a
+        // relative path DROPS the ?v= stamp — leaving a 3.9 MB binary that can
+        // never be cached.
+        await init("/pkg/pyfedi_bg.wasm?v=__BUILD__");
       } catch (e) {
         // A failed start must be visible: the shell has no server-rendered
         // content, so silence here is indistinguishable from a working page.

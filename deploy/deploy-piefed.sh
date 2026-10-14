@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Deploy piefed-rs (FerrisFeed) on thinkcentre behind nginx.
+#
+#   cloudflared (remotely managed, dashboard) -> nginx :8020 -> app 127.0.0.1:8021 -> postgres 127.0.0.1:5432/piefed
+#
+# Same shape as every other service on this host: the app listens on loopback,
+# nginx owns the public port, cloudflared targets the nginx port.
+#
+# Idempotent. Re-run after `rsync --delete` of the repo: the frontend assets are
+# build output and are NOT in git, so a synced tree has frontend/dist/index.html
+# and nothing to load with it.
+set -euo pipefail
+
+PUBLIC_PORT=8020
+APP_PORT=8021
+DOMAIN=piefed.polarisocial.xyz
+
+H=/home/alvaro
+REPO=$H/code/piefed-rs
+BIN=$H/.cargo-target/piefed-rs/release/ferrisfeed-backend
+UNIT=$H/.config/systemd/user/piefed.service
+ENV_FILE=$H/.config/systemd/user/piefed.env
+PW_FILE=$H/.config/piefed-db-password
+DB=piefed
+ROLE=piefed
+
+say() { printf '\n== %s\n' "$*"; }
+
+# ------------------------------------------------------- 0. frontend assets
+say "frontend assets (Leptos CSR: JS + wasm + Tailwind CSS)"
+export PATH=$H/.local/share/cargo/bin:$H/.local/bin:$PATH
+FE_TARGET=$H/.cargo-target/piefed-frontend
+
+for t in wasm-bindgen tailwindcss; do
+  command -v "$t" >/dev/null || {
+    echo "MISSING $t on PATH. It is not installed by this script:"
+    echo "  rustup target add wasm32-unknown-unknown"
+    echo "  wasm-bindgen: https://github.com/wasm-bindgen/wasm-bindgen/releases  (version MUST match Cargo.lock)"
+    echo "  tailwindcss:  https://github.com/tailwindlabs/tailwindcss/releases (standalone, linux-x64)"
+    exit 1
+  }
+done
+
+# A wasm-bindgen CLI that does not match the crate version in Cargo.lock fails
+# with an opaque parse error, so check it here where the message can say why.
+LOCK_WB=$(awk -F'"' '/^name = "wasm-bindgen"$/{f=1} f&&/^version/{print $2; exit}' "$REPO/Cargo.lock")
+CLI_WB=$(wasm-bindgen --version | awk '{print $2}')
+if [ "$LOCK_WB" != "$CLI_WB" ]; then
+  echo "wasm-bindgen CLI $CLI_WB != Cargo.lock $LOCK_WB — they must match exactly"
+  exit 1
+fi
+echo "wasm-bindgen $CLI_WB matches Cargo.lock"
+
+(
+  cd "$REPO/frontend"
+  CARGO_TARGET_DIR=$FE_TARGET cargo build --release --target wasm32-unknown-unknown --bin ferrisfeed-frontend
+  mkdir -p dist/pkg
+  wasm-bindgen --target web --no-typescript --out-dir dist/pkg --out-name pyfedi \
+    "$FE_TARGET/wasm32-unknown-unknown/release/ferrisfeed-frontend.wasm"
+  # The class names are Tailwind utilities written in src/*.rs, and the input
+  # file is versioned (it also carries the hand-written CSS for markdown post
+  # bodies). A generated /tmp input is what the frontend had before, and it is
+  # why the CSS was one import and nothing else.
+  tailwindcss -i styles.css -o dist/pkg/pyfedi.css
+)
+# dist/index.html is derived: it rewrites the shell's __BUILD__ stamp with
+# a hash of the assets, so a deploy changes the asset URLs and the edge
+# cannot keep serving the previous build.
+sh "$REPO/frontend/stamp-shell.sh"
+ls -l "$REPO/frontend/dist/pkg"
+
+# ---------------------------------------------------------------- 1. database
+say "database"
+if [ ! -s "$PW_FILE" ]; then
+  umask 077
+  openssl rand -hex 24 > "$PW_FILE"
+fi
+chmod 600 "$PW_FILE"
+PW=$(cat "$PW_FILE")
+
+if [ "$(sudo -u postgres psql -tAc "SELECT count(*) FROM pg_roles WHERE rolname='$ROLE'")" = "0" ]; then
+  sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE ROLE $ROLE LOGIN PASSWORD '$PW'" >/dev/null
+  echo "created role $ROLE"
+else
+  # Re-asserting the password keeps the env file and the database in step.
+  sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER ROLE $ROLE LOGIN PASSWORD '$PW'" >/dev/null
+  echo "role $ROLE already existed, password re-asserted"
+fi
+
+if [ "$(sudo -u postgres psql -tAc "SELECT count(*) FROM pg_database WHERE datname='$DB'")" = "0" ]; then
+  sudo -u postgres createdb -O "$ROLE" "$DB"
+  echo "created database $DB owned by $ROLE"
+else
+  echo "database $DB already existed"
+fi
+
+# Migration 000 creates both, but it does so as the app role. Pre-creating them
+# as the superuser means the first start cannot fail on extension privileges.
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB" -q \
+  -c "CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE EXTENSION IF NOT EXISTS pgcrypto;"
+echo "extensions pg_trgm + pgcrypto present"
+
+# ------------------------------------------------------------------ 2. env file
+say "environment file ($ENV_FILE, mode 600)"
+install -d -m 700 "$H/.config/systemd/user"
+umask 077
+if [ -f "$ENV_FILE" ] && grep -q '^JWT_SECRET=' "$ENV_FILE"; then
+  JWT=$(grep '^JWT_SECRET=' "$ENV_FILE" | cut -d= -f2-)
+  echo "keeping the existing JWT_SECRET (rotating it would invalidate live sessions)"
+else
+  JWT=$(openssl rand -hex 32)
+  echo "generated a new JWT_SECRET"
+fi
+cat > "$ENV_FILE" <<EOF
+# piefed-rs (FerrisFeed) — written by deploy-piefed.sh
+# The app listens on loopback only; nginx :$PUBLIC_PORT is the public listener.
+DATABASE_URL=postgres://$ROLE:$PW@127.0.0.1:5432/$DB
+JWT_SECRET=$JWT
+PORT=$APP_PORT
+BIND_ADDR=127.0.0.1:$APP_PORT
+DOMAIN=$DOMAIN
+# The public URL is not derivable from PORT when a proxy sits in front: without
+# this, every URL the app publishes would carry :$APP_PORT.
+PUBLIC_URL=https://$DOMAIN
+UPLOAD_DIR=$REPO/uploads
+EOF
+chmod 600 "$ENV_FILE"
+mkdir -p "$REPO/uploads"
+echo "wrote DATABASE_URL/JWT_SECRET/PORT/BIND_ADDR/DOMAIN/PUBLIC_URL/UPLOAD_DIR"
+
+# ------------------------------------------------------------- 3. systemd unit
+say "systemd user unit"
+cat > "$UNIT" <<EOF
+[Unit]
+Description=PieFed-RS (FerrisFeed) — federated link aggregator API + SPA
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+# The SPA fallback serves frontend/dist/index.html relative to the working
+# directory, so this must stay the repository root.
+WorkingDirectory=$REPO
+EnvironmentFile=$ENV_FILE
+ExecStart=$BIN
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+echo "wrote $UNIT"
+
+# --------------------------------------------------------------- 4. nginx site
+say "nginx site on :$PUBLIC_PORT -> 127.0.0.1:$APP_PORT"
+sudo tee /etc/nginx/sites-available/piefed >/dev/null <<EOF
+server {
+    listen $PUBLIC_PORT;
+    server_name $DOMAIN;
+
+    # $PUBLIC_PORT is the PUBLIC port -- it is what the Cloudflare route
+    # ($DOMAIN -> http://localhost:$PUBLIC_PORT) targets, and nginx owns
+    # it. The app is piefed-rs on loopback $APP_PORT under the
+    # piefed.service user unit. Do not put the app on $PUBLIC_PORT.
+    #
+    # The app is bound with BIND_ADDR=127.0.0.1:$APP_PORT, so it is not
+    # reachable directly on any interface -- if this vhost is down the port
+    # refuses connections rather than serving the app unproxied.
+
+    proxy_read_timeout 60s;
+    proxy_send_timeout 60s;
+    proxy_connect_timeout 10s;
+
+    # Uploads (images/video) go through the API.
+    client_max_body_size 25m;
+
+    location / {
+        proxy_pass http://127.0.0.1:$APP_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+sudo ln -sfn /etc/nginx/sites-available/piefed /etc/nginx/sites-enabled/piefed
+echo "enabled /etc/nginx/sites-enabled/piefed"
+
+say "nginx config test"
+sudo nginx -t
+
+say "reload nginx"
+sudo systemctl reload nginx
+
+# ------------------------------------------------------- 5. enable (boot-safe)
+say "enable the unit (Linger is set on this account, but an unenabled unit does not come back after a reboot)"
+systemctl --user enable piefed.service
+systemctl --user is-enabled piefed.service
+
+# --------------------------------------------------------- 6. summary / checks
+say "state"
+printf 'binary:  %s\n' "$(ls -l "$BIN" 2>/dev/null || echo MISSING -- build --release first)"
+printf 'linger:  %s (needed for a user unit to survive logout)\n' "$(loginctl show-user alvaro 2>/dev/null | grep -o 'Linger=.*' || echo unknown)"
+printf 'public:  nginx :%s\napp:     127.0.0.1:%s\n' "$PUBLIC_PORT" "$APP_PORT"
+printf '\nCloudflare route to add:\n  %s  ->  http://localhost:%s\n' "$DOMAIN" "$PUBLIC_PORT"

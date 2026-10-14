@@ -3,57 +3,58 @@ use leptos_meta::*;
 use leptos_router::components::*;
 use leptos_router::path;
 
+use crate::api;
+use crate::components::Nav;
+use crate::pages::*;
+use crate::state::{self, Auth, Load};
+
+/// The instance's own identity, loaded once and shared.
+///
+/// The name comes from `/api/alpha/site` rather than a literal, so renaming the
+/// instance is a server setting instead of a rebuild; `registration_mode` is
+/// read for the same reason — the register page asks the server whether
+/// registration is open instead of letting a POST fail with a 403 that reads
+/// like a bug.
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub load: RwSignal<Load<api::AlphaSite>>,
+    pub name: Memo<String>,
+}
+
 #[component]
 pub fn App() -> impl IntoView {
+    provide_meta_context();
+    provide_context(Auth::new());
+
+    let site_load = state::loader(|| (), |_| async { api::site().await });
+    let name = Memo::new(move |_| match site_load.get() {
+        Some(Ok(site)) => site.site.name.clone(),
+        _ => "PieFed-RS".to_string(),
+    });
+    provide_context(Site {
+        load: site_load,
+        name,
+    });
+
     view! {
-        <Title text="PieFed-RS" />
+        <Title text=move || name.get() />
         <Router>
-            <main>
-                <Routes fallback=|| view! { <NotFound /> }>
-                    <Route path=path!("/") view=HomePage />
-                    <Route path=path!("/about") view=AboutPage />
-                    <Route path=path!("/*any") view=NotFound />
-                </Routes>
-            </main>
+            <div class="min-h-screen bg-slate-950 text-slate-100">
+                <Nav site_name=name />
+                <main class="mx-auto max-w-5xl px-4 pb-16">
+                    <Routes fallback=|| view! { <NotFound /> }>
+                        <Route path=path!("/") view=Home />
+                        <Route path=path!("/communities") view=Communities />
+                        <Route path=path!("/c/:name") view=CommunityPage />
+                        <Route path=path!("/post/:id") view=PostPage />
+                        <Route path=path!("/submit") view=Submit />
+                        <Route path=path!("/login") view=Login />
+                        <Route path=path!("/register") view=Register />
+                        <Route path=path!("/about") view=About />
+                        <Route path=path!("/*any") view=NotFound />
+                    </Routes>
+                </main>
+            </div>
         </Router>
-    }
-}
-
-#[component]
-fn HomePage() -> impl IntoView {
-    let (count, set_count) = signal(0);
-
-    view! {
-        <div class="container mx-auto p-8">
-            <h1 class="text-4xl font-bold mb-4">"Welcome to PieFed-RS"</h1>
-            <p class="text-lg mb-4">"A federated community platform built with Rust and Leptos"</p>
-            <p class="text-gray-600 mb-4">"Version: 0.1.0"</p>
-            <button
-                class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded"
-                on:click=move |_| set_count.update(|n| *n += 1)
-            >
-                "Clicks: " {count}
-            </button>
-        </div>
-    }
-}
-
-#[component]
-fn AboutPage() -> impl IntoView {
-    view! {
-        <div class="container mx-auto p-8">
-            <h1 class="text-4xl font-bold mb-4">"About PieFed-RS"</h1>
-            <p class="text-lg">"A Rust port of PieFed using Axum backend and Leptos frontend."</p>
-        </div>
-    }
-}
-
-#[component]
-fn NotFound() -> impl IntoView {
-    view! {
-        <div class="container mx-auto p-8">
-            <h1 class="text-4xl font-bold mb-4">"404 - Not Found"</h1>
-            <a href="/" class="text-blue-500 hover:underline">"Go Home"</a>
-        </div>
     }
 }

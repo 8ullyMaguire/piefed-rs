@@ -1,0 +1,462 @@
+//! The API client.
+//!
+//! Every type here is written against the handler that produces it in
+//! `backend/src/`, because the JSON *is* the contract: `PostResponse`,
+//! `CommunityResponse`, `CommentResponse`, `AuthResponse` and the site payload
+//! are deserialized field-for-field. A rename on the backend therefore shows up
+//! as a failed deserialization in the browser instead of as a silently empty
+//! field — which is the failure mode that made the previous frontend useless
+//! without anyone noticing.
+//!
+//! Errors are `AppError`'s JSON: `{"error": "..."}` with a meaningful status
+//! (`backend/src/error.rs`). The UI shows that string, so a validation failure
+//! reads as "Username must be 3-255 characters" rather than "request failed".
+
+use gloo_net::http::Request;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+/// Where the bearer token lives between page loads. The backend authenticates
+/// every write with `Authorization: Bearer <jwt>` (`auth_middleware.rs`); it
+/// sets no cookie, so the token has to be kept by the client.
+const TOKEN_KEY: &str = "pyfedi.token";
+
+pub fn token() -> Option<String> {
+    leptos::web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(TOKEN_KEY).ok().flatten())
+        .filter(|t| !t.is_empty())
+}
+
+pub fn set_token(token: Option<&str>) {
+    let Some(storage) = leptos::web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+    else {
+        return;
+    };
+    match token {
+        Some(t) if !t.is_empty() => {
+            let _ = storage.set_item(TOKEN_KEY, t);
+        }
+        _ => {
+            let _ = storage.remove_item(TOKEN_KEY);
+        }
+    }
+}
+
+// ─────────────────────────── error ───────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl ApiError {
+    fn transport(e: impl std::fmt::Display) -> Self {
+        Self {
+            status: None,
+            message: format!("Could not reach the server ({e})"),
+        }
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        self.status == Some(401)
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Turn a failed response into an `ApiError`, preferring the server's own
+/// message. The body is not always JSON (a proxy or a panic returns HTML), so
+/// the fallback is the status line, never a parse error of our own.
+async fn error_from(resp: gloo_net::http::Response) -> ApiError {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<ErrorBody>(&body)
+        .ok()
+        .map(|e| e.error)
+        .unwrap_or_else(|| {
+            if body.trim_start().starts_with("<!DOCTYPE") || body.contains("<html") {
+                // The SPA fallback answers unknown paths with the shell, so a
+                // missing endpoint looks like a working page. Say so instead of
+                // rendering markup as an error message.
+                format!("HTTP {status}: this endpoint returned the web page, not JSON")
+            } else if body.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                body.chars().take(300).collect()
+            }
+        });
+    ApiError {
+        status: Some(status),
+        message,
+    }
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: String,
+}
+
+async fn parse<T: DeserializeOwned>(resp: gloo_net::http::Response) -> Result<T, ApiError> {
+    if !(200..300).contains(&resp.status()) {
+        return Err(error_from(resp).await);
+    }
+    let text = resp.text().await.map_err(ApiError::transport)?;
+    serde_json::from_str::<T>(&text).map_err(|e| ApiError {
+        status: Some(resp.status()),
+        message: format!("Unexpected response shape: {e}"),
+    })
+}
+
+fn authorization(builder: gloo_net::http::RequestBuilder) -> gloo_net::http::RequestBuilder {
+    match token() {
+        Some(t) => builder.header("Authorization", &format!("Bearer {t}")),
+        None => builder,
+    }
+}
+
+pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {
+    // Headers go on the builder: `.json()` consumes it and produces a `Request`,
+    // which no longer has `.header()`.
+    let resp = authorization(Request::get(url))
+        .send()
+        .await
+        .map_err(ApiError::transport)?;
+    parse(resp).await
+}
+
+pub async fn post_json<B: Serialize, T: DeserializeOwned>(
+    url: &str,
+    body: &B,
+) -> Result<T, ApiError> {
+    let request = authorization(Request::post(url))
+        .json(body)
+        .map_err(ApiError::transport)?;
+    let resp = request.send().await.map_err(ApiError::transport)?;
+    parse(resp).await
+}
+
+// ─────────────────────────── DTOs ───────────────────────────
+
+/// `post::PostResponse` — the field list is the backend's, including `type`
+/// (a Rust keyword, hence the rename) and the moderation flags.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Post {
+    pub id: i64,
+    pub title: String,
+    pub body: Option<String>,
+    pub body_html: Option<String>,
+    pub url: Option<String>,
+    pub community_id: i64,
+    pub community_name: Option<String>,
+    pub author_username: Option<String>,
+    pub created_at: String,
+    pub edited_at: Option<String>,
+    pub score: i32,
+    pub up_votes: i32,
+    pub down_votes: i32,
+    pub reply_count: i32,
+    pub comments_enabled: bool,
+    pub nsfw: bool,
+    pub nsfl: bool,
+    pub sticky: bool,
+    pub deleted: bool,
+    pub from_bot: bool,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PostList {
+    pub posts: Vec<Post>,
+    pub total: i64,
+    pub page: i64,
+    pub per_page: i64,
+}
+
+/// `community::CommunityResponse`. Note `posting_warnings` — the backend
+/// resolves the community's warning and the instance's into display order for
+/// the client, so the create-post page just shows the list it is given
+/// (`effective_posting_warnings`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Community {
+    pub id: i64,
+    pub name: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub owner_name: Option<String>,
+    pub subscriptions_count: i32,
+    pub post_count: i32,
+    pub nsfw: bool,
+    pub nsfl: bool,
+    pub rules: Option<String>,
+    pub content_warning: Option<String>,
+    #[serde(default)]
+    pub posting_warnings: Vec<String>,
+    pub created_at: String,
+    pub last_active: Option<String>,
+    pub is_member: Option<bool>,
+    pub user_role: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct CommunityList {
+    pub communities: Vec<Community>,
+    pub total: i64,
+}
+
+/// `comment::CommentResponse`. `depth` and `parent_id` are what let the client
+/// thread the replies without a second request.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Comment {
+    pub id: i64,
+    pub post_id: i64,
+    pub user_id: i64,
+    pub username: String,
+    pub body: String,
+    pub parent_id: Option<i64>,
+    pub depth: i32,
+    pub score: i32,
+    pub child_count: i32,
+    pub distinguished: bool,
+    pub answer: bool,
+    pub deleted: bool,
+    pub replies_enabled: bool,
+    pub edited_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct CommentList {
+    pub comments: Vec<Comment>,
+    pub total: i64,
+    pub page: i64,
+    pub per_page: i64,
+}
+
+/// `/api/alpha/site` — PieFed's own site payload. `registration_mode` decides
+/// whether the nav offers "Register", so it is read rather than assumed.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AlphaSite {
+    pub site: SiteInfo,
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SiteInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub registration_mode: String,
+    #[serde(default)]
+    pub user_count: i64,
+    #[serde(default)]
+    pub enable_downvotes: bool,
+    #[serde(default)]
+    pub posting_warning: String,
+}
+
+/// `/api/v3/site` — Lemmy-shaped, and the only place the instance's own counts
+/// (posts, comments, communities, users) are published in one response.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct V3Site {
+    pub site_view: V3SiteView,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct V3SiteView {
+    pub counts: V3Counts,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct V3Counts {
+    pub posts: i64,
+    pub comments: i64,
+    pub communities: i64,
+    pub users: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Auth {
+    pub user_id: i64,
+    pub username: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Me {
+    pub user_id: i64,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct VoteResult {
+    pub score: i32,
+    pub user_vote: i32,
+}
+
+// ─────────────────────────── requests ───────────────────────────
+
+pub async fn site() -> Result<AlphaSite, ApiError> {
+    get_json("/api/alpha/site").await
+}
+
+pub async fn instance_counts() -> Result<V3Counts, ApiError> {
+    Ok(get_json::<V3Site>("/api/v3/site").await?.site_view.counts)
+}
+
+pub async fn fetch_posts(
+    sort: &str,
+    community_id: Option<i64>,
+    page: i64,
+) -> Result<PostList, ApiError> {
+    let mut url = format!("/api/posts?sort={sort}&page={page}&per_page=25");
+    if let Some(id) = community_id {
+        url.push_str(&format!("&community_id={id}"));
+    }
+    get_json(&url).await
+}
+
+pub async fn fetch_post(id: i64) -> Result<Post, ApiError> {
+    get_json(&format!("/api/posts/{id}")).await
+}
+
+pub async fn comments(post_id: i64, sort: &str) -> Result<CommentList, ApiError> {
+    get_json(&format!(
+        "/api/comments?post_id={post_id}&sort={sort}&per_page=100"
+    ))
+    .await
+}
+
+pub async fn communities(sort: &str, page: i64) -> Result<CommunityList, ApiError> {
+    get_json(&format!(
+        "/api/communities?sort={sort}&page={page}&per_page=50"
+    ))
+    .await
+}
+
+pub async fn community_by_name(name: &str) -> Result<Community, ApiError> {
+    get_json(&format!("/api/communities/by-name/{name}")).await
+}
+
+pub async fn me() -> Result<Me, ApiError> {
+    get_json("/api/auth/me").await
+}
+
+pub async fn login(username: &str, password: &str) -> Result<Auth, ApiError> {
+    post_json(
+        "/api/auth/login",
+        &serde_json::json!({ "username": username, "password": password }),
+    )
+    .await
+}
+
+pub async fn register(username: &str, email: &str, password: &str) -> Result<Auth, ApiError> {
+    post_json(
+        "/api/auth/register",
+        &serde_json::json!({ "username": username, "email": email, "password": password }),
+    )
+    .await
+}
+
+pub async fn logout() -> Result<(), ApiError> {
+    let _: serde_json::Value = post_json("/api/auth/logout", &serde_json::json!({})).await?;
+    Ok(())
+}
+
+pub async fn create_community(
+    name: &str,
+    title: &str,
+    description: &str,
+) -> Result<Community, ApiError> {
+    post_json(
+        "/api/communities",
+        &serde_json::json!({ "name": name, "title": title, "description": description }),
+    )
+    .await
+}
+
+pub async fn create_post(
+    community_id: i64,
+    title: &str,
+    body: &str,
+    url: &str,
+    nsfw: bool,
+) -> Result<Post, ApiError> {
+    post_json(
+        "/api/posts",
+        &serde_json::json!({
+            "community_id": community_id,
+            "title": title,
+            "body": if body.trim().is_empty() { None } else { Some(body) },
+            "url": if url.trim().is_empty() { None } else { Some(url) },
+            "nsfw": nsfw,
+        }),
+    )
+    .await
+}
+
+pub async fn create_comment(
+    post_id: i64,
+    body: &str,
+    parent_id: Option<i64>,
+) -> Result<Comment, ApiError> {
+    post_json(
+        "/api/comments",
+        &serde_json::json!({ "post_id": post_id, "body": body, "parent_id": parent_id }),
+    )
+    .await
+}
+
+pub async fn vote_post(post_id: i64, value: i32) -> Result<VoteResult, ApiError> {
+    post_json(
+        "/api/votes/post",
+        &serde_json::json!({ "post_id": post_id, "value": value }),
+    )
+    .await
+}
+
+pub async fn vote_comment(comment_id: i64, value: i32) -> Result<VoteResult, ApiError> {
+    post_json(
+        "/api/votes/comment",
+        &serde_json::json!({ "comment_id": comment_id, "value": value }),
+    )
+    .await
+}
+
+pub async fn join_community(id: i64) -> Result<serde_json::Value, ApiError> {
+    post_json(&format!("/api/communities/{id}/join"), &serde_json::json!({})).await
+}
+
+pub async fn leave_community(id: i64) -> Result<serde_json::Value, ApiError> {
+    post_json(&format!("/api/communities/{id}/leave"), &serde_json::json!({})).await
+}
+
+// ─────────────────────────── formatting ───────────────────────────
+
+/// "3h ago" from an RFC3339 timestamp. The backend publishes UTC timestamps as
+/// strings, so the browser is asked for the clock (`Date.parse`) rather than
+/// pulling a date library into the wasm bundle.
+pub fn relative_time(rfc3339: &str) -> String {
+    let now = js_sys::Date::now();
+    let then = js_sys::Date::parse(rfc3339);
+    if then.is_nan() {
+        return rfc3339.to_string();
+    }
+    let secs = ((now - then) / 1000.0).max(0.0) as u64;
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        86_400..=2_591_999 => format!("{}d ago", secs / 86_400),
+        2_592_000..=31_535_999 => format!("{}mo ago", secs / 2_592_000),
+        _ => format!("{}y ago", secs / 31_536_000),
+    }
+}

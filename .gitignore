@@ -6,5 +6,8 @@ node_modules
 *~
 .env
 
-# Leptos build output (wasm-bindgen + Tailwind); rebuilt by deploy-piefed.sh
-frontend/dist/pkg/
+# Leptos build output (wasm-bindgen + Tailwind), rebuilt by deploy-piefed.sh,
+# plus dist/index.html, which stamp-shell.sh derives from frontend/index.html.
+# Tracking both copies is how they drift: editing the tracked dist copy looks
+# like a fix and is overwritten by the next build.
+frontend/dist/
