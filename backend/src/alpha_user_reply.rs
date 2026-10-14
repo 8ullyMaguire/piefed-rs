@@ -363,6 +363,7 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/comment/mark_as_answer", post(comment_mark_as_answer))
         .route("/comment/distinguish", post(comment_distinguish))
         .route("/comment/lock", post(comment_lock))
+        .route("/comment/collapsible", post(comment_collapsible))
         .route("/comment/like/list", get(comment_like_list))
 }
 
@@ -1622,6 +1623,58 @@ async fn comment_distinguish(
         .execute(&pool)
         .await?;
     Ok(Json(json!({"ok": "ok"})))
+}
+
+/// A moderator marks a reply collapsible or not.
+///
+/// Upstream's reply options (post_reply_options.html) let a moderator undo the
+/// author-based stamp a reply got at insert. This route is that action: it changes
+/// the stored FACT, and every viewer-dependent rule then reads the new fact through
+/// the one collapse rule. It does not set anyone's "collapsed" state -- that is a
+/// view, resolved per reader, never stored.
+///
+/// The permission is the crate's single moderator check, the same one the reply
+/// hiding exemption uses: a second inline copy of the rule here is how the surfaces
+/// drifted apart in the first place.
+async fn comment_collapsible(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<CollapsibleBody>,
+) -> AppResult<Json<Value>> {
+    let comment_id = body
+        .comment_id
+        .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
+    let collapsible = body
+        .collapsible
+        .ok_or_else(|| AppError::Validation("collapsible required".into()))?;
+
+    let row = sqlx::query("SELECT pr.community_id FROM post_reply pr WHERE pr.id = $1")
+        .bind(comment_id)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("comment".into()))?;
+    let community_id: Option<i64> = row.get("community_id");
+
+    let is_mod = match community_id {
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
+        None => false,
+    };
+    if !is_mod && !is_admin_user(&pool, auth.user_id).await? {
+        return Err(AppError::Forbidden("Moderator privileges required".into()));
+    }
+
+    sqlx::query("UPDATE post_reply SET collapsible = $2 WHERE id = $1")
+        .bind(comment_id)
+        .bind(collapsible)
+        .execute(&pool)
+        .await?;
+    Ok(Json(json!({"ok": "ok", "collapsible": collapsible})))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CollapsibleBody {
+    comment_id: Option<i64>,
+    collapsible: Option<bool>,
 }
 
 async fn comment_lock(

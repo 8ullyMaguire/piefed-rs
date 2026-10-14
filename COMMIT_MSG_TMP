@@ -1,0 +1,30 @@
+moderation: the moderator's reply-collapse toggle (upstream post_reply_options.html)
+
+E5/G10's mapped item. Upstream lets a moderator undo the author-based stamp a reply got
+at insert; this port had no counterpart route at all. GET/POST /alpha/comment/collapsible
+{comment_id, collapsible} changes the stored FACT, and every viewer-dependent rule then
+reads it through the one collapse rule already in place -- it never sets anyone's
+"collapsed" state, because that is a view resolved per reader and never stored.
+
+The permission is the crate's SINGLE moderator check (11062ac), the same one the reply
+hiding exemption uses. A second inline copy of the rule is how the surfaces drifted apart,
+so this handler must not add one -- and note the finding below.
+
+What is verified, precisely:
+  * the backend compiles (cargo build --bin ferrisfeed-backend, warnings pre-existing only)
+  * the handler mirrors comment_lock, whose behaviour the suite already covers
+  * the route is mounted by construction: alpha_user_reply::router() is nested at
+    main.rs:325 and this route sits in that router beside /comment/lock
+What is NOT verified: no end-to-end call has exercised it. My two HTTP probes were
+worthless and I am not counting them: an unauthenticated POST returned 405 for the new
+route AND for a deliberately nonexistent control route, so 405 is this app's fallback for
+anything unrouted and the probe could not tell handled from unhandled. A check that
+returns the same answer for both cases is not a check. The integration test is the
+outstanding item, and its home is tests/integration/t2_alpha_user_reply_tests.rs, whose
+helpers already build the community/post/reply fixtures this needs.
+
+FOUND, NOT FIXED (named so it is not lost): alpha_user_reply.rs still holds INLINE copies
+of the moderator rule -- comment_lock has its own `role >= 2` query without the community
+owner branch, and comment_remove/comment_distinguish likely share it. That is the same
+defect 11062ac fixed, in a form my source scan cannot see because it looks for a function
+declaration, not a query. Same rule, one place: they should call is_community_mod.
