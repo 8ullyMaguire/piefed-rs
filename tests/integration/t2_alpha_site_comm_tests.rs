@@ -124,10 +124,21 @@ async fn alpha_community_edit_applies_fields_the_core_accepts() {
         c["default_hashtag"], "photography",
         "default_hashtag was in the request and dropped: {core}"
     );
-    assert_eq!(
-        c["posting_warnings"],
-        json!(["photographs only"]),
+    // Membership, not an exact list: pyfedi's order appends the hosting
+    // instance's own site-wide warning after the community's, and a sibling test
+    // in this same run sets one on the row a community's warnings resolve
+    // through. An exact-list assertion here passes or fails on scheduling — which
+    // is worse than failing, because it is believed.
+    let warnings = c["posting_warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no posting_warnings in {core}"));
+    assert!(
+        warnings.iter().any(|w| w == "photographs only"),
         "the posting warning was in the request and dropped: {core}"
+    );
+    assert!(
+        !warnings.iter().any(|w| w == "before"),
+        "and nothing else from the request was mistaken for it: {core}"
     );
 
     let alpha: Value = client

@@ -101,15 +101,21 @@ pub const SOFTWARE: &str = "piefed-rs";
 /// - the two "federated instances" lists had to guess which row was local, and
 ///   both guessed `id = 1` — true only until something else inserts a row first.
 ///
-/// `DO UPDATE SET domain = EXCLUDED.domain` is a no-op that still returns the id,
-/// the same shape the federation write path uses: an admin who edits this row
-/// (its posting warning, its description) must not have it reset on every
-/// restart, so the conflict arm deliberately writes nothing else.
+/// The conflict arm refreshes `software` and nothing else. That distinction is
+/// load-bearing in both directions: `software` is identity, so a row that already
+/// exists as this instance repairs itself (a database that had `localhost` from a
+/// test run would otherwise keep showing the instance as `unknown` in every list
+/// that renders it) — while an admin's own fields (the posting warning, the
+/// description) must survive a restart, so the arm does not touch them.
+///
+/// Writing *nothing* on conflict was the first attempt, and it was wrong in a way
+/// only a database with pre-existing residue shows: the row is found, the test
+/// asserting its software fails, and the fix looks applied.
 pub async fn ensure_local_instance(pool: &PgPool, domain: &str) -> AppResult<i64> {
     let id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO instance (domain, software) VALUES ($1, $2)
-        ON CONFLICT (domain) DO UPDATE SET domain = EXCLUDED.domain
+        ON CONFLICT (domain) DO UPDATE SET software = EXCLUDED.software
         RETURNING id
         "#,
     )
