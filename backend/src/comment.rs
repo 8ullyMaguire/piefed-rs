@@ -57,6 +57,7 @@ pub struct CommentResponse {
     pub deleted: bool,
     pub deleted_by: Option<i64>,
     pub replies_enabled: bool,
+    pub from_bot: bool,
     pub edited_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -121,6 +122,12 @@ struct CommentRow {
     deleted: bool,
     deleted_by: Option<i64>,
     replies_enabled: bool,
+    /// Whether the author is a bot. Present on the reply itself because that is
+    /// what the viewer-visibility filter reads (`post_reply.from_bot`), and
+    /// because a client showing Blur or Transparent has to render the
+    /// difference: without it a blurred viewer sees a bot's comment as an
+    /// ordinary one, which is the same as not having the setting.
+    from_bot: bool,
     edited_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
 }
@@ -173,6 +180,7 @@ fn row_to_response(row: &CommentRow, username: &str) -> CommentResponse {
         deleted: row.deleted,
         deleted_by: row.deleted_by,
         replies_enabled: row.replies_enabled,
+        from_bot: row.from_bot,
         edited_at: row.edited_at,
         created_at: row.created_at,
     }
@@ -191,7 +199,7 @@ async fn fetch_comment_with_username(
         SELECT id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                score, up_votes, down_votes, child_count,
                distinguished, answer, deleted, deleted_by,
-               replies_enabled, edited_at, created_at
+               replies_enabled, from_bot, edited_at, created_at
         FROM post_reply
         WHERE id = $1
         "#,
@@ -334,7 +342,7 @@ pub async fn list_comments(
                pr.parent_id, pr.root_id, pr.depth,
                pr.score, pr.up_votes, pr.down_votes, pr.child_count,
                pr.distinguished, pr.answer, pr.deleted, pr.deleted_by,
-               pr.replies_enabled, pr.edited_at, pr.created_at
+               pr.replies_enabled, pr.from_bot, pr.edited_at, pr.created_at
         FROM post_reply pr
         WHERE pr.post_id = $1
         {}
@@ -512,7 +520,7 @@ pub async fn create_comment(
             SELECT id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                    score, up_votes, down_votes, child_count,
                    distinguished, answer, deleted, deleted_by,
-                   replies_enabled, edited_at, created_at
+                   replies_enabled, from_bot, edited_at, created_at
             FROM post_reply
             WHERE id = $1 AND post_id = $2
             "#,
@@ -580,7 +588,7 @@ pub async fn create_comment(
         RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                   score, up_votes, down_votes, child_count,
                   distinguished, answer, deleted, deleted_by,
-                  replies_enabled, edited_at, created_at
+                  replies_enabled, from_bot, edited_at, created_at
         "#,
     )
     .bind(auth.user_id)
@@ -678,7 +686,7 @@ pub async fn edit_comment(
         RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                   score, up_votes, down_votes, child_count,
                   distinguished, answer, deleted, deleted_by,
-                  replies_enabled, edited_at, created_at
+                  replies_enabled, from_bot, edited_at, created_at
         "#,
     )
     .bind(trimmed)
@@ -1109,6 +1117,7 @@ mod tests {
             deleted: false,
             deleted_by: None,
             replies_enabled: true,
+            from_bot: false,
             edited_at: None,
             created_at: Utc::now(),
         };

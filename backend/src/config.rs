@@ -3,12 +3,70 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
+/// The base every ActivityPub id this instance emits is built from —
+/// `{base}/u/{name}`, `{base}/c/{name}`, `{base}/f/{name}`, `{base}/site` — so
+/// this is the single place federation URLs come from.
+///
+/// There used to be three copies of it (`alpha_site_comm`, `alpha_user_reply`,
+/// `alpha_post_pm`). Two of them bypassed `Config`: one read `DOMAIN` and built
+/// `https://{domain}`, the other read **`AP_DOMAIN`**, which nothing in the repo
+/// or on the host has ever set — so on the deployment, which sets `DOMAIN` and
+/// `PUBLIC_URL`, every alpha reply's `actor_id` was built from
+/// `https://localhost`: an id resolving to nobody, emitted inside the
+/// instance's own API responses. The third copy had the right implementation
+/// and no callers.
+///
+/// `Config::base_url` returns `PUBLIC_URL` when it is set, which is what a
+/// proxied instance needs (the deployment is behind Cloudflare on a port
+/// nginx owns, so `https://{domain}:{port}` is wrong there).
+pub fn ap_base() -> String {
+    Config::from_env()
+        .map(|c| c.base_url())
+        .unwrap_or_else(|_| "http://localhost:8006".to_string())
+}
+
+/// The host part of an ActivityPub id, port included when one is published.
+///
+/// Pure on purpose. The old `ap_domain()` read the environment, so its test
+/// passed on a developer machine and failed on the deployment host — a test
+/// that cannot answer whether the code is right.
+pub fn ap_domain_of(base_url: &str) -> String {
+    base_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base_url)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The domain this instance publishes, as the alpha views report it.
+pub fn ap_domain() -> String {
+    ap_domain_of(&ap_base())
+}
+
+/// The domain this instance is **stored** under: `instance.domain` for the local
+/// row, and the value every `WHERE domain = $1` lookup is matched against.
+///
+/// Not the same question as `ap_domain()`, and keeping them apart is the point.
+/// The published base carries a port when the instance is not proxied
+/// (`http://localhost:8099`), while rows are keyed by the bare `DOMAIN`
+/// (`localhost`); a lookup bound to the published form silently matches nothing
+/// and the caller reads the resulting empty string as "no warning configured".
+/// That is exactly how the alpha view lost the site's posting warning.
+pub fn stored_domain() -> String {
+    Config::from_env()
+        .map(|c| c.domain)
+        .unwrap_or_else(|_| "localhost".to_string())
+}
+
 /// Application configuration loaded from environment variables.
 ///
 /// All values are read once at startup. The server panics (via `?` in
 /// `from_env`) if a required variable is missing, which is the correct
 /// behaviour — fail fast rather than serve with broken config.
 #[derive(Clone, Debug)]
+
+
 pub struct Config {
     /// PostgreSQL connection URL
     pub database_url: String,
@@ -53,7 +111,13 @@ impl Config {
         }
 
         let redis_url = env::var("REDIS_URL").ok().filter(|v| !v.is_empty());
-        let domain = env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string());
+        // An empty DOMAIN is an unset DOMAIN, the same rule REDIS_URL follows:
+        // `DOMAIN=` in an env file is a placeholder someone forgot to fill in,
+        // and honouring it literally publishes ids like `https://:8006/u/alice`.
+        let domain = env::var("DOMAIN")
+            .ok()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| "localhost".to_string());
 
         let port: u16 = env::var("PORT")
             .unwrap_or_else(|_| "8006".to_string())
@@ -154,6 +218,107 @@ mod tests {
         assert_eq!(cfg.domain, "example.com");
         assert_eq!(cfg.redis_url.as_deref(), Some("redis://127.0.0.1:6379"));
         assert_eq!(cfg.upload_dir, PathBuf::from("/data/uploads"));
+    }
+
+    /// The base every emitted ActivityPub id is built from. Two of the three
+    /// copies this replaced read the environment directly — one of them
+    /// `AP_DOMAIN`, which nothing sets — so on the deployment (which sets
+    /// `DOMAIN` and `PUBLIC_URL`) every alpha reply id pointed at localhost.
+    #[test]
+    fn test_ap_base_honours_public_url() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::set(&[
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("JWT_SECRET", "test-secret"),
+            ("DOMAIN", "internal.example"),
+            ("PORT", "8021"),
+            ("PUBLIC_URL", "https://piefed.example"),
+        ]);
+
+        // A proxied instance publishes PUBLIC_URL as-is: `https://{domain}:{port}`
+        // is wrong behind a proxy, which is the deployment's situation.
+        assert_eq!(ap_base(), "https://piefed.example");
+        assert_eq!(ap_domain(), "piefed.example");
+    }
+
+    #[test]
+    fn test_ap_base_without_public_url_uses_domain_and_port() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        env::remove_var("PUBLIC_URL");
+        let _guard = EnvGuard::set(&[
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("JWT_SECRET", "test-secret"),
+            ("DOMAIN", "example.com"),
+            ("PORT", "9000"),
+        ]);
+
+        assert_eq!(ap_base(), "https://example.com:9000");
+        assert_eq!(ap_domain(), "example.com:9000");
+    }
+
+    /// The stored identity and the published base answer different questions, and
+    /// the port is what separates them: a row is keyed `localhost`, the published
+    /// base is `http://localhost:8099`. Binding a lookup to the published form
+    /// matches nothing and the empty result reads as "nothing configured" — which
+    /// is how the alpha community view lost the site's posting warning.
+    #[test]
+    fn test_stored_domain_has_no_published_port() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        env::remove_var("PUBLIC_URL");
+        let _guard = EnvGuard::set(&[
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("JWT_SECRET", "test-secret"),
+            ("DOMAIN", "example.com"),
+            ("PORT", "8099"),
+        ]);
+
+        assert_eq!(stored_domain(), "example.com");
+        assert_eq!(ap_domain(), "example.com:8099");
+        assert_ne!(
+            stored_domain(),
+            ap_domain(),
+            "a lookup key must not carry a port the rows do not have"
+        );
+    }
+
+    /// Pure, so the assertions are about the rule rather than about whichever
+    /// environment the test happens to run in.
+    #[test]
+    fn test_ap_domain_of_is_pure() {
+        assert_eq!(ap_domain_of("https://piefed.example"), "piefed.example");
+        assert_eq!(
+            ap_domain_of("https://piefed.example:8443"),
+            "piefed.example:8443",
+            "a published port is part of the host"
+        );
+        assert_eq!(ap_domain_of("http://localhost:8006"), "localhost:8006");
+        assert_eq!(
+            ap_domain_of("https://piefed.example/"),
+            "piefed.example",
+            "a trailing slash is not part of the host"
+        );
+        assert_eq!(
+            ap_domain_of("piefed.example"),
+            "piefed.example",
+            "a base without a scheme still yields its host"
+        );
+    }
+
+    #[test]
+    fn test_config_empty_domain_is_localhost() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::set(&[
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("JWT_SECRET", "test-secret"),
+            ("PORT", "8006"),
+            // `DOMAIN=` in an env file is a placeholder nobody filled in; honouring
+            // it literally publishes ids like `https://:8006/u/alice`.
+            ("DOMAIN", ""),
+        ]);
+
+        let cfg = Config::from_env().unwrap();
+        assert_eq!(cfg.domain, "localhost");
+        assert_eq!(cfg.base_url(), "https://localhost:8006");
     }
 
     #[test]

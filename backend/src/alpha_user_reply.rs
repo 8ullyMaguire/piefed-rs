@@ -25,18 +25,11 @@ use sqlx::Row;
 
 use crate::auth_middleware::{create_token, revoke_token, AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
+use crate::config::ap_base;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn ap_domain() -> String {
-    std::env::var("AP_DOMAIN").unwrap_or_else(|_| "localhost".to_string())
-}
-
-fn ap_base() -> String {
-    format!("https://{}", ap_domain())
-}
 
 async fn resolve_file_path(pool: &PgPool, file_id: Option<i64>) -> Option<String> {
     match file_id {
@@ -1685,7 +1678,7 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
         r#"
         SELECT pr.id, pr.user_id, pr.post_id, pr.community_id, pr.parent_id, pr.body,
                pr.score, pr.created_at, pr.deleted, pr.distinguished,
-               pr.child_count, pr.nsfw, pr.answer,
+               pr.child_count, pr.nsfw, pr.answer, pr.from_bot,
                u.id AS creator_id, u.user_name AS creator_name, u.title AS creator_title,
                u.banned AS creator_banned, u.deleted AS creator_deleted, u.bot AS creator_bot,
                u.created AS creator_created, u.ap_profile_id AS creator_ap_profile_id,
@@ -1805,6 +1798,9 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
         "ap_id": null,
         "local": true,
         "is_answer": row.get::<Option<bool>, _>("answer").unwrap_or(false),
+        // The reply's own provenance, not the author's current setting: a viewer
+        // on Blur has to be told which comments are a bot's.
+        "from_bot": row.get::<bool, _>("from_bot"),
     });
 
     let counts = json!({

@@ -168,12 +168,6 @@ struct UploadResponse {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn ap_base() -> String {
-    crate::config::Config::from_env()
-        .map(|c| c.base_url())
-        .unwrap_or_else(|_| "http://localhost:8006".to_string())
-}
-
 /// Minimal comment view for post replies tree (pyfedi GetPostRepliesResponse).
 async fn comment_view(pool: &PgPool, comment_id: i64) -> AppResult<serde_json::Value> {
     use sqlx::Row;

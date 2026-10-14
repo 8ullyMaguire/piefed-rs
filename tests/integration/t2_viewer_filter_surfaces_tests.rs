@@ -689,6 +689,116 @@ async fn bot_reply_written_through_alpha_is_hidden_from_a_hide_viewer() {
     );
 }
 
+/// Hide is a *filter*; Blur and Transparent are *rendering* instructions, and the
+/// difference only exists if the payload says which replies are a bot's.
+///
+/// This is the half of the feature that was missing. The write paths stamp
+/// `post_reply.from_bot` (the filter reads it, and it was fixed to do so), but
+/// neither reply payload carried the flag: `CommentResponse` had no such field,
+/// and the alpha `comment_view` selected the *author's* `bot` flag instead — which
+/// is the account's setting today, not the provenance of the reply. A viewer on
+/// Blur therefore received a bot's comment looking exactly like an ordinary one,
+/// which is indistinguishable from the setting not existing.
+///
+/// Both listings are asserted, and both directions: a flag that appears on one
+/// surface and not the other is the shape this whole file exists to catch, and a
+/// "must be false" assertion with no "must be true" beside it passes vacuously the
+/// day the field disappears.
+#[tokio::test]
+async fn reply_payloads_carry_from_bot_so_a_blur_viewer_can_render_it() {
+    let client = reqwest::Client::new();
+    let (_u, _id, owner) = register_login(&client, "vfsdtoowner").await;
+    let cid = create_community(&client, &owner).await;
+    let post_id = create_post(&client, &owner, cid).await;
+
+    let human = create_reply(&client, &owner, post_id, "an ordinary reply").await;
+    let bot_token = a_bot(&client).await;
+    let bot = create_reply(&client, &bot_token, post_id, "a bot's reply").await;
+    assert_ne!(human, bot, "the fixtures must be two different replies");
+
+    // ── the flag is on the reply, where the filter and the client read it ──
+    let in_db: bool = sqlx::query_scalar("SELECT from_bot FROM post_reply WHERE id = $1")
+        .bind(bot)
+        .fetch_one(&pool().await)
+        .await
+        .expect("the bot's reply must exist");
+    assert!(
+        in_db,
+        "the write path must stamp from_bot on the reply itself"
+    );
+
+    // ── GET /api/comments ─────────────────────────────────────────────────
+    let body: Value = get_json(
+        &client,
+        &format!("{}/api/comments?post_id={}", base_url(), post_id),
+        None,
+    )
+    .send()
+    .await
+    .expect("core comment list failed")
+    .json()
+    .await
+    .expect("core comment list non-JSON");
+    let rows = body["comments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no comments array: {body}"));
+    let core_flag = |id: i64| -> Option<bool> {
+        rows.iter()
+            .find(|c| c["id"].as_i64() == Some(id))
+            .and_then(|c| c["from_bot"].as_bool())
+    };
+    assert_eq!(
+        core_flag(bot),
+        Some(true),
+        "the bot's reply must carry from_bot=true: {body}"
+    );
+    assert_eq!(
+        core_flag(human),
+        Some(false),
+        "an ordinary reply must carry from_bot=false: {body}"
+    );
+
+    // ── GET /api/alpha/comment/list — what the deployed client reads ──────
+    let body: Value = get_json(
+        &client,
+        &format!(
+            "{}/api/alpha/comment/list?post_id={}&max=50",
+            base_url(),
+            post_id
+        ),
+        None,
+    )
+    .send()
+    .await
+    .expect("alpha comment list failed")
+    .json()
+    .await
+    .expect("alpha comment list non-JSON");
+    let rows = body["comments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no alpha comments array: {body}"));
+    let alpha_flag = |id: i64| -> Option<bool> {
+        rows.iter()
+            .find(|c| c["comment"]["id"].as_i64() == Some(id) || c["id"].as_i64() == Some(id))
+            .and_then(|c| {
+                c["comment"]
+                    .get("from_bot")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| c.get("from_bot").and_then(|v| v.as_bool()))
+            })
+    };
+    assert_eq!(
+        alpha_flag(bot),
+        Some(true),
+        "the alpha payload must carry it too, or the client is told nothing: {body}"
+    );
+    assert_eq!(
+        alpha_flag(human),
+        Some(false),
+        "and must not invent it for an ordinary reply: {body}"
+    );
+}
+
 #[tokio::test]
 async fn bot_and_reposter_settings_act_on_their_own_flag() {
     let client = reqwest::Client::new();

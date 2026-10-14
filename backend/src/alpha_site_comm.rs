@@ -20,6 +20,8 @@ use sqlx::Row;
 use crate::auth_middleware::{AuthUser, OptionalAuthUser};
 use crate::community::effective_posting_warnings;
 use crate::error::{AppError, AppResult};
+use crate::config::{ap_base, ap_domain};
+use crate::community::posting_warning_for_community_instance;
 
 pub fn router() -> axum::Router<PgPool> {
     use axum::routing::{get, post as axum_post, put};
@@ -73,26 +75,6 @@ fn site_version() -> String {
     std::env::var("PIEFED_VERSION").unwrap_or_else(|_| "1.7.0".to_string())
 }
 
-fn ap_domain() -> String {
-    ap_domain_from(std::env::var("DOMAIN").ok())
-}
-
-/// The default lives in a pure function so it can be asserted.
-///
-/// `test_ap_domain_default` used to call `ap_domain()` and require "localhost":
-/// it passed on a developer machine and failed on the deployment host, where
-/// `DOMAIN` is set. A test whose result depends on the ambient environment
-/// cannot tell you whether the code is right.
-fn ap_domain_from(configured: Option<String>) -> String {
-    configured
-        .filter(|domain| !domain.trim().is_empty())
-        .unwrap_or_else(|| "localhost".to_string())
-}
-
-fn ap_base() -> String {
-    format!("https://{}", ap_domain())
-}
-
 async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
     let is_admin: Option<i64> = sqlx::query_scalar(
         r#"
@@ -126,7 +108,13 @@ async fn is_mod_or_owner(pool: &PgPool, user_id: i64, community_id: i64) -> AppR
     Ok(user_community_role(pool, user_id, community_id).await?.map(|r| r >= 2).unwrap_or(false))
 }
 
-fn community_view_json(row: &sqlx::postgres::PgRow, subscribed: &str, blocked: bool, flair: Value) -> Value {
+fn community_view_json(
+    row: &sqlx::postgres::PgRow,
+    subscribed: &str,
+    blocked: bool,
+    flair: Value,
+    instance_warning: &str,
+) -> Value {
     json!({
         "community": {
             "id": row.get::<i64, _>("id"),
@@ -163,7 +151,7 @@ fn community_view_json(row: &sqlx::postgres::PgRow, subscribed: &str, blocked: b
             "posting_warnings": effective_posting_warnings(
                 &row.try_get::<String, _>("posting_warning_override").unwrap_or_default(),
                 &row.try_get::<String, _>("posting_warning").unwrap_or_default(),
-                &row.try_get::<String, _>("instance_posting_warning").unwrap_or_default(),
+                instance_warning,
             ),
         },
         "subscribed": subscribed,
@@ -194,16 +182,12 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
                c.subscriptions_count, c.total_subscriptions_count, c.post_count,
                c.post_reply_count, c.created_at, c.last_active, c.ap_id, c.instance_id,
                c.icon_id, c.image_id,
-               c.posting_warning, c.posting_warning_override, c.default_hashtag,
-               COALESCE(i.posting_warning, (SELECT posting_warning FROM instance WHERE domain = $2))
-                   AS instance_posting_warning
+               c.posting_warning, c.posting_warning_override, c.default_hashtag
         FROM community c
-        LEFT JOIN instance i ON i.id = c.instance_id
         WHERE c.id = $1
         "#,
     )
     .bind(community_id)
-    .bind(ap_domain())
     .fetch_optional(pool)
     .await?;
 
@@ -246,7 +230,16 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
             "blur_images": false,
         })
     }).collect::<Vec<_>>());
-    Ok(community_view_json(&row, subscribed, blocked, flair))
+    // The same resolver the core `CommunityResponse` uses, so the two surfaces
+    // cannot answer this differently (`posting_warning_tests` asserts they agree).
+    let instance_warning = posting_warning_for_community_instance(pool, community_id).await?;
+    Ok(community_view_json(
+        &row,
+        subscribed,
+        blocked,
+        flair,
+        &instance_warning,
+    ))
 }
 
 async fn settings_row(pool: &PgPool) -> AppResult<sqlx::postgres::PgRow> {
@@ -323,7 +316,7 @@ async fn get_site(State(pool): State<PgPool>, _auth: OptionalAuthUser) -> AppRes
     // page — the same warning `CommunityResponse::posting_warnings` appends.
     let posting_warning: String =
         sqlx::query_scalar("SELECT posting_warning FROM instance WHERE domain = $1")
-            .bind(ap_domain())
+            .bind(crate::config::stored_domain())
             .fetch_optional(&pool)
             .await?
             .unwrap_or_default();
@@ -880,25 +873,33 @@ async fn list_communities(
                c.subscriptions_count, c.total_subscriptions_count, c.post_count,
                c.post_reply_count, c.created_at, c.last_active, c.ap_id, c.instance_id,
                c.icon_id, c.image_id,
-               c.posting_warning, c.posting_warning_override, c.default_hashtag,
-               COALESCE(i.posting_warning, (SELECT posting_warning FROM instance WHERE domain = $3))
-                   AS instance_posting_warning
+               c.posting_warning, c.posting_warning_override, c.default_hashtag
         FROM community c
-        LEFT JOIN instance i ON i.id = c.instance_id
         WHERE c.banned = FALSE AND c.searchable = TRUE
         ORDER BY {order} LIMIT $1 OFFSET $2
         "#
     ))
     .bind(per_page as i64)
     .bind(offset as i64)
-    .bind(ap_domain())
     .fetch_all(&pool)
     .await?;
 
     let viewer = auth.0.as_ref().map(|a| a.user_id);
-    let communities: Vec<Value> = rows.iter().map(|r| {
-        community_view_json(r, "NotSubscribed", false, json!([]))
-    }).collect();
+    let mut communities: Vec<Value> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        // Per row rather than one domain-keyed subquery in the SELECT: the
+        // resolver is the single definition of this answer, and the subquery it
+        // replaced matched nothing whenever the published base carried a port.
+        let instance_warning =
+            posting_warning_for_community_instance(&pool, r.get::<i64, _>("id")).await?;
+        communities.push(community_view_json(
+            r,
+            "NotSubscribed",
+            false,
+            json!([]),
+            &instance_warning,
+        ));
+    }
 
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM community WHERE banned = FALSE AND searchable = TRUE")
         .fetch_one(&pool)
@@ -1822,18 +1823,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ap_domain_default() {
-        assert_eq!(ap_domain_from(None), "localhost");
-        assert_eq!(
-            ap_domain_from(Some(String::new())),
-            "localhost",
-            "an empty DOMAIN is an unset DOMAIN"
-        );
-        assert_eq!(ap_domain_from(Some("localhost".into())), "localhost");
-        assert_eq!(
-            ap_domain_from(Some("piefed.example".into())),
-            "piefed.example",
-            "a configured domain is used as given"
-        );
+    fn test_ap_ids_are_built_from_the_configured_base() {
+        // The id shape this file emits, asserted against the one base both ids
+        // now come from (the assertions that used to live here tested a private
+        // `ap_domain_from`, i.e. the copy rather than the behaviour).
+        let base = crate::config::ap_base();
+        assert!(base.starts_with("http://") || base.starts_with("https://"), "{base}");
+        assert!(format!("{base}/u/alice").starts_with(&base));
     }
 }

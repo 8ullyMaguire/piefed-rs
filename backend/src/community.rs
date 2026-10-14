@@ -388,11 +388,14 @@ pub fn effective_posting_warnings(
 /// A community that *does* link an instance uses that instance's warning even
 /// when it is empty: a remote instance's silence must not be filled in with the
 /// local site's warning.
-async fn posting_warning_for_community_instance(
+pub(crate) async fn posting_warning_for_community_instance(
     pool: &PgPool,
     community_id: i64,
 ) -> AppResult<String> {
-    let domain = std::env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string());
+    // `stored_domain`, not the published base: this is a lookup key. Reading the
+    // environment here directly is how the alpha view came to answer the same
+    // question differently.
+    let domain = crate::config::stored_domain();
 
     let warning = sqlx::query_scalar::<_, Option<String>>(
         r#"
