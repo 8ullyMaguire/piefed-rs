@@ -845,11 +845,20 @@ pub async fn delete_community(
 ) -> AppResult<Json<SuccessResponse>> {
     require_admin(&pool, auth.user_id).await?;
 
+    // pyfedi has no `community.deleted` column — this statement wrote one that
+    // exists in neither upstream's model nor this schema, so the endpoint
+    // failed on every call. Upstream's admin delete (`app/admin/routes.py`
+    // `admin_community_delete`) first sets `banned` and touches `last_active`
+    // so the community leaves the UI immediately, and only then, in a celery
+    // task, unsubscribes everyone and hard-deletes the row. The port has no
+    // task queue, so it performs the synchronous half inline; the row removal
+    // is deliberately not done here, because upstream blocks the request on it
+    // no more than this does.
     let result = sqlx::query(
         r#"
         UPDATE community
-        SET deleted = true
-        WHERE id = $1 AND deleted = false
+        SET banned = TRUE, last_active = NOW()
+        WHERE id = $1 AND banned = FALSE
         "#,
     )
     .bind(community_id)
@@ -857,7 +866,9 @@ pub async fn delete_community(
     .await?;
 
     if result.rows_affected() == 0 {
-        return Err(AppError::NotFound("Community not found or already deleted".into()));
+        return Err(AppError::NotFound(
+            "Community not found or already deleted".into(),
+        ));
     }
 
     Ok(Json(SuccessResponse { success: true }))

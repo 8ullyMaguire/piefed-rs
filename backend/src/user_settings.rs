@@ -14,9 +14,9 @@ use crate::error::{AppError, AppResult};
 struct UserSettingsRow {
     user_id: i64,
     user_name: String,
-    hide_nsfw: Option<bool>,
-    hide_nsfl: Option<bool>,
-    hide_gen_ai: Option<bool>,
+    hide_nsfw: Option<i32>,
+    hide_nsfl: Option<i32>,
+    hide_gen_ai: Option<i32>,
     hide_low_quality: Option<bool>,
     hide_read_posts: Option<bool>,
     default_sort: Option<String>,
@@ -29,7 +29,7 @@ struct UserSettingsRow {
     interface_language: Option<String>,
     timezone: Option<String>,
     receive_message_mode: Option<String>,
-    accept_private_messages: Option<String>,
+    accept_private_messages: Option<i32>,
     vote_privately: Option<bool>,
     can_send_pm: Option<bool>,
     searchable: Option<bool>,
@@ -41,12 +41,13 @@ struct UserSettingsRow {
     reply_hide_threshold: Option<i32>,
     feed_auto_follow: Option<bool>,
     feed_auto_leave: Option<bool>,
-    ignore_bots: Option<bool>,
+    ignore_bots: Option<i32>,
     suppress_crossposts: Option<bool>,
     show_subscribed_communities: Option<bool>,
     page_length: Option<i32>,
     additional_css: Option<String>,
     code_style: Option<String>,
+    ignore_reposters: Option<i32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -57,9 +58,9 @@ struct UserSettingsRow {
 pub struct UserSettingsResponse {
     pub user_id: i64,
     pub username: String,
-    pub hide_nsfw: bool,
-    pub hide_nsfl: bool,
-    pub hide_gen_ai: bool,
+    pub hide_nsfw: i32,
+    pub hide_nsfl: i32,
+    pub hide_gen_ai: i32,
     pub hide_low_quality: bool,
     pub hide_read_posts: bool,
     pub default_sort: Option<String>,
@@ -72,7 +73,7 @@ pub struct UserSettingsResponse {
     pub interface_language: Option<String>,
     pub timezone: Option<String>,
     pub receive_message_mode: Option<String>,
-    pub accept_private_messages: Option<String>,
+    pub accept_private_messages: Option<i32>,
     pub vote_privately: bool,
     pub can_send_pm: bool,
     pub searchable: bool,
@@ -84,12 +85,17 @@ pub struct UserSettingsResponse {
     pub reply_hide_threshold: i32,
     pub feed_auto_follow: bool,
     pub feed_auto_leave: bool,
-    pub ignore_bots: bool,
+    /// Posts by bots: 0 = Show, 1 = Hide, 2 = Blur, 3 = Transparent
+    /// (pyfedi `hide_type_choices`). Not a boolean — Blur and Transparent are
+    /// states a boolean cannot express.
+    pub ignore_bots: i32,
     pub suppress_crossposts: bool,
     pub show_subscribed_communities: bool,
     pub page_length: i32,
     pub additional_css: Option<String>,
     pub code_style: Option<String>,
+    /// Posts by reposters, on the same 0-3 scale as `ignore_bots`.
+    pub ignore_reposters: i32,
 }
 
 impl From<UserSettingsRow> for UserSettingsResponse {
@@ -97,9 +103,9 @@ impl From<UserSettingsRow> for UserSettingsResponse {
         Self {
             user_id: r.user_id,
             username: r.user_name,
-            hide_nsfw: r.hide_nsfw.unwrap_or(false),
-            hide_nsfl: r.hide_nsfl.unwrap_or(false),
-            hide_gen_ai: r.hide_gen_ai.unwrap_or(false),
+            hide_nsfw: r.hide_nsfw.unwrap_or(1),
+            hide_nsfl: r.hide_nsfl.unwrap_or(1),
+            hide_gen_ai: r.hide_gen_ai.unwrap_or(2),
             hide_low_quality: r.hide_low_quality.unwrap_or(false),
             hide_read_posts: r.hide_read_posts.unwrap_or(false),
             default_sort: r.default_sort,
@@ -124,12 +130,13 @@ impl From<UserSettingsRow> for UserSettingsResponse {
             reply_hide_threshold: r.reply_hide_threshold.unwrap_or(0),
             feed_auto_follow: r.feed_auto_follow.unwrap_or(false),
             feed_auto_leave: r.feed_auto_leave.unwrap_or(false),
-            ignore_bots: r.ignore_bots.unwrap_or(false),
+            ignore_bots: r.ignore_bots.unwrap_or(0),
             suppress_crossposts: r.suppress_crossposts.unwrap_or(false),
             show_subscribed_communities: r.show_subscribed_communities.unwrap_or(false),
             page_length: r.page_length.unwrap_or(25),
             additional_css: r.additional_css,
             code_style: r.code_style,
+            ignore_reposters: r.ignore_reposters.unwrap_or(0),
         }
     }
 }
@@ -140,9 +147,9 @@ impl From<UserSettingsRow> for UserSettingsResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateUserSettingsRequest {
-    pub hide_nsfw: Option<bool>,
-    pub hide_nsfl: Option<bool>,
-    pub hide_gen_ai: Option<bool>,
+    pub hide_nsfw: Option<i32>,
+    pub hide_nsfl: Option<i32>,
+    pub hide_gen_ai: Option<i32>,
     pub hide_low_quality: Option<bool>,
     pub hide_read_posts: Option<bool>,
     pub default_sort: Option<String>,
@@ -155,7 +162,7 @@ pub struct UpdateUserSettingsRequest {
     pub interface_language: Option<String>,
     pub timezone: Option<String>,
     pub receive_message_mode: Option<String>,
-    pub accept_private_messages: Option<String>,
+    pub accept_private_messages: Option<i32>,
     pub vote_privately: Option<bool>,
     pub can_send_pm: Option<bool>,
     pub searchable: Option<bool>,
@@ -167,12 +174,13 @@ pub struct UpdateUserSettingsRequest {
     pub reply_hide_threshold: Option<i32>,
     pub feed_auto_follow: Option<bool>,
     pub feed_auto_leave: Option<bool>,
-    pub ignore_bots: Option<bool>,
+    pub ignore_bots: Option<i32>,
     pub suppress_crossposts: Option<bool>,
     pub show_subscribed_communities: Option<bool>,
     pub page_length: Option<i32>,
     pub additional_css: Option<String>,
     pub code_style: Option<String>,
+    pub ignore_reposters: Option<i32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +207,7 @@ pub async fn get_settings(
             allow_community_themes, community_keyword_filter,
             reply_collapse_threshold, reply_hide_threshold,
             feed_auto_follow, feed_auto_leave,
-            ignore_bots, suppress_crossposts,
+            ignore_bots, ignore_reposters, suppress_crossposts,
             show_subscribed_communities, page_length,
             additional_css, code_style
         FROM "user"
@@ -259,7 +267,8 @@ pub async fn update_settings(
             show_subscribed_communities = COALESCE($31,  show_subscribed_communities),
             page_length                 = COALESCE($32,  page_length),
             additional_css              = COALESCE($33,  additional_css),
-            code_style                  = COALESCE($34,  code_style)
+            code_style                  = COALESCE($34,  code_style),
+            ignore_reposters            = COALESCE($35,  ignore_reposters)
         WHERE id = $1
         "#,
     )
@@ -297,6 +306,7 @@ pub async fn update_settings(
     .bind(req.page_length)
     .bind(&req.additional_css)
     .bind(&req.code_style)
+    .bind(req.ignore_reposters)
     .execute(&pool)
     .await?;
 
@@ -316,9 +326,9 @@ mod tests {
 
     #[test]
     fn test_update_request_deserialize_partial() {
-        let json = r#"{"hide_nsfw": true, "theme": "dark"}"#;
+        let json = r#"{"hide_nsfw": 1, "theme": "dark"}"#;
         let req: UpdateUserSettingsRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.hide_nsfw, Some(true));
+        assert_eq!(req.hide_nsfw, Some(1));
         assert_eq!(req.theme, Some("dark".to_string()));
         assert!(req.newsletter.is_none());
     }
@@ -361,6 +371,7 @@ mod tests {
             page_length: None,
             additional_css: None,
             code_style: None,
+            ignore_reposters: None,
         };
         let resp: UserSettingsResponse = row.into();
         assert_eq!(resp.username, "alice");

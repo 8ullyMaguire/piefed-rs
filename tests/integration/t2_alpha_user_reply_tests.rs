@@ -7,10 +7,20 @@ use serde_json::{json, Value};
 use std::env;
 
 fn base_url() -> String {
-    env::var("PORT")
-        .ok()
-        .map(|p| format!("http://localhost:{p}"))
-        .unwrap_or_else(|| "http://localhost:8006".to_string())
+    // PIEFED_TEST_URL is the canonical way in; PORT is accepted because this
+    // file predates it. There is no 8006 fallback: the binary defaults to that
+    // port and an unrelated service holds it on the build host, so falling
+    // back silently tests the wrong server.
+    if let Ok(url) = env::var("PIEFED_TEST_URL") {
+        return url;
+    }
+    match env::var("PORT") {
+        Ok(p) => format!("http://localhost:{p}"),
+        Err(_) => panic!(
+            "Set PIEFED_TEST_URL (e.g. http://localhost:8099) or PORT to a \
+             running ferrisfeed-backend. See README."
+        ),
+    }
 }
 
 fn unique(prefix: &str) -> String {

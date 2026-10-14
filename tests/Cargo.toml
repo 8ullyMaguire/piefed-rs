@@ -53,3 +53,15 @@ path = "integration/t2_alpha_user_reply_tests.rs"
 [[test]]
 name = "v18x_schema_tests"
 path = "integration/v18x_schema_tests.rs"
+
+[[test]]
+name = "t2_bot_reposter_tests"
+path = "integration/t2_bot_reposter_tests.rs"
+
+[[test]]
+name = "t0_server_identity_tests"
+path = "integration/t0_server_identity_tests.rs"
+
+[[test]]
+name = "t2_admin_community_delete_tests"
+path = "integration/t2_admin_community_delete_tests.rs"

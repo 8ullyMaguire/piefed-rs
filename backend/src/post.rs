@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::auth_middleware::AuthUser;
+use crate::auth_middleware::{AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
 
 // ---------------------------------------------------------------------------
@@ -55,6 +55,14 @@ pub struct PostResponse {
     pub instance_sticky: bool,
     pub deleted: bool,
     pub ai_generated: bool,
+    /// The author was flagged a bot (or `bot_override`) when this post was
+    /// created. Read by the viewer's `ignore_bots` filter and, for the Blur /
+    /// Transparent settings, by the client.
+    pub from_bot: bool,
+    /// The author was flagged a reposter (or `reposter_override`) when this
+    /// post was created. Read by the viewer's `ignore_reposters` filter and,
+    /// for the Blur / Transparent settings, by the client.
+    pub from_reposter: bool,
     pub r#type: String,
 }
 
@@ -228,6 +236,93 @@ async fn require_not_banned(pool: &PgPool, user_id: i64, community_id: i64) -> A
     }
 }
 
+// ---------------------------------------------------------------------------
+// Bot / reposter visibility (pyfedi's Reposter feature)
+// ---------------------------------------------------------------------------
+
+/// The viewer's bot / reposter visibility, resolved from their settings.
+///
+/// Both settings are a 4-state scale, not a boolean — pyfedi's web form
+/// (`hide_type_choices`) and its API both use:
+///     0 = Show, 1 = Hide, 2 = Blur, 3 = Transparent
+///
+/// Only **Hide** is a server-side filter. Blur and Transparent are presentation
+/// decisions taken by the client, which is why every post listing carries
+/// `from_bot` / `from_reposter` in its response: a viewer on Blur still
+/// receives the post, marked.
+///
+/// A viewer is optional everywhere this is used: a logged-out reader has no
+/// settings and therefore sees everything, which is also what `Show` means.
+pub struct ViewerVisibility {
+    pub hide_bots: bool,
+    pub hide_reposters: bool,
+}
+
+pub async fn viewer_visibility(
+    pool: &PgPool,
+    viewer: Option<i64>,
+) -> AppResult<ViewerVisibility> {
+    let Some(user_id) = viewer else {
+        return Ok(ViewerVisibility {
+            hide_bots: false,
+            hide_reposters: false,
+        });
+    };
+
+    let row: Option<(Option<i32>, Option<i32>)> = sqlx::query_as(
+        r#"
+        SELECT ignore_bots, ignore_reposters
+        FROM "user" WHERE id = $1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let (ignore_bots, ignore_reposters) = row.unwrap_or((None, None));
+    Ok(ViewerVisibility {
+        hide_bots: ignore_bots == Some(1),
+        hide_reposters: ignore_reposters == Some(1),
+    })
+}
+
+impl ViewerVisibility {
+    /// The `WHERE` fragments this viewer's settings imply. Literal SQL (no
+    /// binds) so a caller can append them to a query already using positional
+    /// parameters without renumbering anything.
+    pub fn predicates(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.hide_bots {
+            out.push("AND p.from_bot = FALSE");
+        }
+        if self.hide_reposters {
+            out.push("AND p.from_reposter = FALSE");
+        }
+        out
+    }
+}
+
+/// The bot / reposter provenance to stamp on a post, taken from the author at
+/// the moment of posting — pyfedi computes exactly this in `app/shared/post.py`:
+///     `from_bot=user.bot or user.bot_override,
+///      from_reposter=user.reposter or user.reposter_override`
+/// The `*_override` flags exist so a moderator can mark an account that does not
+/// self-identify as one.
+async fn author_provenance(pool: &PgPool, user_id: i64) -> AppResult<(bool, bool)> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        r#"
+        SELECT COALESCE(bot, FALSE) OR COALESCE(bot_override, FALSE),
+               COALESCE(reposter, FALSE) OR COALESCE(reposter_override, FALSE)
+        FROM "user" WHERE id = $1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.unwrap_or((false, false)))
+}
+
 /// Fetch a single post by id, joined with community name and author username.
 /// Returns NotFound if the post doesn't exist or is soft-deleted.
 async fn fetch_post(pool: &PgPool, post_id: i64) -> AppResult<PostResponse> {
@@ -258,6 +353,8 @@ async fn fetch_post(pool: &PgPool, post_id: i64) -> AppResult<PostResponse> {
             p.instance_sticky,
             p.deleted,
             p.ai_generated,
+            p.from_bot,
+            p.from_reposter,
             p.type
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
@@ -277,11 +374,17 @@ async fn fetch_post(pool: &PgPool, post_id: i64) -> AppResult<PostResponse> {
 
 pub async fn list_posts(
     State(pool): State<PgPool>,
+    auth: OptionalAuthUser,
     Query(params): Query<ListPostsQuery>,
 ) -> AppResult<Json<PostListResponse>> {
     let page = params.page.unwrap_or(1).max(1);
     let per_page = params.per_page.unwrap_or(50).clamp(1, 200);
     let offset = (page - 1) * per_page;
+
+    // Viewer-dependent filtering: a logged-in reader who set bot or reposter
+    // posts to "Hide" does not receive them (pyfedi filters the same way in
+    // `app/api/alpha/utils/post.py`).
+    let visibility = viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
 
     let sort = params.sort.as_deref().unwrap_or("hot");
 
@@ -295,20 +398,27 @@ pub async fn list_posts(
         }
     };
 
-    // Count query
-    let count_sql = if params.community_id.is_some() {
-        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE AND p.community_id = $1"
-    } else {
-        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE"
-    };
+    // Count query. The viewer's filters apply here as well as to the page —
+    // otherwise `total` advertises posts the page deliberately withholds.
+    let visibility_sql = visibility.predicates().join(" ");
+
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE {} {}",
+        if params.community_id.is_some() {
+            "AND p.community_id = $1"
+        } else {
+            ""
+        },
+        visibility_sql
+    );
 
     let total: i64 = if let Some(cid) = params.community_id {
-        sqlx::query_scalar::<_, i64>(count_sql)
+        sqlx::query_scalar::<_, i64>(&count_sql)
             .bind(cid)
             .fetch_one(&pool)
             .await?
     } else {
-        sqlx::query_scalar::<_, i64>(count_sql)
+        sqlx::query_scalar::<_, i64>(&count_sql)
             .fetch_one(&pool)
             .await?
     };
@@ -346,16 +456,19 @@ pub async fn list_posts(
             p.instance_sticky,
             p.deleted,
             p.ai_generated,
+            p.from_bot,
+            p.from_reposter,
             p.type
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
         WHERE p.deleted = FALSE
         {}
+        {}
         ORDER BY {}
         LIMIT {} OFFSET {}
         "#,
-        community_filter, order_clause, per_page, offset
+        community_filter, visibility_sql, order_clause, per_page, offset
     );
 
     let posts = if let Some(cid) = params.community_id {
@@ -409,6 +522,13 @@ pub async fn create_post(
     // Check user is not banned
     require_not_banned(&pool, auth.user_id, req.community_id).await?;
 
+    // The author's bot / reposter provenance is stamped on the post so that a
+    // reader can filter it later (pyfedi `app/shared/post.py`). It is read at
+    // creation rather than at read time on purpose: the flag describes the post
+    // as it was posted, so un-flagging an account does not retroactively change
+    // posts that were already marked.
+    let (from_bot, from_reposter) = author_provenance(&pool, auth.user_id).await?;
+
     let slug = slugify(&req.title);
     let post_type = req.post_type.unwrap_or_else(|| "link".to_string());
     let nsfw = req.nsfw.unwrap_or(false);
@@ -419,12 +539,14 @@ pub async fn create_post(
             user_id, community_id, title, slug, body, body_html, url,
             nsfw, language_id, type, comments_enabled, deleted,
             created_at, posted_at, score, up_votes, down_votes, reply_count,
+            from_bot, from_reposter,
             search_vector
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7,
             $8, $9, $10, TRUE, FALSE,
             NOW(), NOW(), 0, 0, 0, 0,
+            $11, $12,
             to_tsvector('simple', $3 || ' ' || COALESCE($5, ''))
         )
         RETURNING
@@ -452,6 +574,8 @@ pub async fn create_post(
             instance_sticky,
             deleted,
             ai_generated,
+            from_bot,
+            from_reposter,
             type
         "#,
     )
@@ -465,6 +589,8 @@ pub async fn create_post(
     .bind(nsfw)
     .bind(req.language_id)
     .bind(post_type)
+    .bind(from_bot)
+    .bind(from_reposter)
     .fetch_one(&pool)
     .await?;
 

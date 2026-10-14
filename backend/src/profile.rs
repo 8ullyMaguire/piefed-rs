@@ -77,6 +77,13 @@ pub struct UpdateProfileRequest {
     pub community_keyword_filter: Option<String>,
     pub suppress_crossposts: Option<bool>,
     pub ignore_bots: Option<i32>,
+    /// Self-declared: "this profile is a reposter" (pyfedi `user/forms.py`).
+    /// Stamped onto every post this account creates as `from_reposter`, so a
+    /// reader who hides reposts does not see them. `reposter_override` is the
+    /// moderator equivalent and is not self-serviceable.
+    pub reposter: Option<bool>,
+    /// Posts by reposters: 0 = Show, 1 = Hide, 2 = Blur, 3 = Transparent.
+    pub ignore_reposters: Option<i32>,
     pub alt_user_name: Option<String>,
 }
 
@@ -114,6 +121,8 @@ pub struct UpdateSettingsRequest {
     pub community_keyword_filter: Option<String>,
     pub suppress_crossposts: Option<bool>,
     pub ignore_bots: Option<i32>,
+    pub reposter: Option<bool>,
+    pub ignore_reposters: Option<i32>,
     pub allow_community_themes: Option<bool>,
 }
 
@@ -160,6 +169,10 @@ pub struct UserSettingsResponse {
     pub community_keyword_filter: Option<String>,
     pub suppress_crossposts: bool,
     pub ignore_bots: i32,
+    /// Posts by reposters: 0 = Show, 1 = Hide, 2 = Blur, 3 = Transparent.
+    pub ignore_reposters: i32,
+    /// Self-declared: this account's posts are stamped `from_reposter`.
+    pub reposter: bool,
     pub allow_community_themes: bool,
     pub finished_onboarding: bool,
     pub unread_notifications: i32,
@@ -285,6 +298,8 @@ struct SettingsRow {
     community_keyword_filter: Option<String>,
     suppress_crossposts: bool,
     ignore_bots: i32,
+    ignore_reposters: Option<i32>,
+    reposter: Option<bool>,
     allow_community_themes: bool,
     finished_onboarding: bool,
     unread_notifications: i32,
@@ -433,7 +448,9 @@ pub async fn update_profile(
             community_keyword_filter = COALESCE($30, community_keyword_filter),
             suppress_crossposts      = COALESCE($31, suppress_crossposts),
             ignore_bots              = COALESCE($32, ignore_bots),
-            alt_user_name            = COALESCE($33, alt_user_name)
+            alt_user_name            = COALESCE($33, alt_user_name),
+            reposter                 = COALESCE($34, reposter),
+            ignore_reposters         = COALESCE($35, ignore_reposters)
         WHERE id = $1
         RETURNING id, user_name, title, about, avatar_id, cover_id,
                   post_count, post_reply_count, reputation, created,
@@ -473,6 +490,8 @@ pub async fn update_profile(
     .bind(req.suppress_crossposts)
     .bind(req.ignore_bots)
     .bind(&req.alt_user_name)
+    .bind(req.reposter)
+    .bind(req.ignore_reposters)
     .fetch_one(&pool)
     .await?;
 
@@ -517,6 +536,7 @@ pub async fn get_settings(
                reply_hide_threshold, feed_auto_follow, feed_auto_leave,
                accept_private_messages, additional_css,
                community_keyword_filter, suppress_crossposts, ignore_bots,
+               ignore_reposters, reposter,
                allow_community_themes, finished_onboarding,
                unread_notifications, reputation, post_count, post_reply_count,
                num_followers, num_following, created, last_seen
@@ -574,6 +594,8 @@ pub async fn get_settings(
         community_keyword_filter: row.community_keyword_filter,
         suppress_crossposts: row.suppress_crossposts,
         ignore_bots: row.ignore_bots,
+        ignore_reposters: row.ignore_reposters.unwrap_or(0),
+        reposter: row.reposter.unwrap_or(false),
         allow_community_themes: row.allow_community_themes,
         finished_onboarding: row.finished_onboarding,
         unread_notifications: row.unread_notifications,
@@ -631,7 +653,9 @@ pub async fn update_settings(
             community_keyword_filter     = COALESCE($31, community_keyword_filter),
             suppress_crossposts          = COALESCE($32, suppress_crossposts),
             ignore_bots                  = COALESCE($33, ignore_bots),
-            allow_community_themes       = COALESCE($34, allow_community_themes)
+            allow_community_themes       = COALESCE($34, allow_community_themes),
+            reposter                     = COALESCE($35, reposter),
+            ignore_reposters             = COALESCE($36, ignore_reposters)
         WHERE id = $1 AND deleted = FALSE
         "#,
     )
@@ -669,6 +693,8 @@ pub async fn update_settings(
     .bind(req.suppress_crossposts)
     .bind(req.ignore_bots)
     .bind(req.allow_community_themes)
+    .bind(req.reposter)
+    .bind(req.ignore_reposters)
     .execute(&pool)
     .await?;
 
@@ -1357,6 +1383,8 @@ mod tests {
             community_keyword_filter: None,
             suppress_crossposts: false,
             ignore_bots: 0,
+            ignore_reposters: 0,
+            reposter: false,
             allow_community_themes: true,
             finished_onboarding: false,
             unread_notifications: 0,

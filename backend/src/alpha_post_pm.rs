@@ -260,6 +260,13 @@ fn post_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
         "instance_sticky": r.get::<Option<bool>, _>("instance_sticky").unwrap_or(false),
         "deleted": r.get::<Option<bool>, _>("deleted").unwrap_or(false),
         "ai_generated": r.get::<Option<bool>, _>("ai_generated").unwrap_or(false),
+        // Bot / reposter provenance. pyfedi's API exposes the coarse
+        // `show_bot_accounts` / `show_reposter_accounts` booleans on the site
+        // view instead; the per-post flag is what a client needs to implement
+        // the Blur and Transparent settings, which are presentation, not
+        // filtering (see post::viewer_visibility).
+        "from_bot": r.get::<Option<bool>, _>("from_bot").unwrap_or(false),
+        "from_reposter": r.get::<Option<bool>, _>("from_reposter").unwrap_or(false),
         "post_type": r.get::<Option<String>, _>("type"),
     })
 }
@@ -275,7 +282,8 @@ async fn fetch_post_row(pool: &PgPool, post_id: i64) -> AppResult<sqlx::postgres
                p.created_at, p.posted_at, p.edited_at,
                p.score, p.up_votes, p.down_votes, p.reply_count,
                p.comments_enabled, p.nsfw, p.nsfl, p.sticky,
-               p.instance_sticky, p.deleted, p.ai_generated, p.type
+               p.instance_sticky, p.deleted, p.ai_generated,
+               p.from_bot, p.from_reposter, p.type
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
@@ -325,6 +333,7 @@ async fn is_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> App
 
 async fn post_list(
     State(pool): State<PgPool>,
+    auth: OptionalAuthUser,
     Query(q): Query<ListPostsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let page = q.page.unwrap_or(1).max(1);
@@ -333,13 +342,19 @@ async fn post_list(
     let mut where_clauses: Vec<String> = Vec::new();
     let mut idx = 0usize;
 
+    // Viewer-dependent filtering. pyfedi does exactly this in
+    // `app/api/alpha/utils/post.py`: `ignore_bots == 1` drops bot posts and
+    // `ignore_reposters == 1` drops reposts. These clauses carry no binds, so
+    // they can be appended without touching `idx`.
+    let visibility = crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
+
     let mut query = String::from(
         "SELECT p.id, p.title, p.body, p.body_html, p.url, p.slug, \
          p.community_id, c.name AS community_name, p.user_id, \
          u.user_name AS author_username, p.created_at, p.posted_at, p.edited_at, \
          p.score, p.up_votes, p.down_votes, p.reply_count, p.comments_enabled, \
          p.nsfw, p.nsfl, p.sticky, p.instance_sticky, p.deleted, p.ai_generated, \
-         p.type \
+         p.from_bot, p.from_reposter, p.type \
          FROM post p \
          LEFT JOIN community c ON c.id = p.community_id \
          LEFT JOIN \"user\" u ON u.id = p.user_id \
@@ -364,6 +379,9 @@ async fn post_list(
         idx += 1;
         where_clauses.push(format!(" AND u.user_name = ${}", idx));
         let _ = uname;
+    }
+    for w in visibility.predicates() {
+        where_clauses.push(format!(" {}", w));
     }
     for w in where_clauses {
         query.push_str(&w);
@@ -398,10 +416,11 @@ async fn post_list(
 
 async fn post_list2(
     State(pool): State<PgPool>,
+    auth: OptionalAuthUser,
     Query(q): Query<ListPostsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     // Same shape as list; kept for full path parity.
-    post_list(State(pool), Query(q)).await
+    post_list(State(pool), auth, Query(q)).await
 }
 
 async fn get_post(

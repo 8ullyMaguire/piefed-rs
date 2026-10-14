@@ -138,6 +138,12 @@ struct SettingsBody {
     show_nsfw: Option<bool>,
     hide_nsfw: Option<bool>,
     show_bot_accounts: Option<bool>,
+    /// pyfedi's alpha API sends these two as words — "Show", "Hide", "Blur",
+    /// "Transparent" — which map onto the 0-3 scale the columns use
+    /// (`app/api/alpha/utils/user.py`). The `show_*` booleans below are the
+    /// port's older spelling of the same settings and are still accepted.
+    bot_visibility: Option<String>,
+    reposter_visibility: Option<String>,
     show_read_posts: Option<bool>,
     show_scores: Option<bool>,
     theme: Option<String>,
@@ -677,30 +683,77 @@ async fn user_subscribe(
     Ok(Json(json!({"ok": "ok"})))
 }
 
+/// pyfedi's alpha API names the 0-3 visibility scale as a word.
+/// An unrecognised word returns `None` rather than defaulting: a typo must
+/// leave the setting alone, not silently reveal every bot post.
+fn visibility_scale(word: &str) -> Option<i32> {
+    match word {
+        "Show" => Some(0),
+        "Hide" => Some(1),
+        "Blur" => Some(2),
+        "Transparent" => Some(3),
+        _ => None,
+    }
+}
+
 async fn save_user_settings(
     State(pool): State<PgPool>,
     auth: AuthUser,
     Json(body): Json<SettingsBody>,
 ) -> AppResult<Json<Value>> {
-    let hide_nsfw = body.hide_nsfw.or(body.show_nsfw.map(|s| !s));
+    // `show_nsfw: true` means "do not hide", which is 0 on the scale the column
+    // now uses — not `true`. The column was BOOLEAN until migration 008; the
+    // API's word for it was always the 0-3 one.
+    let hide_nsfw: Option<i32> = body
+        .hide_nsfw
+        .map(|h| if h { 1 } else { 0 })
+        .or(body.show_nsfw.map(|s| if s { 0 } else { 1 }));
+
+    // `ignore_bots` / `ignore_reposters` are the real columns. This statement
+    // used to write a `hide_bot` column that does not exist in pyfedi or in
+    // this schema, so the endpoint failed every call; it also bound a boolean
+    // where the column is an integer. A reader hiding bots/reposters is
+    // exactly what the listing filter consults, so this is the setting that
+    // turns the feature on.
+    let ignore_bots: Option<i32> = body
+        .bot_visibility
+        .as_deref()
+        .and_then(visibility_scale)
+        .or(body.show_bot_accounts.map(|s| if s { 0 } else { 1 }));
+
+    // The API field is `bio`; the column is `about`, and pyfedi renders
+    // `about_html` from it (`app/api/alpha/utils/user.py`: `user.about = about;
+    // user.about_html = markdown_to_html(about)`). This statement used to write
+    // a `bio` column that does not exist in pyfedi or in this schema, so the
+    // endpoint failed every call — the second non-existent column found here
+    // after `hide_bot`.
+    let about_html = crate::markdown::to_html_opt(body.bio.as_deref());
+
+    let ignore_reposters: Option<i32> = body
+        .reposter_visibility
+        .as_deref()
+        .and_then(visibility_scale);
+
     sqlx::query(
         r#"
         UPDATE "user" SET
             hide_nsfw = COALESCE($2, hide_nsfw),
-            hide_bot = COALESCE($3, hide_bot),
+            ignore_bots = COALESCE($3, ignore_bots),
             hide_read_posts = COALESCE($4, hide_read_posts),
             theme = COALESCE($5, theme),
             interface_language = COALESCE($6, interface_language),
             email = COALESCE($7, email),
-            bio = COALESCE($8, bio),
+            about = COALESCE($8, about),
+            about_html = COALESCE($12, about_html),
             title = COALESCE($9, title),
-            bot = COALESCE($10, bot)
+            bot = COALESCE($10, bot),
+            ignore_reposters = COALESCE($11, ignore_reposters)
         WHERE id = $1
         "#,
     )
     .bind(auth.user_id)
     .bind(hide_nsfw)
-    .bind(body.show_bot_accounts)
+    .bind(ignore_bots)
     .bind(body.show_read_posts)
     .bind(body.theme.or(body.default_theme))
     .bind(body.interface_language)
@@ -708,6 +761,8 @@ async fn save_user_settings(
     .bind(body.bio)
     .bind(body.display_name)
     .bind(body.bot_account)
+    .bind(ignore_reposters)
+    .bind(about_html)
     .execute(&pool)
     .await?;
     Ok(Json(json!({"ok": "ok"})))
