@@ -12,7 +12,8 @@ use leptos_router::NavigateOptions;
 
 use crate::api::{self, PostList};
 use crate::components::{
-    render_load, CommentThread, CommunityCard, EmptyState, PostCard, VoteButtons, VoteKind,
+    render_load, CommentThread, CommunityCard, EmptyState, PostCard, TagStrip, VoteButtons,
+    VoteKind,
 };
 use crate::state;
 use crate::Site;
@@ -478,6 +479,7 @@ pub fn PostPage() -> impl IntoView {
                         })}
                     </div>
                     <h1 class="mt-1 text-2xl font-semibold leading-snug text-slate-100">{title}</h1>
+                    {(!p.tags.is_empty()).then(|| view! { <TagStrip tags=p.tags.clone() /> })}
 
                     <div class="mt-3 flex items-center gap-4">
                         <VoteButtons
@@ -575,7 +577,43 @@ pub fn Submit() -> impl IntoView {
     let navigate = use_navigate();
     let communities = state::loader(|| (), |_| async { api::communities("alphabetical", 1).await });
 
+    // A community the first page of the list does not contain is still reachable:
+    // typing filters on the server. Without this the select silently offered the
+    // first 50 communities and a user past that could not compose at all.
+    let search = RwSignal::new(String::new());
+    let found = state::loader(
+        move || search.get(),
+        move |q| async move {
+            if q.trim().is_empty() {
+                Ok(api::CommunityList {
+                    communities: Vec::new(),
+                    total: 0,
+                })
+            } else {
+                api::search_communities(&q).await
+            }
+        },
+    );
+
     let selected = RwSignal::new(query.read().get("community").unwrap_or_default());
+
+    // One source of options for the select, the warnings lookup and the submit
+    // handler. Three readers of "which communities are on offer" would be three
+    // answers the moment one of them stopped agreeing.
+    let options = move || -> Vec<api::Community> {
+        if !search.get().trim().is_empty() {
+            return found
+                .get()
+                .and_then(|l| l.ok())
+                .map(|l| l.communities)
+                .unwrap_or_default();
+        }
+        communities
+            .get()
+            .and_then(|l| l.ok())
+            .map(|l| l.communities)
+            .unwrap_or_default()
+    };
     // Seed the selection from the loaded list's first entry, so the select is
     // never empty when the instance has at least one community.
     Effect::new(move |_| {
@@ -592,17 +630,32 @@ pub fn Submit() -> impl IntoView {
     let body = RwSignal::new(String::new());
     let url = RwSignal::new(String::new());
     let nsfw = RwSignal::new(false);
+    let tags = RwSignal::new(String::new());
+    // What the box was last filled with by the community's default hashtag. A
+    // selection change replaces the box only while it still holds what the last
+    // selection put there — an author who typed their own tags keeps them.
+    // Upstream does the same thing (`form.tags.data = community.default_hashtag`).
+    let prefilled = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        let want = selected.get();
+        let default = options()
+            .into_iter()
+            .find(|c| c.name == want)
+            .map(|c| c.default_hashtag)
+            .unwrap_or_default();
+        if tags.get_untracked().trim() == prefilled.get_untracked().trim() {
+            tags.set(default.clone());
+            prefilled.set(default);
+        }
+    });
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
 
     let warnings = move || {
-        communities
-            .get()
-            .and_then(|l| l.ok())
-            .and_then(|l| {
-                let want = selected.get();
-                l.communities.into_iter().find(|c| c.name == want)
-            })
+        let want = selected.get();
+        options()
+            .into_iter()
+            .find(|c| c.name == want)
             .map(|c| c.posting_warnings)
             .unwrap_or_default()
     };
@@ -612,12 +665,8 @@ pub fn Submit() -> impl IntoView {
         if busy.get_untracked() {
             return;
         }
-        let Some(Ok(list)) = communities.get_untracked() else {
-            error.set(Some("Communities are still loading.".into()));
-            return;
-        };
         let want = selected.get_untracked();
-        let Some(community) = list.communities.into_iter().find(|c| c.name == want) else {
+        let Some(community) = options().into_iter().find(|c| c.name == want) else {
             error.set(Some("Pick a community.".into()));
             return;
         };
@@ -634,7 +683,8 @@ pub fn Submit() -> impl IntoView {
         error.set(None);
         let navigate = navigate.clone();
         leptos::task::spawn_local(async move {
-            match api::create_post(community.id, t.trim(), &b, &u, nsfw.get_untracked()).await {
+            let tags = tags.get_untracked();
+            match api::create_post(community.id, t.trim(), &b, &u, nsfw.get_untracked(), &tags).await {
                 Ok(created) => navigate(&format!("/post/{}", created.id), NavigateOptions::default()),
                 Err(e) => error.set(Some(e.message)),
             }
@@ -668,13 +718,17 @@ pub fn Submit() -> impl IntoView {
                     />
                 }.into_any()
             } else {
-                let names: Vec<(String, String)> = list
-                    .communities
-                    .iter()
-                    .map(|c| (c.name.clone(), c.title.clone()))
-                    .collect();
                 view! {
                     <form class="mt-4 space-y-3" on:submit=move |ev| submit.run(ev)>
+                        <label class="block">
+                            <span class="text-xs text-slate-400">"Find a community (optional)"</span>
+                            <input
+                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
+                                placeholder="type part of a name…"
+                                prop:value=move || search.get()
+                                on:input=move |ev| search.set(event_target_value(&ev))
+                            />
+                        </label>
                         <label class="block">
                             <span class="text-xs text-slate-400">"Community"</span>
                             <select
@@ -682,10 +736,19 @@ pub fn Submit() -> impl IntoView {
                                 prop:value=move || selected.get()
                                 on:change=move |ev| selected.set(event_target_value(&ev))
                             >
-                                {names.into_iter().map(|(name, title)| view! {
-                                    <option value=name.clone()>{format!("/c/{name} — {title}")}</option>
+                                {move || options().into_iter().map(|c| view! {
+                                    <option value=c.name.clone()>{format!("/c/{} — {}", c.name, c.title)}</option>
                                 }).collect_view()}
                             </select>
+                            {move || {
+                                let q = search.get();
+                                let empty = options().is_empty();
+                                (empty && !q.trim().is_empty() && found.get().is_some()).then(|| view! {
+                                    <span class="mt-1 block text-[11px] text-amber-300">
+                                        {format!("No community matches \"{q}\".")}
+                                    </span>
+                                })
+                            }}
                         </label>
 
                         {move || (!warnings().is_empty()).then(|| view! {
@@ -721,6 +784,18 @@ pub fn Submit() -> impl IntoView {
                                 prop:value=move || url.get()
                                 on:input=move |ev| url.set(event_target_value(&ev))
                             />
+                        </label>
+                        <label class="block">
+                            <span class="text-xs text-slate-400">"Tags"</span>
+                            <input
+                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
+                                placeholder="space separated, # optional"
+                                prop:value=move || tags.get()
+                                on:input=move |ev| tags.set(event_target_value(&ev))
+                            />
+                            <span class="mt-1 block text-[11px] text-slate-500">
+                                "Pre-filled with this community's default hashtag; replace it with your own."
+                            </span>
                         </label>
                         <label class="flex items-center gap-2 text-sm text-slate-300">
                             <input
@@ -907,6 +982,106 @@ pub fn Register() -> impl IntoView {
                 disabled=move || busy.get()
             >{move || if busy.get() { "Creating…" } else { "Create account" }}</button>
         </form>
+    }
+}
+
+// ─────────────────────────── tags ───────────────────────────
+
+/// Every tag on the instance, by how many posts carry it.
+///
+/// The endpoint existed and nothing linked to it, which made a hashtag
+/// undiscoverable even once it was visible on the post that carried it.
+#[component]
+pub fn Tags() -> impl IntoView {
+    let tags = state::loader(|| (), |_| async { api::fetch_tags().await });
+
+    view! {
+        <h1 class="border-b border-slate-800 py-4 text-xl font-semibold text-slate-100">"Tags"</h1>
+        {render_load(tags, move |list| {
+            if list.tags.is_empty() {
+                view! {
+                    <EmptyState
+                        title="No tags yet".to_string()
+                        hint="Tags appear here as soon as a post is tagged — with a hashtag in the text, or in the tags field of the compose box.".to_string()
+                        action_href="/submit".to_string()
+                        action_label="Write a tagged post".to_string()
+                    />
+                }.into_any()
+            } else {
+                let total = list.total;
+                view! {
+                    <div class="mt-4 flex flex-wrap gap-2">
+                        {list.tags.into_iter().map(|tag| {
+                            let href = format!("/tags/{}", tag.name);
+                            view! {
+                                <A href=href attr:class="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-slate-200 hover:border-emerald-700 hover:text-emerald-300">
+                                    {format!("#{}", tag.name)}
+                                    <span class="ml-2 text-xs text-slate-500">{tag.post_count}</span>
+                                </A>
+                            }
+                        }).collect_view()}
+                    </div>
+                    <p class="mt-4 text-xs text-slate-500">{format!("{total} tags")}</p>
+                }.into_any()
+            }
+        })}
+    }
+}
+
+/// One tag's page: the same listing as the feed, filtered to the posts that
+/// carry it, rendered with the same card.
+#[component]
+pub fn TagPage() -> impl IntoView {
+    let params = use_params_map();
+    let name = move || params.read().get("name").unwrap_or_default();
+    let sort = RwSignal::new("hot".to_string());
+    let posts = state::loader(
+        move || (name(), sort.get()),
+        move |(n, s)| async move { api::fetch_tag_posts(&n, &s).await },
+    );
+
+    view! {
+        <section>
+            <h1 class="py-4 text-xl font-semibold text-slate-100">
+                {move || format!("#{}", name())}
+            </h1>
+            <div class="flex flex-wrap gap-1 border-b border-slate-800 pb-3">
+                {["hot", "new", "top", "old"].into_iter().map(|s| {
+                    let label = match s {
+                        "hot" => "Hot",
+                        "new" => "New",
+                        "top" => "Top",
+                        _ => "Old",
+                    };
+                    view! {
+                        <button
+                            class=move || if sort.get() == s {
+                                "rounded bg-slate-800 px-2 py-1 text-xs font-medium text-white"
+                            } else {
+                                "rounded px-2 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-white"
+                            }
+                            on:click=move |_| sort.set(s.to_string())
+                        >{label}</button>
+                    }
+                }).collect_view()}
+            </div>
+        </section>
+
+        {render_load(posts, move |list| {
+            if list.posts.is_empty() {
+                let tag = name();
+                view! {
+                    <EmptyState
+                        title=format!("Nothing tagged #{tag}")
+                        hint="No post on this instance carries this tag yet.".to_string()
+                        action_href="/tags".to_string()
+                        action_label="All tags".to_string()
+                    />
+                }.into_any()
+            } else {
+                view! { <div>{list.posts.into_iter().map(|post| view! { <PostCard post=post /> }).collect_view()}</div> }.into_any()
+            }
+        })}
     }
 }
 

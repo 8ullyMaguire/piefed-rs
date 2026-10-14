@@ -75,6 +75,68 @@ pub struct PostResponse {
     pub tags: Vec<String>,
 }
 
+/// The projection that builds a post for a listing — one place, because a second
+/// copy is a second set of answers to the same question.
+///
+/// `tags` is asked for here rather than left to `#[sqlx(default)]`: a query that
+/// does not select the array decodes to an empty list, so a listing that forgot
+/// it would render posts as untagged rather than fail.
+pub(crate) const POST_PROJECTION: &str = r#"
+        SELECT
+            p.id,
+            p.title,
+            p.body,
+            p.body_html,
+            p.url,
+            p.slug,
+            p.community_id,
+            c.name AS community_name,
+            p.user_id,
+            u.user_name AS author_username,
+            p.created_at,
+            p.posted_at,
+            p.edited_at,
+            p.score,
+            p.up_votes,
+            p.down_votes,
+            -- Counted, not read. `post.reply_count` is a stored column that no
+            -- write path maintains: the deployed UI showed "0 comments" above a
+            -- thread with two, because the number came from a column the comment
+            -- endpoint never touched. The replies themselves are the truth.
+            (SELECT COUNT(*) FROM post_reply pr
+              WHERE pr.post_id = p.id AND pr.deleted = FALSE)::int AS reply_count,
+            p.comments_enabled,
+            p.nsfw,
+            p.nsfl,
+            p.sticky,
+            p.instance_sticky,
+            p.deleted,
+            p.ai_generated,
+            p.from_bot,
+            p.from_reposter,
+            p.flair_id,
+            p.type,
+            COALESCE((SELECT array_agg(t.name ORDER BY t.name)
+                      FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
+                      WHERE pt.post_id = p.id), ARRAY[]::text[]) AS tags
+        FROM post p
+        LEFT JOIN community c ON c.id = p.community_id
+        LEFT JOIN "user" u ON u.id = p.user_id
+"#;
+
+/// The listing orders, in one place for the same reason: a tag page that sorted
+/// by a different definition of "hot" than the feed would be a second answer,
+/// silently.
+pub(crate) fn order_clause_for(sort: &str) -> &'static str {
+    match sort {
+        "new" => "p.posted_at DESC",
+        "top" => "p.score DESC, p.posted_at DESC",
+        "old" => "p.posted_at ASC",
+        // Hot = rank by score with time decay (simplified: use ranking column)
+        "hot" | _ => "p.ranking_scaled DESC, p.posted_at DESC",
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreatePostRequest {
     pub title: String,
@@ -478,15 +540,7 @@ pub async fn list_posts(
 
     let sort = params.sort.as_deref().unwrap_or("hot");
 
-    let order_clause = match sort {
-        "new" => "p.posted_at DESC",
-        "top" => "p.score DESC, p.posted_at DESC",
-        "old" => "p.posted_at ASC",
-        "hot" | _ => {
-            // Hot = rank by score with time decay (simplified: use ranking column)
-            "p.ranking_scaled DESC, p.posted_at DESC"
-        }
-    };
+    let order_clause = order_clause_for(sort);
 
     // Count query. The viewer's filters apply here as well as to the page —
     // otherwise `total` advertises posts the page deliberately withholds.
@@ -520,54 +574,8 @@ pub async fn list_posts(
     };
 
     let query_str = format!(
-        r#"
-        SELECT
-            p.id,
-            p.title,
-            p.body,
-            p.body_html,
-            p.url,
-            p.slug,
-            p.community_id,
-            c.name AS community_name,
-            p.user_id,
-            u.user_name AS author_username,
-            p.created_at,
-            p.posted_at,
-            p.edited_at,
-            p.score,
-            p.up_votes,
-            p.down_votes,
-            -- Counted, not read. `post.reply_count` is a stored column that no
-            -- write path maintains: the deployed UI showed "0 comments" above a
-            -- thread with two, because the number came from a column the comment
-            -- endpoint never touched. The replies themselves are the truth.
-            (SELECT COUNT(*) FROM post_reply pr
-              WHERE pr.post_id = p.id AND pr.deleted = FALSE)::int AS reply_count,
-            p.comments_enabled,
-            p.nsfw,
-            p.nsfl,
-            p.sticky,
-            p.instance_sticky,
-            p.deleted,
-            p.ai_generated,
-            p.from_bot,
-            p.from_reposter,
-            p.flair_id,
-            p.type,
-            COALESCE((SELECT array_agg(t.name ORDER BY t.name)
-                      FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
-                      WHERE pt.post_id = p.id), ARRAY[]::text[]) AS tags
-        FROM post p
-        LEFT JOIN community c ON c.id = p.community_id
-        LEFT JOIN "user" u ON u.id = p.user_id
-        WHERE p.deleted = FALSE
-        {}
-        {}
-        ORDER BY {}
-        LIMIT {} OFFSET {}
-        "#,
-        community_filter, visibility_sql, order_clause, per_page, offset
+        "{} WHERE p.deleted = FALSE {} {} ORDER BY {} LIMIT {} OFFSET {}",
+        POST_PROJECTION, community_filter, visibility_sql, order_clause, per_page, offset
     );
 
     let posts = if let Some(cid) = params.community_id {

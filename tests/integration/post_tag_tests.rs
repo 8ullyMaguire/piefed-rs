@@ -282,3 +282,123 @@ async fn a_posts_own_tags_win_over_the_default() {
          it: {created}"
     );
 }
+
+/// The tag listing is the listing with one more filter — and says so in its shape.
+///
+/// This endpoint used to select seven columns of its own (`TagPostItem`: id,
+/// title, url, body, score, reply_count, created_at), so a post fetched from a tag
+/// page had no community, no author, no rendered body and no hashtags. Nothing
+/// consumed it, so nothing failed — but a client rendering a tag page would have
+/// had to invent a second card, and the second card is where the drift starts.
+/// It now returns the same `PostResponse` every other listing returns, and this
+/// test is what keeps it that way: every field the client renders must match the
+/// canonical read of the same post.
+#[tokio::test]
+async fn a_tag_page_describes_a_post_the_way_every_other_listing_does() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "tagshape").await;
+    let (cid, _name) = create_community(&client, &token, None).await;
+
+    let tag = unique("shape");
+    let created = create_post(&client, &token, cid, Some(vec![tag.as_str()])).await;
+    let id = created["id"].as_i64().expect("no post id");
+
+    let listed: Value = client
+        .get(format!("{}/api/tags/{}/posts", base_url(), tag))
+        .send()
+        .await
+        .expect("tag listing failed")
+        .json()
+        .await
+        .expect("tag listing returned no json");
+    let items = listed["posts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no posts array in {listed}"));
+    let item = items
+        .iter()
+        .find(|p| p["id"].as_i64() == Some(id))
+        .unwrap_or_else(|| panic!("the tagged post is not on its own tag page: {listed}"));
+
+    let canonical = core_post(&client, id).await;
+    for field in [
+        "title",
+        "community_name",
+        "author_username",
+        "body_html",
+        "score",
+        "comments_enabled",
+        "nsfw",
+        "nsfl",
+        "sticky",
+        "deleted",
+        "from_bot",
+        "type",
+    ] {
+        assert_eq!(
+            item.get(field),
+            canonical.get(field),
+            "the tag page and `/api/posts/{{id}}` disagree about `{field}` — the \
+             client renders one card for both, so a field that is only in one of \
+             them is a field that is missing from a page: {item}"
+        );
+    }
+    assert_eq!(
+        item["tags"], canonical["tags"],
+        "a post's hashtags belong on its own tag page too: {item}"
+    );
+}
+
+/// A tag's page filters the listing; it does not replace the filters.
+///
+/// The count used to be taken from a different query than the page (`total` came
+/// from a join that did not exclude deleted posts, while the page's query did), so
+/// the page advertised rows it could not show. This asserts the two agree on
+/// something they disagreed on: a deleted post is on neither.
+#[tokio::test]
+async fn a_tag_page_does_not_promise_posts_it_will_not_show() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "tagcount").await;
+    let (cid, _name) = create_community(&client, &token, None).await;
+
+    let tag = unique("count");
+    let kept = create_post(&client, &token, cid, Some(vec![tag.as_str()])).await;
+    let doomed = create_post(&client, &token, cid, Some(vec![tag.as_str()])).await;
+    let doomed_id = doomed["id"].as_i64().expect("no post id");
+
+    let deleted = client
+        .delete(format!("{}/api/posts/{}", base_url(), doomed_id))
+        .header("Authorization", format!("Bearer {}", token))
+        .send()
+        .await
+        .expect("delete failed");
+    assert!(
+        deleted.status().is_success(),
+        "delete returned {}",
+        deleted.status()
+    );
+
+    let listed: Value = client
+        .get(format!("{}/api/tags/{}/posts?per_page=100", base_url(), tag))
+        .send()
+        .await
+        .expect("tag listing failed")
+        .json()
+        .await
+        .expect("tag listing returned no json");
+    let items = listed["posts"].as_array().expect("no posts array");
+
+    assert!(
+        !items.iter().any(|p| p["id"].as_i64() == Some(doomed_id)),
+        "a deleted post is not on the page: {listed}"
+    );
+    assert_eq!(
+        listed["total"].as_i64(),
+        Some(items.len() as i64),
+        "`total` counts exactly what the page shows — it used to count deleted \
+         posts too, so it promised rows that could not appear: {listed}"
+    );
+    assert!(
+        items.iter().any(|p| p["id"] == kept["id"]),
+        "and the post that was not deleted is still there: {listed}"
+    );
+}

@@ -50,6 +50,8 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("/submit") view=Submit />
                         <Route path=path!("/login") view=Login />
                         <Route path=path!("/register") view=Register />
+                        <Route path=path!("/tags") view=Tags />
+                        <Route path=path!("/tags/:name") view=TagPage />
                         <Route path=path!("/about") view=About />
                         <Route path=path!("/*any") view=NotFound />
                     </Routes>

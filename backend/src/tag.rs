@@ -7,6 +7,7 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 
 use crate::auth_middleware::{AuthUser, OptionalAuthUser};
+use crate::post::{PostListResponse, PostResponse};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
@@ -43,28 +44,6 @@ pub struct TagListResponse {
     pub per_page: i64,
 }
 
-#[derive(Debug, Serialize)]
-pub struct TagPostItem {
-    pub id: i64,
-    pub title: String,
-    pub url: Option<String>,
-    pub body: Option<String>,
-    // `post.score` and `post.reply_count` are INT4 (checked against the schema,
-    // not assumed). Decoding them as i64 compiles and then fails at runtime on
-    // the first request that reaches this handler — which, until the viewer
-    // filter tests called it, was no request at all.
-    pub score: i32,
-    pub reply_count: i32,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TagPostsResponse {
-    pub posts: Vec<TagPostItem>,
-    pub total: i64,
-    pub page: i64,
-    pub per_page: i64,
-}
 
 /// GET /api/tags — List all tags with post counts.
 pub async fn list(
@@ -218,7 +197,7 @@ pub async fn get_posts(
     auth: OptionalAuthUser,
     Path(tag_name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
-) -> AppResult<Json<TagPostsResponse>> {
+) -> AppResult<Json<PostListResponse>> {
     let page: i64 = params
         .get("page")
         .and_then(|s| s.parse().ok())
@@ -245,61 +224,44 @@ pub async fn get_posts(
         crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
     let post_filter = visibility.predicates().join(" ");
 
-    // Joins `post` so the count is filtered the same way as the page — and so
-    // deleted posts stop being counted at all, which they were: the page never
-    // showed them, so `total` promised rows that could not appear.
+    let sort = params.get("sort").map(String::as_str).unwrap_or("hot");
+    let order_clause = crate::post::order_clause_for(sort);
+
+    // A tag page is the listing with one more filter, not a second listing. The
+    // tag arrives as an EXISTS rather than a join so that the projection building
+    // each post stays the one `list_posts` uses — this endpoint used to select
+    // seven columns of its own, so a post on a tag page had no community, no
+    // author and no hashtags, and the client could not render a tag page with the
+    // card it renders everywhere else.
+    let tag_filter = "AND EXISTS (SELECT 1 FROM post_tag pt \
+         WHERE pt.post_id = p.id AND pt.tag_id = $1)";
+
+    // The count applies the same two filters as the page. It joins nothing now
+    // (the EXISTS carries the tag), and `deleted = FALSE` keeps it from promising
+    // rows the page never shows — which it did: the page skipped deleted posts by
+    // joining `post`, the count did not, so `total` was larger than the listing.
     let total: i64 = sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM post_tag pt JOIN post p ON p.id = pt.post_id \
-         WHERE pt.tag_id = $1 AND p.deleted = FALSE {}",
-        post_filter
+        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE {} {}",
+        tag_filter, post_filter
     ))
     .bind(tag_id)
     .fetch_one(&pool)
     .await?;
 
-    let posts = sqlx::query_as::<
-        _,
-        (
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-            i32,
-            i32,
-            chrono::DateTime<chrono::Utc>,
-        ),
-    >(&format!(
-        "SELECT p.id, p.title, p.url, p.body, p.score, p.reply_count, p.created_at \
-             FROM post p \
-             INNER JOIN post_tag pt ON p.id = pt.post_id \
-             WHERE pt.tag_id = $1 AND p.deleted = FALSE {} \
-             ORDER BY p.created_at DESC \
-             LIMIT $2 OFFSET $3",
-        post_filter
-    ))
-    .bind(tag_id)
-    .bind(per_page)
-    .bind(offset)
-    .fetch_all(&pool)
-    .await?;
+    let query_str = format!(
+        "{} WHERE p.deleted = FALSE {} {} ORDER BY {} LIMIT $2 OFFSET $3",
+        crate::post::POST_PROJECTION, tag_filter, post_filter, order_clause
+    );
 
-    let items = posts
-        .into_iter()
-        .map(
-            |(id, title, url, body, score, reply_count, created_at)| TagPostItem {
-                id,
-                title,
-                url,
-                body,
-                score,
-                reply_count,
-                created_at,
-            },
-        )
-        .collect();
+    let posts = sqlx::query_as::<_, PostResponse>(&query_str)
+        .bind(tag_id)
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await?;
 
-    Ok(Json(TagPostsResponse {
-        posts: items,
+    Ok(Json(PostListResponse {
+        posts,
         total,
         page,
         per_page,

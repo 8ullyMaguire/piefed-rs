@@ -169,6 +169,12 @@ pub struct Post {
     pub from_bot: bool,
     #[serde(rename = "type")]
     pub kind: String,
+    /// The post's hashtags. The backend has sent these since tags became a write
+    /// path; this struct simply had no field for them, and serde ignores what it
+    /// is not told about — so every tag was received and discarded at the last
+    /// step, which is why the client could not show one.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -198,6 +204,12 @@ pub struct Community {
     pub content_warning: Option<String>,
     #[serde(default)]
     pub posting_warnings: Vec<String>,
+    /// The hashtag a post in this community is composed with (upstream:
+    /// `form.tags.data = community.default_hashtag`). Server-provided, so the
+    /// compose box is pre-filled from the setting rather than from a client
+    /// constant that could disagree with it.
+    #[serde(default)]
+    pub default_hashtag: String,
     pub created_at: String,
     pub last_active: Option<String>,
     pub is_member: Option<bool>,
@@ -342,6 +354,20 @@ pub async fn communities(sort: &str, page: i64) -> Result<CommunityList, ApiErro
     .await
 }
 
+/// Communities matching a name fragment, searched on the server.
+///
+/// The compose form cannot offer the whole instance in a `<select>`: the list is
+/// paginated at 50, so on any instance with more than that, a community past the
+/// first page was simply not selectable — a user could not post into it at all.
+/// The endpoint has had a `search` parameter the whole time; nothing asked.
+pub async fn search_communities(query: &str) -> Result<CommunityList, ApiError> {
+    get_json(&format!(
+        "/api/communities?search={}&per_page=50",
+        urlencode(query.trim())
+    ))
+    .await
+}
+
 pub async fn community_by_name(name: &str) -> Result<Community, ApiError> {
     get_json(&format!("/api/communities/by-name/{name}")).await
 }
@@ -383,12 +409,30 @@ pub async fn create_community(
     .await
 }
 
+/// Turn a compose field into tag names the way the backend will store them.
+///
+/// Splitting on whitespace and commas, dropping the `#` a user is likely to type
+/// and dropping empties. Case is left alone — the server normalises, and a client
+/// that lowercased differently would be a second definition of a tag name.
+pub fn parse_tags(raw: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    for piece in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        let name = piece.trim().trim_start_matches('#').trim();
+        if name.is_empty() || seen.iter().any(|s: &String| s == name) {
+            continue;
+        }
+        seen.push(name.to_string());
+    }
+    seen
+}
+
 pub async fn create_post(
     community_id: i64,
     title: &str,
     body: &str,
     url: &str,
     nsfw: bool,
+    tags: &str,
 ) -> Result<Post, ApiError> {
     post_json(
         "/api/posts",
@@ -398,9 +442,59 @@ pub async fn create_post(
             "body": if body.trim().is_empty() { None } else { Some(body) },
             "url": if url.trim().is_empty() { None } else { Some(url) },
             "nsfw": nsfw,
+            // Omitted rather than sent empty when the box is blank: the backend
+            // reads an empty list as "no tags of my own", which is what makes the
+            // community's default_hashtag apply. Sending `[]` would be the same
+            // thing here, but omitting keeps the request honest about intent.
+            "tags": (!parse_tags(tags).is_empty()).then(|| parse_tags(tags)),
         }),
     )
     .await
+}
+
+/// `tag::TagResponse` — a tag and how many posts carry it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Tag {
+    pub name: String,
+    pub post_count: i64,
+}
+
+/// `tag::TagListResponse`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TagList {
+    pub tags: Vec<Tag>,
+    pub total: i64,
+}
+
+pub async fn fetch_tags() -> Result<TagList, ApiError> {
+    get_json("/api/tags?per_page=100").await
+}
+
+/// The posts carrying one tag. The backend returns the same shape as the feed's
+/// listing — a tag page is that listing with one more filter — so this parses
+/// into `PostList` and the same `PostCard` renders it.
+pub async fn fetch_tag_posts(name: &str, sort: &str) -> Result<PostList, ApiError> {
+    get_json(&format!(
+        "/api/tags/{}/posts?sort={sort}&per_page=25",
+        urlencode(name)
+    ))
+    .await
+}
+
+/// Percent-encode a path segment. Tag names come from a URL a user can type, and
+/// an unencoded one would produce a request for a different path — a 404 that
+/// reads like a missing tag.
+fn urlencode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 pub async fn create_comment(

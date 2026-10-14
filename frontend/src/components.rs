@@ -43,6 +43,7 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
                 </A>
                 <A href="/" attr:class=move || link_class("/")>"Feed"</A>
                 <A href="/communities" attr:class=move || link_class("/communities")>"Communities"</A>
+                <A href="/tags" attr:class=move || link_class("/tags")>"Tags"</A>
                 <A href="/about" attr:class=move || link_class("/about")>"About"</A>
 
                 <div class="ml-auto flex items-center gap-2">
@@ -231,6 +232,27 @@ pub fn VoteButtons(
     }
 }
 
+/// A post's hashtags, as links to the pages that list them.
+///
+/// One component for the card and the post page: two copies would be two chances
+/// to render a tag as text that cannot be clicked, which is a tag the reader can
+/// see and not use.
+#[component]
+pub fn TagStrip(tags: Vec<String>) -> impl IntoView {
+    view! {
+        <div class="mt-2 flex flex-wrap gap-2 text-xs">
+            {tags.into_iter().map(|tag| {
+                let href = format!("/tags/{}", tag);
+                view! {
+                    <A href=href attr:class="rounded bg-slate-800 px-2 py-0.5 text-slate-300 hover:bg-slate-700 hover:text-emerald-300">
+                        {format!("#{tag}")}
+                    </A>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
+
 #[component]
 pub fn PostCard(post: Post) -> impl IntoView {
     let href = format!("/post/{}", post.id);
@@ -287,6 +309,7 @@ pub fn PostCard(post: Post) -> impl IntoView {
                 {preview.map(|html| view! {
                     <div class="prose mt-1 line-clamp-3 overflow-hidden text-sm text-slate-400" inner_html=html></div>
                 })}
+                {(!post.tags.is_empty()).then(|| view! { <TagStrip tags=post.tags.clone() /> })}
                 <div class="mt-2 text-xs text-slate-500">
                     <A href=href attr:class="hover:text-slate-300">
                         {format!("{} comments", post.reply_count)}
