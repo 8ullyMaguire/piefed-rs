@@ -64,3 +64,42 @@ fn the_moderator_check_is_declared_once_and_carries_the_whole_rule() {
         "the moderator check no longer considers the community's owner: {decl}"
     );
 }
+
+#[test]
+fn no_surface_reimplements_the_moderator_rule_as_an_exact_role_match() {
+    // The first version of this check was wrong and I am recording why, because the
+    // wrong version is the more natural thing to write.
+    //
+    // It asserted that only comment.rs may mention `role >= 2`. But a moderator's role
+    // is >= 2 and a community's OWNER is stored as a member with role 3, so `role >= 2`
+    // covers owners -- several queries legitimately use it to LIST moderators, and a
+    // couple of helpers look the role up and compare it in Rust. Demanding their removal
+    // would have been a refactor of correct code.
+    //
+    // The defect that actually shipped was the opposite shape: an EXACT `role = 2`, which
+    // silently excludes the owner (role 3) and denies them powers they have everywhere
+    // else. That is the one thing worth policing by source scan, and it is precise enough
+    // to be checkable.
+    let offences: Vec<(String, usize)> = backend_src()
+        .into_iter()
+        .filter(|(name, _)| name != "comment.rs")
+        .flat_map(|(name, body)| {
+            body.lines()
+                .enumerate()
+                .filter(|(_, l)| {
+                    // `role = 2` as an equality test, not `role >= 2` and not an
+                    // assignment to a variable called role.
+                    l.contains("role = 2")
+                        && !l.contains(">=")
+                        && !l.contains("<=")
+                        && !l.contains("SET role = ")
+                })
+                .map(|(i, _)| (name.clone(), i + 1))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        offences.is_empty(),
+        "these lines match a moderator role EXACTLY, which excludes a community's owner (role 3): {offences:?}"
+    );
+}

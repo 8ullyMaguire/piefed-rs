@@ -1517,17 +1517,12 @@ async fn comment_remove(
     .await?
     .ok_or_else(|| AppError::NotFound("comment".into()))?;
     let community_id: Option<i64> = row.get("community_id");
-    let is_mod = if let Some(cid) = community_id {
-        sqlx::query(
-            "SELECT EXISTS (SELECT 1 FROM community_member WHERE user_id = $1 AND community_id = $2 AND role >= 2) AS ok",
-        )
-        .bind(auth.user_id)
-        .bind(cid)
-        .fetch_one(&pool)
-        .await?
-        .get::<bool, _>("ok")
-    } else {
-        false
+    // The crate's one moderator check, not a fourth inline copy of the rule.
+    // The copies omitted the community-owner branch, so the same user was a
+    // moderator on one screen and not on another.
+    let is_mod = match community_id {
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
+        None => false,
     };
     if !is_mod && !is_admin_user(&pool, auth.user_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
@@ -1603,17 +1598,12 @@ async fn comment_distinguish(
         .await?
         .ok_or_else(|| AppError::NotFound("comment".into()))?;
     let community_id: Option<i64> = row.get("community_id");
-    let is_mod = if let Some(cid) = community_id {
-        sqlx::query(
-            "SELECT EXISTS (SELECT 1 FROM community_member WHERE user_id = $1 AND community_id = $2 AND role >= 2) AS ok",
-        )
-        .bind(auth.user_id)
-        .bind(cid)
-        .fetch_one(&pool)
-        .await?
-        .get::<bool, _>("ok")
-    } else {
-        false
+    // The crate's one moderator check, not a fourth inline copy of the rule.
+    // The copies omitted the community-owner branch, so the same user was a
+    // moderator on one screen and not on another.
+    let is_mod = match community_id {
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
+        None => false,
     };
     if !is_mod && !is_admin_user(&pool, auth.user_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
@@ -1691,17 +1681,12 @@ async fn comment_lock(
         .await?
         .ok_or_else(|| AppError::NotFound("comment".into()))?;
     let community_id: Option<i64> = row.get("community_id");
-    let is_mod = if let Some(cid) = community_id {
-        sqlx::query(
-            "SELECT EXISTS (SELECT 1 FROM community_member WHERE user_id = $1 AND community_id = $2 AND role >= 2) AS ok",
-        )
-        .bind(auth.user_id)
-        .bind(cid)
-        .fetch_one(&pool)
-        .await?
-        .get::<bool, _>("ok")
-    } else {
-        false
+    // The crate's one moderator check, not a fourth inline copy of the rule.
+    // The copies omitted the community-owner branch, so the same user was a
+    // moderator on one screen and not on another.
+    let is_mod = match community_id {
+        Some(cid) => crate::comment::is_community_mod(&pool, auth.user_id, cid).await?,
+        None => false,
     };
     if !is_mod && !is_admin_user(&pool, auth.user_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
