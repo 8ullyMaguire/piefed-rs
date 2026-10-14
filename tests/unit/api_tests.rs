@@ -47,7 +47,11 @@ async fn index_html() -> String {
 fn asset_path(html: &str, suffix: &str) -> String {
     for quote in ['"', '\''] {
         for part in html.split(quote).skip(1).step_by(2) {
-            if part.starts_with('/') && part.ends_with(suffix) {
+            // The URL carries the build stamp (`?v=…`), so match the *path*
+            // half and return the whole thing — the stamped URL is the one that
+            // is fetched, and therefore the one whose caching matters.
+            let path = part.split('?').next().unwrap_or(part);
+            if path.starts_with('/') && path.ends_with(suffix) {
                 return part.to_string();
             }
         }
@@ -122,6 +126,104 @@ async fn test_frontend_css_accessible() {
     );
 }
 
+/// One URL, two audiences.
+///
+/// `/c/{name}` is a community actor for the fediverse and a page for a person.
+/// Before this, a browser asking for `/c/general` got the API's raw 404 JSON as
+/// the whole document (`{"error":"Not found: Community 'general' not found"}`) —
+/// a JSON body where the SPA should have been, so there was no page to show the
+/// message in.
+#[tokio::test]
+async fn test_community_url_serves_html_to_browsers_and_activitypub_to_clients() {
+    let client = reqwest::Client::new();
+
+    let page = client
+        .get(format!("{}/c/general", base_url()))
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(page.status(), 200, "a browser navigation must not 404 the route");
+    let content_type = page
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("text/html"),
+        "a browser navigation to /c/general must get the shell, not {content_type}"
+    );
+    let body = page.text().await.unwrap();
+    assert!(
+        body.contains("id=\"root\""),
+        "the shell should be the SPA mount point:\n{body}"
+    );
+
+    let ap = client
+        .get(format!("{}/c/general", base_url()))
+        .header("Accept", "application/activity+json")
+        .send()
+        .await
+        .expect("Failed to send request");
+    let body = ap.text().await.unwrap();
+    assert!(
+        !body.contains("id=\"root\""),
+        "an ActivityPub client must never be handed the SPA shell:\n{body}"
+    );
+}
+
+/// A deploy that the browser cannot see is a deploy that looks like it failed.
+///
+/// These assets have stable names, so the only thing that distinguishes one build
+/// from the next is the `?v=` stamp the shell carries. Three ways it goes wrong,
+/// all of them silent: the shell is served without a stamp (a literal
+/// `__BUILD__`), a stamp is present but the *asset URLs* lack it, or the URL is
+/// stamped while the server still lets the edge cache the bare path.
+#[tokio::test]
+async fn test_frontend_assets_are_versioned_by_build() {
+    let html = index_html().await;
+    assert!(
+        !html.contains("__BUILD__"),
+        "the shell was served without a build stamp — an edge cache can then keep \
+         serving the previous build for hours:\n{html}"
+    );
+    for suffix in [".js", ".wasm", ".css"] {
+        let url = asset_path(&html, suffix);
+        assert!(
+            url.contains("?v="),
+            "{url} carries no build stamp, so a deploy is invisible until the cache expires"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_frontend_versioned_assets_are_immutable_and_bare_ones_revalidate() {
+    let html = index_html().await;
+    let stamped = asset_path(&html, ".js");
+    let resp = reqwest::Client::new()
+        .get(format!("{}{}", base_url(), stamped))
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(
+        resp.headers().get("cache-control").map(|v| v.to_str().unwrap()),
+        Some("public, max-age=31536000, immutable"),
+        "a stamped asset URL should be cacheable forever"
+    );
+
+    let resp = reqwest::Client::new()
+        .get(format!("{}/pkg/pyfedi.js", base_url()))
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(
+        resp.headers().get("cache-control").map(|v| v.to_str().unwrap()),
+        Some("no-cache"),
+        "the bare URL must revalidate: the edge caches .js by extension and would \
+         otherwise serve the previous build"
+    );
+}
+
 /// A wasm-bindgen `--target web` module **exports** its initialiser and never
 /// calls it: `export { initSync, __wbg_init as default }`. A shell that only
 /// does `<script type="module" src="/pkg/pyfedi.js">` loads the glue, instantiates
@@ -136,9 +238,13 @@ async fn test_frontend_shell_starts_the_app() {
         html.contains("import init"),
         "the shell must import the wasm initialiser:\n{html}"
     );
+    // `await init(...)`, not `await init()`: the shell passes the stamped wasm URL
+    // so the 3.9 MB binary is cacheable, and pinning the empty argument list made
+    // a correct shell fail. Assert the call and the await, not the signature.
     assert!(
-        html.contains("await init()"),
-        "the shell must await the initialiser, or the app never mounts:\n{html}"
+        html.contains("await init(") && html.contains(r#"init("/pkg/pyfedi_bg.wasm"#),
+        "the shell must await the initialiser (and pass the wasm URL in), \
+         or the app never mounts:\n{html}"
     );
     assert!(
         !html.contains(r#"<script type="module" src="/pkg/pyfedi.js">"#),

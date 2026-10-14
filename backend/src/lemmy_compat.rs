@@ -79,35 +79,50 @@ struct SettingsRow {
 
 /// Counts used by both the Mastodon and Lemmy endpoints
 /// (pyfedi users_total / local_posts / local_comments / active_*).
+///
+/// "Local" means `ap_id IS NULL`, which is what the rest of the backend uses
+/// (`activitypub.rs` resolves local users and communities that way) and what the
+/// write paths actually produce.
+///
+/// These queries used to be written against `instance_id = 1`, which *no* write
+/// path sets — every local post, comment and community has `instance_id` NULL —
+/// so on the deployed instance the feed showed three posts above a header
+/// reading "0 posts · 0 comments · 0 communities · 0 users". The user count also
+/// required `verified = TRUE`, and registration never sets it (verification is
+/// opt-in, and off on an open instance), so a running instance reported zero
+/// users while `admin.rs`, `/api/alpha/site` and nodeinfo each counted the same
+/// person as one.
+///
+/// A count query is a claim about the data; if it is written against a column
+/// nobody writes, it is a claim that can never be true.
 async fn instance_stats(pool: &PgPool) -> AppResult<(i64, i64, i64, i64, i64, i64, i64, i64)> {
     let users: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*) FROM "user"
-           WHERE ap_id IS NULL AND verified = TRUE AND banned = FALSE AND deleted = FALSE"#,
+           WHERE ap_id IS NULL AND banned = FALSE AND deleted = FALSE"#,
     )
     .fetch_one(pool)
     .await?;
 
-    let local_posts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post WHERE instance_id = 1 AND deleted = FALSE",
-    )
-    .fetch_one(pool)
-    .await?;
+    let local_posts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM post WHERE ap_id IS NULL AND deleted = FALSE")
+            .fetch_one(pool)
+            .await?;
 
     let local_comments: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post_reply WHERE instance_id = 1 AND deleted = FALSE",
+        "SELECT COUNT(*) FROM post_reply WHERE ap_id IS NULL AND deleted = FALSE",
     )
     .fetch_one(pool)
     .await?;
 
     let local_communities: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM community WHERE instance_id = 1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM community WHERE ap_id IS NULL AND banned = FALSE")
             .fetch_one(pool)
             .await?;
 
     let active_day: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*) FROM "user"
            WHERE last_seen >= CURRENT_DATE - INTERVAL '1 day'
-             AND ap_id IS NULL AND verified = TRUE AND banned = FALSE AND deleted = FALSE"#,
+             AND ap_id IS NULL AND banned = FALSE AND deleted = FALSE"#,
     )
     .fetch_one(pool)
     .await?;
@@ -115,7 +130,7 @@ async fn instance_stats(pool: &PgPool) -> AppResult<(i64, i64, i64, i64, i64, i6
     let active_week: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*) FROM "user"
            WHERE last_seen >= CURRENT_DATE - INTERVAL '1 week'
-             AND ap_id IS NULL AND verified = TRUE AND banned = FALSE AND deleted = FALSE"#,
+             AND ap_id IS NULL AND banned = FALSE AND deleted = FALSE"#,
     )
     .fetch_one(pool)
     .await?;
@@ -123,7 +138,7 @@ async fn instance_stats(pool: &PgPool) -> AppResult<(i64, i64, i64, i64, i64, i6
     let active_month: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*) FROM "user"
            WHERE last_seen >= CURRENT_DATE - INTERVAL '1 month'
-             AND ap_id IS NULL AND verified = TRUE AND banned = FALSE AND deleted = FALSE"#,
+             AND ap_id IS NULL AND banned = FALSE AND deleted = FALSE"#,
     )
     .fetch_one(pool)
     .await?;
@@ -131,7 +146,7 @@ async fn instance_stats(pool: &PgPool) -> AppResult<(i64, i64, i64, i64, i64, i6
     let active_half_year: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*) FROM "user"
            WHERE last_seen >= CURRENT_DATE - INTERVAL '6 months'
-             AND ap_id IS NULL AND verified = TRUE AND banned = FALSE AND deleted = FALSE"#,
+             AND ap_id IS NULL AND banned = FALSE AND deleted = FALSE"#,
     )
     .fetch_one(pool)
     .await?;

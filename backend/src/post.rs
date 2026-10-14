@@ -365,7 +365,12 @@ async fn fetch_post(pool: &PgPool, post_id: i64) -> AppResult<PostResponse> {
             p.score,
             p.up_votes,
             p.down_votes,
-            p.reply_count,
+            -- Counted, not read. `post.reply_count` is a stored column that no
+            -- write path maintains: the deployed UI showed "0 comments" above a
+            -- thread with two, because the number came from a column the comment
+            -- endpoint never touched. The replies themselves are the truth.
+            (SELECT COUNT(*) FROM post_reply pr
+              WHERE pr.post_id = p.id AND pr.deleted = FALSE)::int AS reply_count,
             p.comments_enabled,
             p.nsfw,
             p.nsfl,
@@ -469,7 +474,12 @@ pub async fn list_posts(
             p.score,
             p.up_votes,
             p.down_votes,
-            p.reply_count,
+            -- Counted, not read. `post.reply_count` is a stored column that no
+            -- write path maintains: the deployed UI showed "0 comments" above a
+            -- thread with two, because the number came from a column the comment
+            -- endpoint never touched. The replies themselves are the truth.
+            (SELECT COUNT(*) FROM post_reply pr
+              WHERE pr.post_id = p.id AND pr.deleted = FALSE)::int AS reply_count,
             p.comments_enabled,
             p.nsfw,
             p.nsfl,

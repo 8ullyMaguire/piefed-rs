@@ -206,7 +206,12 @@ async fn fetch_community_by_id(pool: &PgPool, id: i64) -> AppResult<CommunityRow
     sqlx::query_as::<_, CommunityRow>(
         r#"
         SELECT id, name, title, description, icon_id, image_id, user_id,
-               subscriptions_count, post_count, nsfw, nsfl, rules,
+               -- Counted, not read: neither stored column is maintained by any write
+               -- path, so the numbers come from the rows they claim to describe.
+               (SELECT COUNT(*) FROM community_member cm
+                 WHERE cm.community_id = community.id)::int AS subscriptions_count,
+               (SELECT COUNT(*) FROM post p
+                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
                content_warning, posting_warning, posting_warning_override,
                default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,
@@ -226,7 +231,12 @@ async fn fetch_community_by_name(pool: &PgPool, name: &str) -> AppResult<Communi
     sqlx::query_as::<_, CommunityRow>(
         r#"
         SELECT id, name, title, description, icon_id, image_id, user_id,
-               subscriptions_count, post_count, nsfw, nsfl, rules,
+               -- Counted, not read: neither stored column is maintained by any write
+               -- path, so the numbers come from the rows they claim to describe.
+               (SELECT COUNT(*) FROM community_member cm
+                 WHERE cm.community_id = community.id)::int AS subscriptions_count,
+               (SELECT COUNT(*) FROM post p
+                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
                content_warning, posting_warning, posting_warning_override,
                default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,
@@ -474,7 +484,12 @@ pub async fn list(
         format!(
             r#"
             SELECT id, name, title, description, icon_id, image_id, user_id,
-                   subscriptions_count, post_count, nsfw, nsfl, rules,
+                   -- Counted, not read: neither stored column is maintained by any write
+                   -- path, so the numbers come from the rows they claim to describe.
+                   (SELECT COUNT(*) FROM community_member cm
+                     WHERE cm.community_id = community.id)::int AS subscriptions_count,
+                   (SELECT COUNT(*) FROM post p
+                     WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
                    content_warning, posting_warning, posting_warning_override,
                    default_hashtag, theme, local_only, private, encrypted,
                    restricted_to_mods, new_mods_wanted, searchable,
@@ -489,7 +504,12 @@ pub async fn list(
         format!(
             r#"
             SELECT id, name, title, description, icon_id, image_id, user_id,
-                   subscriptions_count, post_count, nsfw, nsfl, rules,
+                   -- Counted, not read: neither stored column is maintained by any write
+                   -- path, so the numbers come from the rows they claim to describe.
+                   (SELECT COUNT(*) FROM community_member cm
+                     WHERE cm.community_id = community.id)::int AS subscriptions_count,
+                   (SELECT COUNT(*) FROM post p
+                     WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
                    content_warning, posting_warning, posting_warning_override,
                    default_hashtag, theme, local_only, private, encrypted,
                    restricted_to_mods, new_mods_wanted, searchable,
@@ -585,7 +605,12 @@ pub async fn create(
         INSERT INTO community (name, title, description, nsfw, topic_id, user_id, created_at, last_active)
         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
         RETURNING id, name, title, description, icon_id, image_id, user_id,
-                  subscriptions_count, post_count, nsfw, nsfl, rules,
+                  -- Counted, not read: neither stored column is maintained by any write
+                  -- path, so the numbers come from the rows they claim to describe.
+                  (SELECT COUNT(*) FROM community_member cm
+                    WHERE cm.community_id = community.id)::int AS subscriptions_count,
+                  (SELECT COUNT(*) FROM post p
+                    WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
                   content_warning, posting_warning, posting_warning_override,
                   default_hashtag, theme, local_only, private, encrypted,
                   restricted_to_mods, new_mods_wanted, searchable,
@@ -668,7 +693,12 @@ pub async fn edit(
             last_active    = NOW()
         WHERE id = $1
         RETURNING id, name, title, description, icon_id, image_id, user_id,
-                  subscriptions_count, post_count, nsfw, nsfl, rules,
+                  -- Counted, not read: neither stored column is maintained by any write
+                  -- path, so the numbers come from the rows they claim to describe.
+                  (SELECT COUNT(*) FROM community_member cm
+                    WHERE cm.community_id = community.id)::int AS subscriptions_count,
+                  (SELECT COUNT(*) FROM post p
+                    WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
                   content_warning, posting_warning, posting_warning_override,
                   default_hashtag, theme, local_only, private, encrypted,
                   restricted_to_mods, new_mods_wanted, searchable,
@@ -711,14 +741,18 @@ pub async fn delete_community(
 ) -> AppResult<Json<SuccessResponse>> {
     require_owner(&pool, auth_user.user_id, id).await?;
 
-    // Check if community has posts — soft delete if so
-    let post_count = sqlx::query_scalar::<_, i32>(
-        r#"SELECT post_count FROM community WHERE id = $1"#,
+    // Check if community has posts — soft delete if so.
+    //
+    // This asked the *stored* `post_count`, which nothing maintains and so was
+    // always 0: a community with posts took the hard-delete branch and lost
+    // them. A stale counter stops being a display bug the moment a destructive
+    // branch reads it.
+    let post_count = sqlx::query_scalar::<_, i64>(
+        r#"SELECT COUNT(*) FROM post WHERE community_id = $1 AND deleted = FALSE"#,
     )
     .bind(id)
-    .fetch_optional(&pool)
-    .await?
-    .unwrap_or(0);
+    .fetch_one(&pool)
+    .await?;
 
     if post_count > 0 {
         // Soft delete: mark as banned/deleted, keep data for archival
@@ -761,7 +795,12 @@ pub async fn join(
     let community = sqlx::query_as::<_, CommunityRow>(
         r#"
         SELECT id, name, title, description, icon_id, image_id, user_id,
-               subscriptions_count, post_count, nsfw, nsfl, rules,
+               -- Counted, not read: neither stored column is maintained by any write
+               -- path, so the numbers come from the rows they claim to describe.
+               (SELECT COUNT(*) FROM community_member cm
+                 WHERE cm.community_id = community.id)::int AS subscriptions_count,
+               (SELECT COUNT(*) FROM post p
+                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
                content_warning, posting_warning, posting_warning_override,
                default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,

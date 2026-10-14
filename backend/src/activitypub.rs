@@ -1676,8 +1676,11 @@ pub async fn nodeinfo_discovery() -> impl IntoResponse {
 }
 
 async fn nodeinfo_counts(pool: &PgPool) -> AppResult<(i64, i64, i64, i64)> {
+    // One definition of "this instance's users", shared with `/api/v3/site` and
+    // `/api/alpha/site`: local (no `ap_id`), not banned, not deleted.
     let user_count: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "user" WHERE deleted = FALSE AND banned = FALSE"#,
+        r#"SELECT COUNT(*) FROM "user"
+           WHERE ap_id IS NULL AND banned = FALSE AND deleted = FALSE"#,
     )
     .fetch_one(pool)
     .await?;

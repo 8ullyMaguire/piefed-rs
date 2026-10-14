@@ -332,6 +332,9 @@ async fn main() {
             },
         ))
         .with_state(pool.clone())
+        // Same URL, two audiences: a browser gets the SPA shell for the paths
+        // that ActivityPub also owns, the fediverse gets the actor.
+        .layer(axum::middleware::from_fn(negotiate_html))
         .layer(CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(Any)
@@ -403,6 +406,49 @@ async fn main() {
     axum::serve(listener, app.into_make_service()).await.unwrap();
 }
 
+/// A browser and a fediverse client can ask for the same URL and expect
+/// different things — real PieFed answers HTML to one and ActivityPub JSON to
+/// the other, and this instance has to do the same because `/c/{name}` is both a
+/// page and a community actor.
+///
+/// Without this, `/c/general` in a browser rendered
+/// `{"error":"Not found: Community 'general' not found"}` as the entire
+/// document: the API's raw error, served where a page should be.
+///
+/// Only the exact paths the SPA owns are negotiated. Sub-resources
+/// (`/c/x/outbox`, `/c/x/followers`, `/u/x/inbox`) stay ActivityPub whoever
+/// asks, and only a browser — one that explicitly accepts `text/html` — is
+/// redirected: an AP client sends `application/activity+json`, and a `fetch`
+/// from the SPA itself sends `*/*`.
+async fn negotiate_html(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let wants_html = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.contains("text/html"))
+        .unwrap_or(false);
+
+    // `/c/{name}` exactly: two slashes, nothing after the name.
+    let path = req.uri().path();
+    let is_spa_page = path.starts_with("/c/") && path.matches('/').count() == 2;
+
+    if wants_html && is_spa_page && req.method() == axum::http::Method::GET {
+        // The SPA reads `location.pathname` itself, so the shell is all the
+        // server owes it — and it must be the uncompiled-settings path: a
+        // cacheable index.html would pin the browser to the previous build.
+        return serve_frontend(axum::http::Uri::from_static("/"))
+            .await
+            .into_response();
+    }
+
+    next.run(req).await
+}
+
 /// Serve the built frontend (Leptos CSR output) from `frontend/dist`,
 /// falling back to `index.html` for client-side routes.
 async fn serve_frontend(uri: axum::http::Uri) -> axum::response::Response {
@@ -411,23 +457,51 @@ async fn serve_frontend(uri: axum::http::Uri) -> axum::response::Response {
     let dist = std::path::Path::new("frontend/dist");
     let path = uri.path().trim_start_matches('/');
 
+    // The shell writes `/pkg/pyfedi.js?v=<build>`; a request carrying that stamp
+    // is asking for a specific build and may be cached forever. Anything else is
+    // a bare URL whose bytes change under a stable name, so it must revalidate.
+    let versioned = uri
+        .query()
+        .map(|q| q.split('&').any(|pair| pair.starts_with("v=")))
+        .unwrap_or(false);
+
     if path.is_empty() {
-        // Root -> index.html
-        return serve_file(dist.join("index.html")).await.into_response();
+        // Root -> index.html. Never cacheable: it is the pointer to the hashed
+        // asset URLs, and a cached copy pins a browser to the previous build.
+        return serve_file(dist.join("index.html"), false)
+            .await
+            .into_response();
     }
 
     let file = dist.join(path);
     if file.is_file() {
-        return serve_file(file).await.into_response();
+        return serve_file(file, versioned).await.into_response();
     }
 
     // SPA fallback: any unknown path serves index.html
-    serve_file(dist.join("index.html")).await.into_response()
+    serve_file(dist.join("index.html"), false)
+        .await
+        .into_response()
 }
 
-async fn serve_file(path: std::path::PathBuf) -> axum::response::Response {
+/// `versioned` means the request named a build (`?v=...`), so these exact bytes
+/// will never change under that URL.
+///
+/// The assets have **stable names** — `pyfedi.js`, not `pyfedi.<hash>.js` — and
+/// with no `Cache-Control` at all, Cloudflare's edge default by extension kept
+/// the previous build for **four hours**: after shipping a new stylesheet, the
+/// origin had 21 KB and the public URL served 6.7 KB with
+/// `cf-cache-status: HIT, age: 2134`. A deploy that nobody can see is a deploy
+/// that looks like it failed, so the policy is explicit now.
+async fn serve_file(path: std::path::PathBuf, versioned: bool) -> axum::response::Response {
     use axum::response::IntoResponse;
     use axum::http::{header, StatusCode};
+
+    let cache_control = if versioned {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
 
     // Read bytes, not a String: the type map below has always known about
     // .wasm, but `read_to_string` fails on any file that is not valid UTF-8 —
@@ -444,7 +518,10 @@ async fn serve_file(path: std::path::PathBuf) -> axum::response::Response {
         };
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, content_type)],
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, cache_control),
+            ],
             body,
         )
             .into_response();
@@ -524,6 +601,38 @@ mod tests {
         std::env::remove_var("BIND_ADDR");
     }
 
+    /// A deploy must be **visible**.
+    ///
+    /// The assets have stable names, and with no `Cache-Control` at all the edge
+    /// cached by extension for four hours — so shipping a new stylesheet left the
+    /// public URL serving the previous one (`cf-cache-status: HIT, age: 2134`)
+    /// while the origin had the new bytes. The stamp in the URL is what makes
+    /// "deployed" and "visible" the same event, so the policy has to follow it:
+    /// a stamped URL is immutable, a bare one revalidates.
+    #[tokio::test]
+    async fn serve_file_cache_policy_follows_the_build_stamp() {
+        use axum::http::header;
+
+        let dir = std::env::temp_dir().join(format!("piefed-cache-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let js = dir.join("pyfedi.js");
+        tokio::fs::write(&js, b"export default 1;").await.unwrap();
+
+        let stamped = serve_file(js.clone(), true).await;
+        assert_eq!(
+            stamped.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable",
+            "a URL naming one build can never change under that name"
+        );
+
+        let bare = serve_file(js, false).await;
+        assert_eq!(
+            bare.headers()[header::CACHE_CONTROL],
+            "no-cache",
+            "a bare asset URL changes under a stable name, so it must revalidate"
+        );
+    }
+
     /// The deployed SPA cannot start without its wasm. A .wasm file is not valid
     /// UTF-8, which is why reading it as a String answered 404 for a file that
     /// was sitting right there — and why the content-type arm for .wasm below
@@ -539,7 +648,7 @@ mod tests {
         tokio::fs::write(&wasm, [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x80, 0xff])
             .await
             .unwrap();
-        let resp = serve_file(wasm).await;
+        let resp = serve_file(wasm, false).await;
         assert_eq!(
             resp.status(),
             200,
@@ -553,12 +662,12 @@ mod tests {
         let js = dir.join("app.js");
         tokio::fs::write(&js, b"export default 1;").await.unwrap();
         assert_eq!(
-            serve_file(js).await.headers()[axum::http::header::CONTENT_TYPE],
+            serve_file(js, false).await.headers()[axum::http::header::CONTENT_TYPE],
             "application/javascript"
         );
 
         assert_eq!(
-            serve_file(dir.join("missing.wasm")).await.status(),
+            serve_file(dir.join("missing.wasm"), false).await.status(),
             404,
             "and a file that is genuinely absent is still a 404"
         );

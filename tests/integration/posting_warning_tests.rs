@@ -358,12 +358,21 @@ async fn posting_warnings_reach_the_poster_in_pyfedi_order() {
     // local site's warning — otherwise every remote community would appear to
     // carry a local policy that has nothing to do with it.
     let remote_domain = "example.org";
+    // Create the remote instance if it is not there. This used to be read with
+    // `fetch_one(..).expect("must exist")`, which passed on a database that an
+    // earlier run had left the row in and failed on a fresh one — a fixture
+    // depending on accumulated state, not on the code under test.
+    sqlx::query("INSERT INTO instance (domain) VALUES ($1) ON CONFLICT (domain) DO NOTHING")
+        .bind(remote_domain)
+        .execute(&pool)
+        .await
+        .expect("creating the remote instance row must work");
     let remote_original: String =
         sqlx::query_scalar("SELECT posting_warning FROM instance WHERE domain = $1")
             .bind(remote_domain)
             .fetch_one(&pool)
             .await
-            .expect("the example.org instance row must exist");
+            .expect("the example.org instance row must exist after creating it");
     set_instance_warning(&pool, remote_domain, "").await;
 
     sqlx::query("UPDATE community SET instance_id = (SELECT id FROM instance WHERE domain = $1) WHERE id = $2")

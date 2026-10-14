@@ -74,7 +74,19 @@ fn site_version() -> String {
 }
 
 fn ap_domain() -> String {
-    std::env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string())
+    ap_domain_from(std::env::var("DOMAIN").ok())
+}
+
+/// The default lives in a pure function so it can be asserted.
+///
+/// `test_ap_domain_default` used to call `ap_domain()` and require "localhost":
+/// it passed on a developer machine and failed on the deployment host, where
+/// `DOMAIN` is set. A test whose result depends on the ambient environment
+/// cannot tell you whether the code is right.
+fn ap_domain_from(configured: Option<String>) -> String {
+    configured
+        .filter(|domain| !domain.trim().is_empty())
+        .unwrap_or_else(|| "localhost".to_string())
 }
 
 fn ap_base() -> String {
@@ -267,9 +279,17 @@ async fn get_site(State(pool): State<PgPool>, _auth: OptionalAuthUser) -> AppRes
     let registration_mode: String = settings.get::<Option<String>, _>("registration_mode").unwrap_or_else(|| "open".to_string());
     let icon: Option<i64> = settings.get("icon_id");
     let sidebar: Option<String> = settings.get("site_css");
-    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM \"user\" WHERE deleted = FALSE")
-        .fetch_one(&pool)
-        .await?;
+    // Local users only. Counting every row made this instance report five users
+    // while its own header reported three: the difference was federated actors
+    // (`ap_id` set) that a test run had created here. A remote account is not one
+    // of this instance's users, and `/api/v3/site`, nodeinfo and the admin list
+    // all agree on that.
+    let user_count: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM "user"
+           WHERE ap_id IS NULL AND banned = FALSE AND deleted = FALSE"#,
+    )
+    .fetch_one(&pool)
+    .await?;
 
     let admins: Vec<Value> = sqlx::query(
         r#"
@@ -1803,6 +1823,17 @@ mod tests {
 
     #[test]
     fn test_ap_domain_default() {
-        assert_eq!(ap_domain(), "localhost");
+        assert_eq!(ap_domain_from(None), "localhost");
+        assert_eq!(
+            ap_domain_from(Some(String::new())),
+            "localhost",
+            "an empty DOMAIN is an unset DOMAIN"
+        );
+        assert_eq!(ap_domain_from(Some("localhost".into())), "localhost");
+        assert_eq!(
+            ap_domain_from(Some("piefed.example".into())),
+            "piefed.example",
+            "a configured domain is used as given"
+        );
     }
 }
