@@ -5,3 +5,6 @@ node_modules
 *.swo
 *~
 .env
+
+# Leptos build output (wasm-bindgen + Tailwind); rebuilt by deploy-piefed.sh
+frontend/dist/pkg/

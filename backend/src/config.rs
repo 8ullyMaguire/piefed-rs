@@ -20,6 +20,10 @@ pub struct Config {
     pub domain: String,
     /// Server listen port
     pub port: u16,
+    /// Explicit public URL, for an instance served behind a proxy on a
+    /// different port than it listens on (e.g. "https://piefed.example.com").
+    /// `None` when unset, in which case the URL is derived from DOMAIN/PORT.
+    pub public_url: Option<String>,
     /// Directory for uploaded files
     pub upload_dir: PathBuf,
 }
@@ -56,6 +60,14 @@ impl Config {
             .parse()
             .context("PORT must be a valid u16")?;
 
+        // A proxied instance listens on one port and is reached on another, so
+        // the port it happens to bind must not decide the URLs it publishes.
+        // Trailing slashes are stripped so callers can write either form.
+        let public_url = env::var("PUBLIC_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty());
+
         let upload_dir = env::var("UPLOAD_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("uploads"));
@@ -66,12 +78,21 @@ impl Config {
             jwt_secret,
             domain,
             port,
+            public_url,
             upload_dir,
         })
     }
 
     /// Build the base URL for this instance (e.g. "https://piefed.example.com").
+    ///
+    /// `PUBLIC_URL` wins when it is set. Otherwise the URL is derived from
+    /// `DOMAIN` and `PORT`, which is only correct when the port the process
+    /// listens on is also the port the world reaches it on — behind nginx it is
+    /// not, and the derived form would publish `https://host:8021/...`.
     pub fn base_url(&self) -> String {
+        if let Some(public_url) = &self.public_url {
+            return public_url.clone();
+        }
         if self.port == 80 || self.port == 443 {
             format!("https://{}", self.domain)
         } else {
@@ -216,6 +237,7 @@ mod tests {
             jwt_secret: String::new(),
             domain: "example.com".to_string(),
             port: 8006,
+            public_url: None,
             upload_dir: PathBuf::from("/tmp"),
         };
         assert_eq!(cfg.base_url(), "https://example.com:8006");
@@ -229,6 +251,7 @@ mod tests {
             jwt_secret: String::new(),
             domain: "example.com".to_string(),
             port: 80,
+            public_url: None,
             upload_dir: PathBuf::from("/tmp"),
         };
         assert_eq!(cfg.base_url(), "https://example.com");
@@ -242,8 +265,55 @@ mod tests {
             jwt_secret: String::new(),
             domain: String::new(),
             port: 0,
+            public_url: None,
             upload_dir: PathBuf::from("/data/uploads"),
         };
         assert_eq!(cfg.video_dir(), PathBuf::from("/data/uploads/videos"));
+    }
+
+    /// The deployment case: the app listens on 8021 and nginx serves 8020, so
+    /// the derived URL would be wrong twice over (wrong port, and a port at all).
+    #[test]
+    fn test_public_url_wins_over_the_derived_one() {
+        let cfg = Config {
+            database_url: String::new(),
+            redis_url: None,
+            jwt_secret: String::new(),
+            domain: "piefed.polarisocial.xyz".to_string(),
+            port: 8021,
+            public_url: Some("https://piefed.polarisocial.xyz".to_string()),
+            upload_dir: PathBuf::from("/tmp"),
+        };
+        assert_eq!(cfg.base_url(), "https://piefed.polarisocial.xyz");
+        assert!(
+            !cfg.base_url().contains("8021"),
+            "the port the process binds must never appear in a URL it publishes"
+        );
+    }
+
+    #[test]
+    fn test_public_url_is_read_from_the_environment_and_normalised() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        // Two guards, two names: shadowing one with the other would drop the
+        // first here, restoring DATABASE_URL/JWT_SECRET mid-test and making the
+        // second `from_env()` fail for a reason that has nothing to do with
+        // PUBLIC_URL.
+        let _guard = EnvGuard::set(&[
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("JWT_SECRET", "a-real-secret"),
+            ("PUBLIC_URL", "  https://piefed.polarisocial.xyz/  "),
+        ]);
+        assert_eq!(
+            Config::from_env().unwrap().base_url(),
+            "https://piefed.polarisocial.xyz",
+            "surrounding whitespace and a trailing slash must not survive into \
+             every published URL"
+        );
+
+        let _guard_cleared = EnvGuard::set(&[("PUBLIC_URL", "")]);
+        assert!(
+            Config::from_env().unwrap().public_url.is_none(),
+            "an empty PUBLIC_URL means unset, not a base URL of \"\""
+        );
     }
 }

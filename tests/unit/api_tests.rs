@@ -25,47 +25,96 @@ async fn test_health_endpoint() {
     assert_eq!(body["version"], "1.7.0");
 }
 
-#[tokio::test]
-async fn test_frontend_serves_index_html() {
-    let client = reqwest::Client::new();
-    let resp = client
+/// Fetch the served SPA shell.
+async fn index_html() -> String {
+    let resp = reqwest::Client::new()
         .get(&format!("{}/", base_url()))
         .send()
         .await
         .expect("Failed to send request");
-    
     assert_eq!(resp.status(), 200);
-    let content_type = resp.headers().get("content-type").unwrap().to_str().unwrap();
-    assert!(content_type.contains("text/html"), "Expected HTML content type");
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("PieFed-RS"), "Expected PieFed-RS in response");
-    assert!(body.contains("<!DOCTYPE html>"), "Expected HTML document");
+    resp.text().await.unwrap()
+}
+
+/// The URL the shell points at for the asset ending in `suffix`.
+///
+/// Read out of the served HTML rather than hardcoded, so renaming the asset in
+/// index.html fails here instead of silently making this test fetch whatever
+/// path it was written with years ago.
+fn asset_path(html: &str, suffix: &str) -> String {
+    let end = html
+        .find(suffix)
+        .unwrap_or_else(|| panic!("no {suffix} reference in the served HTML:\n{html}"));
+    let start = html[..end]
+        .rfind(['"', '\''])
+        .map(|i| i + 1)
+        .expect("asset reference should be a quoted attribute");
+    html[start..end + suffix.len()].to_string()
+}
+
+async fn asset(suffix: &str) -> (String, reqwest::StatusCode, String, Vec<u8>) {
+    let html = index_html().await;
+    let path = asset_path(&html, suffix);
+    let resp = reqwest::Client::new()
+        .get(format!("{}{}", base_url(), path))
+        .send()
+        .await
+        .expect("Failed to send request");
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = resp.bytes().await.unwrap().to_vec();
+    (path, status, content_type, body)
 }
 
 #[tokio::test]
+async fn test_frontend_serves_index_html() {
+    let html = index_html().await;
+    assert!(html.contains("PieFed-RS"), "Expected PieFed-RS in response");
+    assert!(html.contains("<!DOCTYPE html>"), "Expected HTML document");
+}
+
+/// These three used to fetch `/` and assert that the *HTML text* mentioned
+/// ".wasm" / ".js". They passed for the entire time every request for the wasm
+/// was answered 404, and they pass against a frontend/dist with no built assets
+/// at all — a reference in the shell is not the asset. They now fetch the URL
+/// the shell points at, which is what the browser does.
+#[tokio::test]
 async fn test_frontend_wasm_accessible() {
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&format!("{}/", base_url()))
-        .send()
-        .await
-        .expect("Failed to send request");
-    
-    let body = resp.text().await.unwrap();
-    // Extract the WASM file path from the HTML
-    assert!(body.contains("_bg.wasm") || body.contains(".wasm"), "Expected WASM reference in HTML");
+    let (path, status, content_type, body) = asset(".wasm").await;
+    assert_eq!(status, 200, "{path} must be served, not just referenced");
+    assert_eq!(content_type, "application/wasm");
+    assert!(
+        body.len() > 10_000,
+        "{path} is {} bytes — an index.html fallback or an empty module",
+        body.len()
+    );
+    assert_eq!(&body[..4], b"\0asm", "{path} must be a wasm module");
 }
 
 #[tokio::test]
 async fn test_frontend_js_accessible() {
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&format!("{}/", base_url()))
-        .send()
-        .await
-        .expect("Failed to send request");
-    
-    let body = resp.text().await.unwrap();
-    // Extract the JS file path from the HTML
-    assert!(body.contains(".js") || body.contains("module"), "Expected JS reference in HTML");
+    let (path, status, content_type, body) = asset(".js").await;
+    assert_eq!(status, 200, "{path} must be served, not just referenced");
+    assert_eq!(content_type, "application/javascript");
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("export") || text.contains("import"),
+        "{path} must be a JS module, not an HTML fallback"
+    );
+}
+
+#[tokio::test]
+async fn test_frontend_css_accessible() {
+    let (path, status, content_type, body) = asset(".css").await;
+    assert_eq!(status, 200, "{path} must be served, not just referenced");
+    assert_eq!(content_type, "text/css");
+    assert!(
+        !body.is_empty(),
+        "{path} is empty — the Tailwind build did not produce a stylesheet"
+    );
 }

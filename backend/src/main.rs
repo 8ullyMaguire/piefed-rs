@@ -429,7 +429,12 @@ async fn serve_file(path: std::path::PathBuf) -> axum::response::Response {
     use axum::response::IntoResponse;
     use axum::http::{header, StatusCode};
 
-    if let Ok(body) = tokio::fs::read_to_string(&path).await {
+    // Read bytes, not a String: the type map below has always known about
+    // .wasm, but `read_to_string` fails on any file that is not valid UTF-8 —
+    // and a real .wasm is full of bytes that are not. The deployed SPA fetches
+    // pyfedi_bg.wasm and could never have loaded: the file existed, the content
+    // type was right, and every request for it was answered 404.
+    if let Ok(body) = tokio::fs::read(&path).await {
         let content_type = match path.extension().and_then(|e| e.to_str()) {
             Some("html") => "text/html; charset=utf-8",
             Some("js") => "application/javascript",
@@ -517,5 +522,47 @@ mod tests {
         assert_eq!(bind_addr(9999).to_string(), "127.0.0.1:8022");
 
         std::env::remove_var("BIND_ADDR");
+    }
+
+    /// The deployed SPA cannot start without its wasm. A .wasm file is not valid
+    /// UTF-8, which is why reading it as a String answered 404 for a file that
+    /// was sitting right there — and why the content-type arm for .wasm below
+    /// never ran once.
+    #[tokio::test]
+    async fn serve_file_serves_binary_assets_not_only_utf8() {
+        let dir = std::env::temp_dir().join(format!("piefed-serve-file-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        // wasm magic, then 0x80/0xff: a lone continuation byte and an invalid
+        // lead byte. Real .wasm files are full of both.
+        let wasm = dir.join("app_bg.wasm");
+        tokio::fs::write(&wasm, [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x80, 0xff])
+            .await
+            .unwrap();
+        let resp = serve_file(wasm).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "a .wasm is not UTF-8 and must still be served"
+        );
+        assert_eq!(
+            resp.headers()[axum::http::header::CONTENT_TYPE],
+            "application/wasm"
+        );
+
+        let js = dir.join("app.js");
+        tokio::fs::write(&js, b"export default 1;").await.unwrap();
+        assert_eq!(
+            serve_file(js).await.headers()[axum::http::header::CONTENT_TYPE],
+            "application/javascript"
+        );
+
+        assert_eq!(
+            serve_file(dir.join("missing.wasm")).await.status(),
+            404,
+            "and a file that is genuinely absent is still a 404"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
