@@ -132,9 +132,70 @@ pub(crate) fn order_clause_for(sort: &str) -> &'static str {
         "new" => "p.posted_at DESC",
         "top" => "p.score DESC, p.posted_at DESC",
         "old" => "p.posted_at ASC",
-        // Hot = rank by score with time decay (simplified: use ranking column)
-        "hot" | _ => "p.ranking_scaled DESC, p.posted_at DESC",
+        // Upstream sorts "hot" by `Post.ranking` (`app/models.py:1822`:
+        // `desc('instance_sticky'), desc('ranking'), desc('posted_at')`) and
+        // "scaled" by `ranking_scaled` (`:1827`). This read `ranking_scaled` until
+        // it was measured: nothing in this port ever wrote that column, so every
+        // post tied at its `DEFAULT 0.0` and "hot" silently fell through to
+        // `posted_at DESC` — i.e. "hot" was "new", and the tie-break was doing all
+        // the work. `ranking` is the column this port maintains.
+        "hot" | _ => "p.ranking DESC, p.posted_at DESC",
     }
+}
+
+/// Upstream's hot ranking for a post (`app/models.py:2648`):
+///
+/// ```text
+/// sign(score) * log10(max(|score|, 1)) + (epoch_seconds(post_date) - 1685766018) / 45000
+/// ```
+///
+/// The constant is Reddit's epoch offset (the ranking math is Reddit's, as
+/// upstream says in a comment above it) and `/45000` makes one day worth ~1.92,
+/// so a day of age costs about two upvotes' worth of order.
+///
+/// Called with `score + reply_count` on the vote path, which is upstream's
+/// `post_ranking(spicy_score() + reply_count, posted_at)` under the *default*
+/// SPICY_* configuration — at the shipped defaults every multiplier is 1.0 and
+/// `spicy_score()` is exactly `score` (upstream says so itself in
+/// `tests/test_post_vote.py`). The spicy bands are still unimplemented here and
+/// named as a gap in the spec tests; this is upstream's behaviour at its own
+/// default settings, not an approximation of the amplified one.
+pub fn post_ranking(hot_score: i32, posted_at: DateTime<Utc>) -> f64 {
+    let order = (hot_score.abs().max(1) as f64).log10();
+    let sign = if hot_score > 0 {
+        1.0
+    } else if hot_score < 0 {
+        -1.0
+    } else {
+        0.0
+    };
+    let seconds = posted_at.timestamp() as f64 - 1_685_766_018.0;
+    let ranked = sign * order + seconds / 45000.0;
+    // upstream rounds to 7 places (`round(..., 7)`)
+    (ranked * 10_000_000.0).round() / 10_000_000.0
+}
+
+/// Recompute and persist `post.ranking` from the row as it now stands.
+///
+/// The single definition, called by both writers: `insert_post` (upstream sets
+/// `post.ranking = post.post_ranking(post.score, post.posted_at)` as it inserts —
+/// `app/models.py:2153`) and the vote recalc. Writing it from the row rather than
+/// from parameters is what keeps the two callers from disagreeing.
+pub async fn refresh_post_ranking(pool: &PgPool, post_id: i64) -> AppResult<()> {
+    let row: Option<(i32, i32, DateTime<Utc>)> =
+        sqlx::query_as("SELECT score, reply_count, posted_at FROM post WHERE id = $1")
+            .bind(post_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some((score, reply_count, posted_at)) = row {
+        let ranking = post_ranking(score + reply_count, posted_at);
+        sqlx::query("UPDATE post SET ranking = $2 WHERE id = $1")
+            .bind(post_id)
+            .bind(ranking)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -976,6 +1037,13 @@ pub async fn insert_post(
     .bind(flair_id)
     .fetch_one(pool)
     .await?;
+
+    // Upstream ranks the post as it inserts (`app/models.py:2153`). Doing it here
+    // rather than in the INSERT keeps one definition of the formula
+    // (`post_ranking`), and it matters for the listing: a post left at the
+    // column's `DEFAULT 0.0` sorts below every voted post in "hot" no matter how
+    // new it is.
+    refresh_post_ranking(pool, post_id).await?;
 
     Ok(post_id)
 }

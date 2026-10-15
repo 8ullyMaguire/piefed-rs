@@ -97,3 +97,9 @@ path = "integration/reply_collapse_tests.rs"
 [[test]]
 name = "mention_tests"
 path = "integration/mention_tests.rs"
+
+# The four upstream pytest files imported as the G10 behaviour spec; the gaps it
+# names are ignored with their reason, so `cargo test -- --ignored` is the list.
+[[test]]
+name = "g10_upstream_spec_tests"
+path = "integration/g10_upstream_spec_tests.rs"

@@ -129,7 +129,14 @@ async fn check_vote_quota(pool: &PgPool, user_id: i64) -> AppResult<()> {
 
 // ──────────────────────── Post vote helpers ────────────────────────────────
 
-/// Recalculate and persist post vote counters + ranking in a single query.
+/// Recalculate and persist post vote counters, then the ranking.
+///
+/// The counters are one aggregate over `post_vote`; `ranking` is recomputed by
+/// `post::refresh_post_ranking`, the single definition of that formula, which the
+/// insert path calls too. This used to set `ranking = score + (up - down) * 0.1`,
+/// a formula upstream does not have, into a column upstream sorts "hot" by only
+/// after using `post_ranking` — and the listing here read `ranking_scaled`, which
+/// nothing wrote. Two columns, two names, neither agreeing with upstream.
 async fn update_post_vote_counts(pool: &PgPool, post_id: i64) -> AppResult<()> {
     sqlx::query(
         r#"
@@ -137,9 +144,7 @@ async fn update_post_vote_counts(pool: &PgPool, post_id: i64) -> AppResult<()> {
         SET
             score      = COALESCE(sub.new_score, 0),
             up_votes   = COALESCE(sub.new_up, 0),
-            down_votes = COALESCE(sub.new_down, 0),
-            ranking    = COALESCE(sub.new_score, 0)::real
-                         + (COALESCE(sub.new_up, 0) - COALESCE(sub.new_down, 0))::real * 0.1
+            down_votes = COALESCE(sub.new_down, 0)
         FROM (
             SELECT
                 SUM(value)                                    AS new_score,
@@ -154,6 +159,8 @@ async fn update_post_vote_counts(pool: &PgPool, post_id: i64) -> AppResult<()> {
     .bind(post_id)
     .execute(pool)
     .await?;
+
+    crate::post::refresh_post_ranking(pool, post_id).await?;
 
     Ok(())
 }
