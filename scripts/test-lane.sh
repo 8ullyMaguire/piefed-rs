@@ -30,20 +30,31 @@ export PORT=8099
 pkill -f 'target/debug/ferrisfeed-backend' 2>/dev/null
 sleep 1
 
-cd "$REPO/backend" || exit 1
-nohup cargo run --bin ferrisfeed-backend > /tmp/piefed-backend.log 2>&1 &
+cd "$REPO" || exit 1
+# From the REPO ROOT, not backend/: the binary serves the SPA from the relative path
+# `frontend/dist` (main.rs:507), which is why the deployed unit sets
+# `WorkingDirectory=/opt/piefed`. Started from backend/ the SPA 404s, and because the
+# readiness check below used to accept 404 as ready, the lane then ran targets that need
+# the SPA against a server that could not serve it -- eight tests failing `404 != 200`
+# for a reason no part of their code explains.
+nohup cargo run -p ferrisfeed-backend --bin ferrisfeed-backend > /tmp/piefed-backend.log 2>&1 &
 BACK_PID=$!
 
 ready=0
 code=none
 for _ in $(seq 1 45); do
   code="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8099/ 2>/dev/null)"
-  if [ "$code" = "200" ] || [ "$code" = "404" ]; then ready=1; break; fi
+  # 200, or nothing. 404 here means the SPA is not being served at all -- and a
+  # readiness check whose failure mode is a plausible-looking "ready" is worse than no
+  # check.
+  if [ "$code" = "200" ]; then ready=1; break; fi
   if ! kill -0 "$BACK_PID" 2>/dev/null; then break; fi
   sleep 2
 done
 echo "== backend ready: $ready (last http code: $code) =="
 if [ "$ready" != "1" ]; then
+  echo "-- / returned $code, but the SPA must be served for the whole lane to mean anything --"
+  echo "-- the binary looks for frontend/dist relative to its cwd; it is running from $PWD --"
   echo "-- backend log tail --"
   tail -15 /tmp/piefed-backend.log
   exit 2
@@ -56,10 +67,32 @@ TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then
   TARGETS=(t2_alpha_post_pm_tests t2_alpha_user_reply_tests)
 fi
+FAILED=0
 for t in "${TARGETS[@]}"; do
   echo "== $t =="
-  cargo test --test "$t" -- --test-threads=1 2>&1 | tail -14
+  # Never pipe a target through `tail`. It throws away the file, the line and the
+  # message of a failing test, and it erases the difference between "ran and
+  # passed" and "never ran at all": a target name that does not exist printed
+  # `error: no test target named ...` and this lane still exited 0, so a phantom
+  # green was one typo away. Capture to a log, grep the lines that matter, and
+  # require each target to have actually reported a result.
+  log="/tmp/piefed-lane-$t.log"
+  cargo test --test "$t" -- --test-threads=1 > "$log" 2>&1
+  status=$?
+  grep -E "^error|panicked|^test result" "$log" | tail -12
+  if ! grep -q "^test result" "$log"; then
+    echo "!! $t REPORTED NO TEST RESULT -- it did not run (wrong target name, build failure,"
+    echo "!! or a unit target living under tests/unit). Full output: $log"
+    FAILED=1
+  fi
+  if [ "$status" -ne 0 ]; then
+    FAILED=1
+  fi
 done
 
 pkill -f 'target/debug/ferrisfeed-backend' 2>/dev/null
+if [ "$FAILED" -ne 0 ]; then
+  echo "== lane FAILED =="
+  exit 1
+fi
 echo "== lane done =="
