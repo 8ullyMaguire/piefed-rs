@@ -95,7 +95,11 @@ async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, Stri
     let reg_body: Value = reg_resp.json().await.expect("register non-JSON");
     let user_id = reg_body["user_id"]
         .as_i64()
-        .or_else(|| reg_body["user_id"].as_str().and_then(|s| s.parse::<i64>().ok()))
+        .or_else(|| {
+            reg_body["user_id"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+        })
         .unwrap()
         .to_string();
 
@@ -115,11 +119,7 @@ async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, Stri
 }
 
 /// Create a community with the given token and return the full response body.
-async fn create_community_with_token(
-    client: &reqwest::Client,
-    token: &str,
-    suffix: &str,
-) -> Value {
+async fn create_community_with_token(client: &reqwest::Client, token: &str, suffix: &str) -> Value {
     let name = unique(suffix);
     let resp = client
         .post(&format!("{}/api/communities", base_url()))
@@ -228,14 +228,12 @@ fn extract_user_id(body: &Value) -> String {
 
 /// Extract id from a community/post/comment response Value.
 fn extract_id(body: &Value, field: &str) -> i64 {
-    body[field]
-        .as_i64()
-        .unwrap_or_else(|| {
-            body[field]
-                .as_str()
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or_else(|| panic!("field '{}' not found or not an id: {:?}", field, body))
-        })
+    body[field].as_i64().unwrap_or_else(|| {
+        body[field]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or_else(|| panic!("field '{}' not found or not an id: {:?}", field, body))
+    })
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -425,7 +423,10 @@ async fn test_list_communities() {
         "response should have 'communities' array"
     );
     let communities = body["communities"].as_array().unwrap();
-    assert!(!communities.is_empty(), "should have at least one community");
+    assert!(
+        !communities.is_empty(),
+        "should have at least one community"
+    );
     assert!(body["total"].as_i64().unwrap() >= 1);
     // Each community should have at least id and name
     assert!(communities[0]["id"].is_number());
@@ -440,7 +441,11 @@ async fn test_get_community_by_name() {
     let comm_name = comm["name"].as_str().unwrap();
 
     let resp = client
-        .get(&format!("{}/api/communities/by-name/{}", base_url(), comm_name))
+        .get(&format!(
+            "{}/api/communities/by-name/{}",
+            base_url(),
+            comm_name
+        ))
         .send()
         .await
         .unwrap();
@@ -461,10 +466,7 @@ async fn test_join_community() {
     // User B joins the community
     let (_b_name, _b_id, token_b) = register_login(&client, "commjoin_b").await;
     let resp = client
-        .post(&format!(
-            "{}/api/communities/{}/join",
-            base_url(), comm_id
-        ))
+        .post(&format!("{}/api/communities/{}/join", base_url(), comm_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -485,10 +487,7 @@ async fn test_leave_community() {
     // User B joins
     let (_b_name, _b_id, token_b) = register_login(&client, "commleave_b").await;
     client
-        .post(&format!(
-            "{}/api/communities/{}/join",
-            base_url(), comm_id
-        ))
+        .post(&format!("{}/api/communities/{}/join", base_url(), comm_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -496,10 +495,7 @@ async fn test_leave_community() {
 
     // User B leaves
     let resp = client
-        .post(&format!(
-            "{}/api/communities/{}/leave",
-            base_url(), comm_id
-        ))
+        .post(&format!("{}/api/communities/{}/leave", base_url(), comm_id))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -560,7 +556,10 @@ async fn test_list_posts() {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
     // Response shape: { posts: [...], total: N, page: N, per_page: N }
-    assert!(body["posts"].is_array(), "response should have 'posts' array");
+    assert!(
+        body["posts"].is_array(),
+        "response should have 'posts' array"
+    );
     let posts = body["posts"].as_array().unwrap();
     assert!(posts.len() >= 3, "should have at least 3 posts");
     assert!(body["total"].as_i64().unwrap() >= 3);
@@ -692,10 +691,7 @@ async fn test_list_comments() {
     }
 
     let resp = client
-        .get(&format!(
-            "{}/api/comments?post_id={}",
-            base_url(), post_id
-        ))
+        .get(&format!("{}/api/comments?post_id={}", base_url(), post_id))
         .send()
         .await
         .unwrap();
@@ -865,7 +861,10 @@ async fn test_notifications_empty() {
         "response should have 'notifications' array"
     );
     let notifications = body["notifications"].as_array().unwrap();
-    assert!(notifications.is_empty(), "fresh user should have no notifications");
+    assert!(
+        notifications.is_empty(),
+        "fresh user should have no notifications"
+    );
     assert_eq!(body["total"], 0);
     assert_eq!(body["unread_count"], 0);
 }
@@ -927,11 +926,7 @@ async fn test_search_posts() {
     // slight propagation delay, but for same-connection inserts it should
     // be immediate).
     let resp = client
-        .get(&format!(
-            "{}/api/search?q={}",
-            base_url(),
-            "rust"
-        ))
+        .get(&format!("{}/api/search?q={}", base_url(), "rust"))
         .send()
         .await
         .unwrap();
@@ -1007,10 +1002,7 @@ async fn test_follow_user() {
     let (b_name, _b_id, _token_b) = register_login(&client, "follow_b").await;
 
     let resp = client
-        .post(&format!(
-            "{}/api/users/{}/follow",
-            base_url(), b_name
-        ))
+        .post(&format!("{}/api/users/{}/follow", base_url(), b_name))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -1163,7 +1155,8 @@ async fn test_follow_user_not_found() {
     let resp = client
         .post(&format!(
             "{}/api/users/{}/follow",
-            base_url(), "nonexistent_user_xyz999"
+            base_url(),
+            "nonexistent_user_xyz999"
         ))
         .header("Authorization", format!("Bearer {}", token))
         .send()
@@ -1210,8 +1203,7 @@ async fn test_full_lifecycle_create_post_comment_vote() {
     let post_id = extract_id(&post, "id");
 
     // 4. Create comment
-    let comment =
-        create_comment_with_token(&client, &token, post_id, "lifecyclecomment").await;
+    let comment = create_comment_with_token(&client, &token, post_id, "lifecyclecomment").await;
     let comment_id = extract_id(&comment, "id");
 
     // 5. Vote on post
@@ -1240,10 +1232,7 @@ async fn test_full_lifecycle_create_post_comment_vote() {
 
     // 7. Verify post shows the comment
     let resp = client
-        .get(&format!(
-            "{}/api/comments?post_id={}",
-            base_url(), post_id
-        ))
+        .get(&format!("{}/api/comments?post_id={}", base_url(), post_id))
         .send()
         .await
         .unwrap();

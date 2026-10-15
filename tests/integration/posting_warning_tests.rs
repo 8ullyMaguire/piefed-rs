@@ -249,7 +249,10 @@ async fn a_moderator_can_set_the_warning_the_app_resolves() {
                 .expect("edit community failed");
             let status = resp.status();
             let out: Value = resp.json().await.unwrap_or(Value::Null);
-            assert!(status.is_success(), "edit with {body} failed ({status}): {out}");
+            assert!(
+                status.is_success(),
+                "edit with {body} failed ({status}): {out}"
+            );
             out
         }
     };
@@ -292,7 +295,10 @@ async fn a_moderator_can_set_the_warning_the_app_resolves() {
         !core.contains(&WARNING.to_string()),
         "the override replaces the community's own warning rather than joining it: {core:?}"
     );
-    assert_eq!(alpha, core, "the two surfaces must resolve this the same way");
+    assert_eq!(
+        alpha, core,
+        "the two surfaces must resolve this the same way"
+    );
 
     // Clearing it is what the override's `""`-not-NULL shape is for: it falls
     // back to the warning rather than disabling warnings for this community.

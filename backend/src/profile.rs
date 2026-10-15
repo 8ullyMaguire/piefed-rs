@@ -324,14 +324,12 @@ struct FileUrlRow {
 async fn resolve_avatar_url(pool: &PgPool, avatar_id: Option<i64>) -> Option<String> {
     match avatar_id {
         Some(id) => {
-            let row = sqlx::query_as::<_, FileUrlRow>(
-                "SELECT path FROM file WHERE id = $1",
-            )
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
+            let row = sqlx::query_as::<_, FileUrlRow>("SELECT path FROM file WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
             row.and_then(|r| r.path)
         }
         None => None,
@@ -775,12 +773,11 @@ pub async fn follow_user(
     }
 
     // ── ActivityPub: send Follow activity to the target's inbox ──
-    let target_ap_url: Option<String> = sqlx::query_scalar(
-        "SELECT ap_public_url FROM \"user\" WHERE id = $1",
-    )
-    .bind(target)
-    .fetch_optional(&pool)
-    .await?;
+    let target_ap_url: Option<String> =
+        sqlx::query_scalar("SELECT ap_public_url FROM \"user\" WHERE id = $1")
+            .bind(target)
+            .fetch_optional(&pool)
+            .await?;
     if let Some(target_ap_url) = target_ap_url {
         if !target_ap_url.is_empty() {
             crate::activitypub::enqueue_follow(&pool, auth.user_id, &target_ap_url).await?;
@@ -1203,10 +1200,7 @@ async fn process_multipart_upload(
         .await
         .map_err(|e| AppError::BadRequest(format!("Multipart error: {}", e)))?
     {
-        filename = field
-            .file_name()
-            .unwrap_or("upload")
-            .to_string();
+        filename = field.file_name().unwrap_or("upload").to_string();
         media_type = field
             .content_type()
             .map(|m| m.to_string())

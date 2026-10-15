@@ -1,4 +1,7 @@
-use axum::{extract::{Path, State}, Json};
+use axum::{
+    extract::{Path, State},
+    Json,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -156,16 +159,16 @@ pub async fn cancel_scheduled(
     Path(id): Path<i64>,
 ) -> AppResult<Json<serde_json::Value>> {
     // Verify the scheduled post exists and belongs to the user
-    let owner: Option<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM scheduled_post WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&pool)
-    .await?;
+    let owner: Option<i64> = sqlx::query_scalar("SELECT user_id FROM scheduled_post WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?;
 
     match owner {
         None => return Err(AppError::NotFound("Scheduled post not found".into())),
-        Some(uid) if uid != auth.user_id => return Err(AppError::Forbidden("Forbidden".to_string())),
+        Some(uid) if uid != auth.user_id => {
+            return Err(AppError::Forbidden("Forbidden".to_string()))
+        }
         Some(_) => {}
     }
 

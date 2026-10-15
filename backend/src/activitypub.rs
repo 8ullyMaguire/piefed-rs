@@ -328,11 +328,7 @@ pub async fn actor_key(pool: &PgPool, actor_url: &str) -> AppResult<Option<(Stri
 /// `ap_key`, mirrors the public key onto the actor row, and fills the
 /// `ap_profile_id` / `ap_public_url` / `ap_inbox_url` identity fields if
 /// they are not already set.
-pub async fn provision_local_actor(
-    pool: &PgPool,
-    kind: &str,
-    id: i64,
-) -> AppResult<()> {
+pub async fn provision_local_actor(pool: &PgPool, kind: &str, id: i64) -> AppResult<()> {
     let base = base_url();
     let (actor_url, preferred): (String, String) = if kind == "community" {
         let name: String = sqlx::query_scalar("SELECT name FROM community WHERE id = $1")
@@ -341,15 +337,18 @@ pub async fn provision_local_actor(
             .await?;
         (format!("{}/c/{}", base, name), name)
     } else {
-        let name: String =
-            sqlx::query_scalar("SELECT user_name FROM \"user\" WHERE id = $1")
-                .bind(id)
-                .fetch_one(pool)
-                .await?;
+        let name: String = sqlx::query_scalar("SELECT user_name FROM \"user\" WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
         (format!("{}/u/{}", base, name), name)
     };
 
-    let table = if kind == "community" { "community" } else { "\"user\"" };
+    let table = if kind == "community" {
+        "community"
+    } else {
+        "\"user\""
+    };
 
     // Set identity fields (ap_profile_id etc.) if not already set
     let sql = format!(
@@ -370,7 +369,17 @@ pub async fn provision_local_actor(
         .await?;
 
     // Ensure keypair exists (mirrors the public key onto the actor row)
-    ensure_actor_keys(pool, &actor_url, if kind == "community" { "community" } else { "user" }, id).await?;
+    ensure_actor_keys(
+        pool,
+        &actor_url,
+        if kind == "community" {
+            "community"
+        } else {
+            "user"
+        },
+        id,
+    )
+    .await?;
     Ok(())
 }
 
@@ -417,11 +426,7 @@ pub async fn find_local_actor_by_url(
 // ---------------------------------------------------------------------------
 
 /// Render a post as an ActivityStreams Page (pyfedi's `post_to_page`).
-pub fn post_to_page(
-    post: &OutboxPostRow,
-    author_ap_url: &str,
-    community_ap_url: &str,
-) -> Value {
+pub fn post_to_page(post: &OutboxPostRow, author_ap_url: &str, community_ap_url: &str) -> Value {
     let base = base_url();
     let content = post.body_html.clone().unwrap_or_default();
     let mut page = json!({
@@ -469,7 +474,11 @@ pub fn post_to_page(
 
 /// Render an outbound Create/Announce activity wrapping a post
 /// (pyfedi's `post_to_activity`).
-pub fn post_to_activity(post: &OutboxPostRow, community_ap_url: &str, author_ap_url: &str) -> Value {
+pub fn post_to_activity(
+    post: &OutboxPostRow,
+    community_ap_url: &str,
+    author_ap_url: &str,
+) -> Value {
     let base = base_url();
     let create_id = post
         .ap_create_id
@@ -621,7 +630,9 @@ pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) ->
     .bind(post_id)
     .fetch_optional(pool)
     .await?;
-    let Some(post) = post else { return Ok(()); };
+    let Some(post) = post else {
+        return Ok(());
+    };
 
     let base = base_url();
     let author_ap_url = post
@@ -670,7 +681,9 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
     .bind(reply_id)
     .fetch_optional(pool)
     .await?;
-    let Some(reply) = reply else { return Ok(()); };
+    let Some(reply) = reply else {
+        return Ok(());
+    };
 
     // pyfedi's `send_reply` resolves the recipients before it renders anything:
     // the parent's author, plus every handle the body names
@@ -713,7 +726,12 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
 }
 
 /// Enqueue a Like or Undo-Like activity for a post vote.
-pub async fn enqueue_post_vote(pool: &PgPool, voter_id: i64, post_id: i64, value: i32) -> AppResult<()> {
+pub async fn enqueue_post_vote(
+    pool: &PgPool,
+    voter_id: i64,
+    post_id: i64,
+    value: i32,
+) -> AppResult<()> {
     let post: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         r#"
         SELECT u.ap_public_url, p.ap_id
@@ -725,7 +743,9 @@ pub async fn enqueue_post_vote(pool: &PgPool, voter_id: i64, post_id: i64, value
     .bind(post_id)
     .fetch_optional(pool)
     .await?;
-    let Some((target_ap, object_ap)) = post else { return Ok(()); };
+    let Some((target_ap, object_ap)) = post else {
+        return Ok(());
+    };
     let target_ap = target_ap.unwrap_or_default();
     let object_ap = object_ap.unwrap_or_default();
     if target_ap.is_empty() || object_ap.is_empty() {
@@ -760,7 +780,12 @@ pub async fn enqueue_post_vote(pool: &PgPool, voter_id: i64, post_id: i64, value
 }
 
 /// Enqueue a Like or Undo-Like activity for a comment vote.
-pub async fn enqueue_comment_vote(pool: &PgPool, voter_id: i64, comment_id: i64, value: i32) -> AppResult<()> {
+pub async fn enqueue_comment_vote(
+    pool: &PgPool,
+    voter_id: i64,
+    comment_id: i64,
+    value: i32,
+) -> AppResult<()> {
     let comment: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         r#"
         SELECT u.ap_public_url, pr.ap_id
@@ -772,7 +797,9 @@ pub async fn enqueue_comment_vote(pool: &PgPool, voter_id: i64, comment_id: i64,
     .bind(comment_id)
     .fetch_optional(pool)
     .await?;
-    let Some((target_ap, object_ap)) = comment else { return Ok(()); };
+    let Some((target_ap, object_ap)) = comment else {
+        return Ok(());
+    };
     let target_ap = target_ap.unwrap_or_default();
     let object_ap = object_ap.unwrap_or_default();
     if target_ap.is_empty() || object_ap.is_empty() {
@@ -1116,7 +1143,8 @@ pub async fn community_actor(
     let public_key = match &community.public_key {
         Some(pk) if !pk.is_empty() => pk.clone(),
         _ => {
-            let (_priv, pubk) = ensure_actor_keys(&pool, &actor_id, "community", community.id).await?;
+            let (_priv, pubk) =
+                ensure_actor_keys(&pool, &actor_id, "community", community.id).await?;
             pubk
         }
     };
@@ -1769,10 +1797,9 @@ async fn nodeinfo_counts(pool: &PgPool) -> AppResult<(i64, i64, i64, i64)> {
     )
     .fetch_one(pool)
     .await?;
-    let post_count: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM post WHERE deleted = FALSE"#)
-            .fetch_one(pool)
-            .await?;
+    let post_count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM post WHERE deleted = FALSE"#)
+        .fetch_one(pool)
+        .await?;
     let comment_count: i64 =
         sqlx::query_scalar(r#"SELECT COUNT(*) FROM post_reply WHERE deleted = FALSE"#)
             .fetch_one(pool)
@@ -2044,7 +2071,11 @@ pub async fn upsert_remote_actor(
         .bind(summary)
         .bind(&public_key)
         .bind(instance_id)
-        .bind(format!("{}@{}", preferred.to_lowercase(), domain.to_lowercase()))
+        .bind(format!(
+            "{}@{}",
+            preferred.to_lowercase(),
+            domain.to_lowercase()
+        ))
         .bind(actor_id.to_lowercase())
         .bind(&actor_id)
         .bind(&inbox_url)
@@ -2098,7 +2129,11 @@ async fn find_or_create_remote_actor(
     }
     if let Some(json) = actor_json {
         let (kind, id, _) = upsert_remote_actor(pool, json).await?;
-        let table = if kind == "community" { "community" } else { "user" };
+        let table = if kind == "community" {
+            "community"
+        } else {
+            "user"
+        };
         let row = sqlx::query_as::<_, RemoteActorRow>(&format!(
             r#"
             SELECT id, name AS user_name, public_key, ap_profile_id, ap_public_url,
@@ -2160,7 +2195,11 @@ async fn find_community_for_activity(
     activity: &Value,
 ) -> AppResult<Option<(i64, String, String)>> {
     let locations = ["audience", "cc", "to", "target"];
-    let objects: Vec<&Value> = if activity.get("object").map(|o| o.is_object()).unwrap_or(false) {
+    let objects: Vec<&Value> = if activity
+        .get("object")
+        .map(|o| o.is_object())
+        .unwrap_or(false)
+    {
         vec![activity, activity.get("object").unwrap()]
     } else {
         vec![activity]
@@ -2246,7 +2285,9 @@ async fn handle_follow(
 
     let target = find_local_actor_by_url(pool, &target_ap_id).await?;
     let Some((kind, target_id, _name)) = target else {
-        return Err(AppError::BadRequest("Could not find target of Follow".into()));
+        return Err(AppError::BadRequest(
+            "Could not find target of Follow".into(),
+        ));
     };
 
     let activity_id = activity
@@ -2340,7 +2381,16 @@ async fn handle_follow(
         let _ = send_queue::enqueue_activity_unsigned(pool, &follower_inbox, &accept).await;
     }
 
-    log_activity(pool, &activity_id, "Follow", remote_actor.instance_id, false, Some(activity), "processed").await?;
+    log_activity(
+        pool,
+        &activity_id,
+        "Follow",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
     Ok(())
 }
 
@@ -2404,7 +2454,16 @@ async fn handle_undo(
         let _ = remove_like(pool, remote_actor.id, object_id).await;
     }
 
-    log_activity(pool, &activity_id, "Undo", remote_actor.instance_id, false, Some(activity), "processed").await?;
+    log_activity(
+        pool,
+        &activity_id,
+        "Undo",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
     Ok(())
 }
 
@@ -2446,10 +2505,8 @@ async fn handle_like(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let object_id = first_string(
-        activity.get("object").unwrap_or(&Value::Null),
-    )
-    .unwrap_or_default();
+    let object_id =
+        first_string(activity.get("object").unwrap_or(&Value::Null)).unwrap_or_default();
 
     let ap_id = if object_id.is_empty() {
         activity
@@ -2507,7 +2564,16 @@ async fn handle_like(
         }
     }
 
-    log_activity(pool, &activity_id, "Like", remote_actor.instance_id, false, Some(activity), "processed").await?;
+    log_activity(
+        pool,
+        &activity_id,
+        "Like",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
     Ok(())
 }
 
@@ -2581,21 +2647,25 @@ async fn handle_create(
         .and_then(|v| v.as_str())
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc));
-    let nsfw = object.get("sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let nsfw = object
+        .get("sensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let comments_enabled = object
         .get("commentsEnabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let sticky = object.get("stickied").and_then(|v| v.as_bool()).unwrap_or(false);
+    let sticky = object
+        .get("stickied")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     if let Some(in_reply) = in_reply_to {
         // ── It's a comment ──
-        let existing: Option<(i64,)> = sqlx::query_as(
-            "SELECT id FROM post_reply WHERE ap_id = $1",
-        )
-        .bind(&object_id)
-        .fetch_optional(pool)
-        .await?;
+        let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM post_reply WHERE ap_id = $1")
+            .bind(&object_id)
+            .fetch_optional(pool)
+            .await?;
         if let Some((reply_id,)) = existing {
             // Update path
             sqlx::query(
@@ -2606,7 +2676,16 @@ async fn handle_create(
             .bind(reply_id)
             .execute(pool)
             .await?;
-            log_activity(pool, &activity_id, if is_update { "Update" } else { "Create" }, remote_actor.instance_id, false, Some(activity), "updated").await?;
+            log_activity(
+                pool,
+                &activity_id,
+                if is_update { "Update" } else { "Create" },
+                remote_actor.instance_id,
+                false,
+                Some(activity),
+                "updated",
+            )
+            .await?;
             return Ok(());
         }
 
@@ -2634,9 +2713,9 @@ async fn handle_create(
                 (post_id, None, 0, vec![])
             };
 
-        let body_md = source_md.clone().unwrap_or_else(|| {
-            strip_html(content.clone().unwrap_or_default())
-        });
+        let body_md = source_md
+            .clone()
+            .unwrap_or_else(|| strip_html(content.clone().unwrap_or_default()));
         sqlx::query(
             r#"
             INSERT INTO post_reply (
@@ -2671,12 +2750,23 @@ async fn handle_create(
         .execute(pool)
         .await?;
 
-        sqlx::query("UPDATE post SET reply_count = reply_count + 1, last_active = NOW() WHERE id = $1")
-            .bind(post_id)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE post SET reply_count = reply_count + 1, last_active = NOW() WHERE id = $1",
+        )
+        .bind(post_id)
+        .execute(pool)
+        .await?;
 
-        log_activity(pool, &activity_id, if is_update { "Update" } else { "Create" }, remote_actor.instance_id, false, Some(activity), "processed").await?;
+        log_activity(
+            pool,
+            &activity_id,
+            if is_update { "Update" } else { "Create" },
+            remote_actor.instance_id,
+            false,
+            Some(activity),
+            "processed",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -2695,7 +2785,16 @@ async fn handle_create(
         .bind(post_id)
         .execute(pool)
         .await?;
-        log_activity(pool, &activity_id, if is_update { "Update" } else { "Create" }, remote_actor.instance_id, false, Some(activity), "updated").await?;
+        log_activity(
+            pool,
+            &activity_id,
+            if is_update { "Update" } else { "Create" },
+            remote_actor.instance_id,
+            false,
+            Some(activity),
+            "updated",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -2708,7 +2807,14 @@ async fn handle_create(
         .get("url")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .or_else(|| object.get("attachment").and_then(|a| a.get(0)).and_then(|a| a.get("href")).and_then(|v| v.as_str()).map(|s| s.to_string()));
+        .or_else(|| {
+            object
+                .get("attachment")
+                .and_then(|a| a.get(0))
+                .and_then(|a| a.get("href"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
 
     sqlx::query(
         r#"
@@ -2746,7 +2852,16 @@ async fn handle_create(
     .await?;
 
     let _ = community_ap_url;
-    log_activity(pool, &activity_id, if is_update { "Update" } else { "Create" }, remote_actor.instance_id, false, Some(activity), "processed").await?;
+    log_activity(
+        pool,
+        &activity_id,
+        if is_update { "Update" } else { "Create" },
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
     Ok(())
 }
 
@@ -2788,10 +2903,11 @@ async fn handle_delete(
     };
 
     // Only delete if the actor is the author
-    let post: Option<(i64, Option<i64>)> = sqlx::query_as("SELECT id, user_id FROM post WHERE ap_id = $1")
-        .bind(&ap_id)
-        .fetch_optional(pool)
-        .await?;
+    let post: Option<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT id, user_id FROM post WHERE ap_id = $1")
+            .bind(&ap_id)
+            .fetch_optional(pool)
+            .await?;
     if let Some((post_id, author_id)) = post {
         if author_id == Some(remote_actor.id) {
             sqlx::query("UPDATE post SET deleted = TRUE, deleted_by = $1 WHERE id = $2")
@@ -2801,12 +2917,11 @@ async fn handle_delete(
                 .await?;
         }
     } else {
-        let reply: Option<(i64, Option<i64>)> = sqlx::query_as(
-            "SELECT id, user_id FROM post_reply WHERE ap_id = $1",
-        )
-        .bind(&ap_id)
-        .fetch_optional(pool)
-        .await?;
+        let reply: Option<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, user_id FROM post_reply WHERE ap_id = $1")
+                .bind(&ap_id)
+                .fetch_optional(pool)
+                .await?;
         if let Some((reply_id, author_id)) = reply {
             if author_id == Some(remote_actor.id) {
                 sqlx::query("UPDATE post_reply SET deleted = TRUE, deleted_by = $1 WHERE id = $2")
@@ -2818,7 +2933,16 @@ async fn handle_delete(
         }
     }
 
-    log_activity(pool, &activity_id, "Delete", remote_actor.instance_id, false, Some(activity), "processed").await?;
+    log_activity(
+        pool,
+        &activity_id,
+        "Delete",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
     Ok(())
 }
 
@@ -2834,10 +2958,8 @@ async fn handle_announce(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let object_id = first_string(
-        activity.get("object").unwrap_or(&Value::Null),
-    )
-    .unwrap_or_default();
+    let object_id =
+        first_string(activity.get("object").unwrap_or(&Value::Null)).unwrap_or_default();
 
     // Boost of a local post
     if !object_id.is_empty() {
@@ -2861,7 +2983,16 @@ async fn handle_announce(
         }
     }
 
-    log_activity(pool, &activity_id, "Announce", remote_actor.instance_id, false, Some(activity), "processed").await?;
+    log_activity(
+        pool,
+        &activity_id,
+        "Announce",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
     Ok(())
 }
 
@@ -2920,18 +3051,17 @@ pub async fn inbox(
         return Ok((StatusCode::OK, Json(json!({ "status": "ignored" }))));
     }
 
-    let source_instance_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM instance WHERE domain = $1",
-    )
-    .bind(
-        actor_url
-            .strip_prefix("https://")
-            .or_else(|| actor_url.strip_prefix("http://"))
-            .and_then(|s| s.split('/').next())
-            .unwrap_or(""),
-    )
-    .fetch_optional(&pool)
-    .await?;
+    let source_instance_id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM instance WHERE domain = $1")
+            .bind(
+                actor_url
+                    .strip_prefix("https://")
+                    .or_else(|| actor_url.strip_prefix("http://"))
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or(""),
+            )
+            .fetch_optional(&pool)
+            .await?;
 
     // HTTP signature verification
     let signature_header = headers
@@ -2940,7 +3070,16 @@ pub async fn inbox(
         .unwrap_or("")
         .to_string();
     if signature_header.is_empty() {
-        log_activity(&pool, &ap_id, &activity_type, source_instance_id, false, Some(&payload), "no_signature").await?;
+        log_activity(
+            &pool,
+            &ap_id,
+            &activity_type,
+            source_instance_id,
+            false,
+            Some(&payload),
+            "no_signature",
+        )
+        .await?;
         return Err(AppError::BadRequest("No signature header present".into()));
     }
 
@@ -2953,16 +3092,27 @@ pub async fn inbox(
         .map(|(u, _)| u.to_string())
         .unwrap_or_else(|| key_id.clone());
 
-    let mut actor_row: Option<RemoteActorRow> = find_or_create_remote_actor(&pool, &key_actor_url, None).await?;
+    let mut actor_row: Option<RemoteActorRow> =
+        find_or_create_remote_actor(&pool, &key_actor_url, None).await?;
     if actor_row.is_none() {
         // fetch the actor document over HTTP
         if let Ok(actor_json) = fetch_actor_json(&key_actor_url).await {
-            actor_row = find_or_create_remote_actor(&pool, &key_actor_url, Some(&actor_json)).await?;
+            actor_row =
+                find_or_create_remote_actor(&pool, &key_actor_url, Some(&actor_json)).await?;
         }
     }
 
     let Some(actor) = actor_row else {
-        log_activity(&pool, &ap_id, &activity_type, source_instance_id, false, Some(&payload), "actor_not_found").await?;
+        log_activity(
+            &pool,
+            &ap_id,
+            &activity_type,
+            source_instance_id,
+            false,
+            Some(&payload),
+            "actor_not_found",
+        )
+        .await?;
         return Err(AppError::BadRequest("Actor could not be found".into()));
     };
 
@@ -2970,23 +3120,32 @@ pub async fn inbox(
     // remote actors have their key in the user/community table). If we have
     // an ap_key row for this actor URL, prefer that (it holds the canonical
     // public key used for local actors and for test signers).
-    let ap_key_public: Option<String> = sqlx::query_scalar(
-        "SELECT public_key FROM ap_key WHERE actor_url = $1",
-    )
-    .bind(&key_actor_url)
-    .fetch_optional(&pool)
-    .await?;
+    let ap_key_public: Option<String> =
+        sqlx::query_scalar("SELECT public_key FROM ap_key WHERE actor_url = $1")
+            .bind(&key_actor_url)
+            .fetch_optional(&pool)
+            .await?;
 
     let public_key = ap_key_public
         .or_else(|| actor.public_key.clone())
         .unwrap_or_default();
     if public_key.is_empty() {
-        log_activity(&pool, &ap_id, &activity_type, source_instance_id, false, Some(&payload), "no_public_key").await?;
+        log_activity(
+            &pool,
+            &ap_id,
+            &activity_type,
+            source_instance_id,
+            false,
+            Some(&payload),
+            "no_public_key",
+        )
+        .await?;
         return Err(AppError::BadRequest("Actor has no public key".into()));
     }
 
     // Build the header map for verification
-    let mut header_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut header_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for (name, value) in headers.iter() {
         if let Ok(v) = value.to_str() {
             header_map.insert(name.as_str().to_lowercase(), v.to_string());
@@ -3008,7 +3167,16 @@ pub async fn inbox(
         &public_key,
         &body,
     ) {
-        log_activity(&pool, &ap_id, &activity_type, source_instance_id, false, Some(&payload), "sig_failed").await?;
+        log_activity(
+            &pool,
+            &ap_id,
+            &activity_type,
+            source_instance_id,
+            false,
+            Some(&payload),
+            "sig_failed",
+        )
+        .await?;
         return Err(e);
     }
 
@@ -3021,7 +3189,10 @@ pub async fn inbox(
     }
 
     // Dispatch by type
-    let actor_type = if actor.ap_profile_id.is_some() && actor.ap_public_url.is_some() && actor.user_name.starts_with('c') {
+    let actor_type = if actor.ap_profile_id.is_some()
+        && actor.ap_public_url.is_some()
+        && actor.user_name.starts_with('c')
+    {
         "community"
     } else {
         "user"
@@ -3049,13 +3220,40 @@ pub async fn inbox(
         }
         "Accept" => {
             // Accept of our own Follow — mark any pending follow request
-            log_activity(&pool, &ap_id, "Accept", actor.instance_id, false, Some(&payload), "processed").await?;
+            log_activity(
+                &pool,
+                &ap_id,
+                "Accept",
+                actor.instance_id,
+                false,
+                Some(&payload),
+                "processed",
+            )
+            .await?;
         }
         "Reject" => {
-            log_activity(&pool, &ap_id, "Reject", actor.instance_id, false, Some(&payload), "processed").await?;
+            log_activity(
+                &pool,
+                &ap_id,
+                "Reject",
+                actor.instance_id,
+                false,
+                Some(&payload),
+                "processed",
+            )
+            .await?;
         }
         other => {
-            log_activity(&pool, &ap_id, other, actor.instance_id, false, Some(&payload), "ignored").await?;
+            log_activity(
+                &pool,
+                &ap_id,
+                other,
+                actor.instance_id,
+                false,
+                Some(&payload),
+                "ignored",
+            )
+            .await?;
         }
     }
 
@@ -3138,10 +3336,7 @@ mod tests {
             arr[0].as_str().unwrap(),
             "https://www.w3.org/ns/activitystreams"
         );
-        assert_eq!(
-            arr[1].as_str().unwrap(),
-            "https://w3id.org/security/v1"
-        );
+        assert_eq!(arr[1].as_str().unwrap(), "https://w3id.org/security/v1");
     }
 
     #[test]
@@ -3172,7 +3367,11 @@ mod tests {
             ap_announce_id: None,
             tags: vec!["photography".into()],
         };
-        let page = post_to_page(&post, "https://localhost/u/alice", "https://localhost/c/test");
+        let page = post_to_page(
+            &post,
+            "https://localhost/u/alice",
+            "https://localhost/c/test",
+        );
         assert_eq!(page["type"], "Page");
         assert_eq!(page["name"], "Hello");
         // A local tag becomes a federated one in this array and nowhere else: the
@@ -3218,7 +3417,11 @@ mod tests {
             ap_announce_id: None,
             tags: vec![],
         };
-        let activity = post_to_activity(&post, "https://localhost/c/test", "https://localhost/u/alice");
+        let activity = post_to_activity(
+            &post,
+            "https://localhost/c/test",
+            "https://localhost/u/alice",
+        );
         assert_eq!(activity["type"], "Announce");
         assert_eq!(activity["object"]["type"], "Create");
         assert_eq!(activity["object"]["object"]["type"], "Page");
@@ -3255,7 +3458,10 @@ mod tests {
         assert_eq!(note["type"], "Note");
         assert_eq!(note["inReplyTo"], "https://localhost/post/2");
         assert_eq!(note["attributedTo"], "https://localhost/u/bob");
-        assert!(note["to"].as_array().unwrap().contains(&json!(PUBLIC_COLLECTION)));
+        assert!(note["to"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(PUBLIC_COLLECTION)));
         // A reply that names nobody carries no Mention. This is the assertion the
         // port satisfied by hardcoding `"tag": []`, and it has to keep passing —
         // an empty array here means "nobody", not "not implemented".
@@ -3333,9 +3539,8 @@ mod tests {
     /// is pinned here rather than left to the next reader to infer.
     #[tokio::test]
     async fn remote_community_default_hashtag_is_applied_and_absence_clears_it() {
-        let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://piefed@localhost/piefed".to_string()
-        });
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://piefed@localhost/piefed".to_string());
         let pool = match sqlx::PgPool::connect(&db_url).await {
             Ok(p) => p,
             Err(_) => {
@@ -3424,9 +3629,8 @@ mod tests {
     /// real Postgres dev DB (DATABASE_URL) so it exercises the full stack.
     #[tokio::test]
     async fn signed_follow_roundtrip() {
-        let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://piefed:piefed@localhost/piefed".to_string()
-        });
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://piefed:piefed@localhost/piefed".to_string());
         let pool = match sqlx::PgPool::connect(&db_url).await {
             Ok(p) => p,
             Err(_) => {
@@ -3463,26 +3667,24 @@ mod tests {
             RETURNING id
             "#,
         )
-            .bind(&target_name)
-            .bind(format!("{}@test.local", target_name))
-            .bind("x")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        .bind(&target_name)
+        .bind(format!("{}@test.local", target_name))
+        .bind("x")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let target_url = format!("{}/u/{}", base_url(), target_name);
         // The Follow handler looks up the target via find_local_actor_by_url,
         // which requires the local user row's ap_profile_id to be set. The
         // test user above was created by direct SQL without provisioning, so
         // set ap_profile_id/ap_public_url explicitly to the actor URL.
         let target_actor_url = format!("{}/u/{}", base_url(), target_name);
-        sqlx::query(
-            "UPDATE \"user\" SET ap_profile_id = $1, ap_public_url = $1 WHERE id = $2",
-        )
-        .bind(&target_actor_url)
-        .bind(target_user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE \"user\" SET ap_profile_id = $1, ap_public_url = $1 WHERE id = $2")
+            .bind(&target_actor_url)
+            .bind(target_user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Build the Follow activity
         let follow_id = format!("{}/activities/follow/{}", base_url(), gibberish(12));
@@ -3507,7 +3709,8 @@ mod tests {
         .unwrap();
 
         // Replay as an incoming request
-        let mut incoming: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut incoming: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for (k, v) in &headers {
             incoming.insert(k.to_lowercase(), v.clone());
         }
@@ -3532,12 +3735,7 @@ mod tests {
 
         // Verify the signature against the registered public key
         let verify_result = crate::http_signature::verify_request(
-            "post",
-            "/inbox",
-            &incoming,
-            signature,
-            &pub_pem,
-            &body,
+            "post", "/inbox", &incoming, signature, &pub_pem, &body,
         );
         if let Err(e) = verify_result {
             panic!("signature verification failed: {:?}", e);
@@ -3574,7 +3772,11 @@ mod tests {
             .unwrap()
             .expect("remote actor should resolve after upsert");
         let result = handle_follow(&pool, &payload, &remote_row).await;
-        assert!(result.is_ok(), "inbox processing failed: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "inbox processing failed: {:?}",
+            result.err()
+        );
 
         // A follow record must exist: the remote actor (a "user" row created
         // by upsert_remote_actor) must have been added to the target's
@@ -3591,13 +3793,12 @@ mod tests {
         .unwrap();
         assert_eq!(follow_count, 1, "Follow must create a user_follower row");
         // Also confirm the target is the user we provisioned
-        let target_check: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM user_follower WHERE user_id = $1",
-        )
-        .bind(target_user_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let target_check: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_follower WHERE user_id = $1")
+                .bind(target_user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(target_check, 1, "target user must be the follow target");
 
         // An Accept reply must be enqueued for delivery to the follower.

@@ -138,8 +138,7 @@ struct CountRow {
 // WebSocket support (preserved from original)
 // ---------------------------------------------------------------------------
 
-pub type ChatState =
-    Arc<RwLock<HashMap<String, broadcast::Sender<String>>>>;
+pub type ChatState = Arc<RwLock<HashMap<String, broadcast::Sender<String>>>>;
 
 /// Process-global chat hub, lazily initialized. Handlers only need
 /// `State<PgPool>`; the broadcast registry lives here so the router can stay
@@ -263,7 +262,10 @@ async fn handle_socket(
     if let Some(Ok(Message::Text(text))) = join {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
             if parsed.get("type").and_then(|t| t.as_str()) == Some("join") {
-                if let (Some(user), Some(cid)) = (user.clone(), parsed.get("conversation_id").and_then(|c| c.as_i64())) {
+                if let (Some(user), Some(cid)) = (
+                    user.clone(),
+                    parsed.get("conversation_id").and_then(|c| c.as_i64()),
+                ) {
                     // Membership check against the DB.
                     let is_member: bool = sqlx::query_scalar(
                         "SELECT EXISTS(SELECT 1 FROM conversation_member WHERE conversation_id = $1 AND user_id = $2)",
@@ -277,13 +279,17 @@ async fn handle_socket(
                     if is_member {
                         joined = true;
                         let mut tx = chat_state.write().await;
-                        let tx = tx.entry(cid.to_string()).or_insert_with(|| broadcast::channel(128).0);
+                        let tx = tx
+                            .entry(cid.to_string())
+                            .or_insert_with(|| broadcast::channel(128).0);
                         let mut rx = tx.subscribe();
                         drop(tx);
 
                         let _ = sender
                             .send(Message::Text(
-                                json!({"type": "joined", "conversation_id": cid}).to_string().into(),
+                                json!({"type": "joined", "conversation_id": cid})
+                                    .to_string()
+                                    .into(),
                             ))
                             .await;
 
@@ -299,13 +305,18 @@ async fn handle_socket(
                         while let Some(Ok(frame)) = receiver.next().await {
                             match frame {
                                 Message::Text(text) => {
-                                    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                    let Ok(parsed) =
+                                        serde_json::from_str::<serde_json::Value>(&text)
+                                    else {
                                         continue;
                                     };
-                                    if parsed.get("type").and_then(|t| t.as_str()) != Some("message") {
+                                    if parsed.get("type").and_then(|t| t.as_str())
+                                        != Some("message")
+                                    {
                                         continue;
                                     }
-                                    let Some(body) = parsed.get("body").and_then(|b| b.as_str()) else {
+                                    let Some(body) = parsed.get("body").and_then(|b| b.as_str())
+                                    else {
                                         continue;
                                     };
                                     if body.trim().is_empty() {
@@ -354,7 +365,9 @@ async fn handle_socket(
                     } else {
                         let _ = sender
                             .send(Message::Text(
-                                json!({"type": "error", "error": "not a member"}).to_string().into(),
+                                json!({"type": "error", "error": "not a member"})
+                                    .to_string()
+                                    .into(),
                             ))
                             .await;
                         let _ = sender.send(Message::Close(None)).await;
@@ -435,21 +448,17 @@ pub async fn create_conversation(
         .await?;
 
         // Add both members
-        sqlx::query(
-            "INSERT INTO conversation_member (conversation_id, user_id) VALUES ($1, $2)",
-        )
-        .bind(conv.id)
-        .bind(auth_user.user_id)
-        .execute(&pool)
-        .await?;
+        sqlx::query("INSERT INTO conversation_member (conversation_id, user_id) VALUES ($1, $2)")
+            .bind(conv.id)
+            .bind(auth_user.user_id)
+            .execute(&pool)
+            .await?;
 
-        sqlx::query(
-            "INSERT INTO conversation_member (conversation_id, user_id) VALUES ($1, $2)",
-        )
-        .bind(conv.id)
-        .bind(recipient.user_id)
-        .execute(&pool)
-        .await?;
+        sqlx::query("INSERT INTO conversation_member (conversation_id, user_id) VALUES ($1, $2)")
+            .bind(conv.id)
+            .bind(recipient.user_id)
+            .execute(&pool)
+            .await?;
 
         conv.id
     };
@@ -468,12 +477,10 @@ pub async fn create_conversation(
     .await?;
 
     // Update conversation timestamp
-    sqlx::query(
-        "UPDATE conversation SET updated_at = NOW() WHERE id = $1",
-    )
-    .bind(conversation_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("UPDATE conversation SET updated_at = NOW() WHERE id = $1")
+        .bind(conversation_id)
+        .execute(&pool)
+        .await?;
 
     // Fetch conversation details for response
     let conv = sqlx::query_as::<_, ConversationRow>(
@@ -524,9 +531,12 @@ pub async fn list_conversations(
     .await?;
 
     // Fetch conversations with last message preview
-    let rows: Vec<(i64, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> =
-        sqlx::query_as(
-            r#"
+    let rows: Vec<(
+        i64,
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        r#"
             SELECT c.id, c.created_at, c.updated_at
             FROM conversation c
             INNER JOIN conversation_member cm ON cm.conversation_id = c.id
@@ -534,12 +544,12 @@ pub async fn list_conversations(
             ORDER BY c.updated_at DESC
             LIMIT $2 OFFSET $3
             "#,
-        )
-        .bind(auth_user.user_id)
-        .bind(per_page)
-        .bind(offset)
-        .fetch_all(&pool)
-        .await?;
+    )
+    .bind(auth_user.user_id)
+    .bind(per_page)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
 
     let mut conversations = Vec::with_capacity(rows.len());
     for (id, created_at, updated_at) in rows {
@@ -753,13 +763,11 @@ pub async fn leave_conversation(
     }
 
     // Remove the user from the conversation
-    sqlx::query(
-        "DELETE FROM conversation_member WHERE conversation_id = $1 AND user_id = $2",
-    )
-    .bind(conversation_id)
-    .bind(auth_user.user_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("DELETE FROM conversation_member WHERE conversation_id = $1 AND user_id = $2")
+        .bind(conversation_id)
+        .bind(auth_user.user_id)
+        .execute(&pool)
+        .await?;
 
     Ok(Json(SuccessResponse { success: true }))
 }
@@ -783,16 +791,17 @@ pub async fn delete_message(
     Json(req): Json<DeleteMessageRequest>,
 ) -> AppResult<Json<SuccessResponse>> {
     // Fetch the message and confirm it belongs to this conversation.
-    let msg: Option<(i64, Option<i64>)> = sqlx::query_as(
-        "SELECT user_id, conversation_id FROM chat_message WHERE id = $1",
-    )
-    .bind(message_id)
-    .fetch_optional(&pool)
-    .await?;
-    let (sender_id, actual_conv) = msg
-        .ok_or_else(|| AppError::NotFound("Message not found".into()))?;
+    let msg: Option<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT user_id, conversation_id FROM chat_message WHERE id = $1")
+            .bind(message_id)
+            .fetch_optional(&pool)
+            .await?;
+    let (sender_id, actual_conv) =
+        msg.ok_or_else(|| AppError::NotFound("Message not found".into()))?;
     if actual_conv != Some(conversation_id) {
-        return Err(AppError::NotFound("Message not found in conversation".into()));
+        return Err(AppError::NotFound(
+            "Message not found in conversation".into(),
+        ));
     }
 
     // Permission: the sender, any conversation member, a moderator of a
@@ -821,18 +830,8 @@ pub async fn delete_message(
         !moderated.is_empty()
     };
 
-    let is_admin: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM user_role ur
-            JOIN role r ON r.id = ur.role_id
-            WHERE ur.user_id = $1 AND LOWER(r.name) = 'admin'
-        )
-        "#,
-    )
-    .bind(auth_user.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let is_admin: bool =
+        ferrisfeed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
 
     if auth_user.user_id != sender_id && !is_member && !is_mod && !is_admin {
         return Err(AppError::Forbidden("Forbidden".into()));
@@ -844,13 +843,11 @@ pub async fn delete_message(
         .replace_with
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "[deleted]".to_string());
-    sqlx::query(
-        "UPDATE chat_message SET body = $1 WHERE id = $2",
-    )
-    .bind(replacement)
-    .bind(message_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("UPDATE chat_message SET body = $1 WHERE id = $2")
+        .bind(replacement)
+        .bind(message_id)
+        .execute(&pool)
+        .await?;
 
     Ok(Json(SuccessResponse { success: true }))
 }
@@ -873,7 +870,9 @@ pub async fn report_conversation(
     Json(req): Json<ReportConversationRequest>,
 ) -> AppResult<Json<SuccessResponse>> {
     if req.reasons.trim().is_empty() {
-        return Err(AppError::Validation("Report reasons cannot be empty".into()));
+        return Err(AppError::Validation(
+            "Report reasons cannot be empty".into(),
+        ));
     }
 
     let is_member: bool = sqlx::query_scalar(
@@ -884,18 +883,8 @@ pub async fn report_conversation(
     .fetch_one(&pool)
     .await?;
 
-    let is_admin: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM user_role ur
-            JOIN role r ON r.id = ur.role_id
-            WHERE ur.user_id = $1 AND LOWER(r.name) = 'admin'
-        )
-        "#,
-    )
-    .bind(auth_user.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let is_admin: bool =
+        ferrisfeed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
 
     if !is_member && !is_admin {
         return Err(AppError::Forbidden("Forbidden".into()));
@@ -932,15 +921,7 @@ pub async fn report_conversation(
         .await?;
 
     // Notify site admins (notif_type 20 = NOTIF_REPORT).
-    let admins: Vec<i64> = sqlx::query_scalar(
-        r#"
-        SELECT ur.user_id FROM user_role ur
-        JOIN role r ON r.id = ur.role_id
-        WHERE LOWER(r.name) = 'admin'
-        "#,
-    )
-    .fetch_all(&pool)
-    .await?;
+    let admins = ferrisfeed_backend::post::admin_ids(&pool).await?;
 
     for admin_id in admins {
         // pyfedi: NOTIF_REPORT (20) with subtype 'chat_conversation_reported'
@@ -1032,13 +1013,11 @@ pub async fn ban_from_mod(
     .await?;
 
     for conv in convs {
-        sqlx::query(
-            "DELETE FROM conversation_member WHERE conversation_id = $1 AND user_id = $2",
-        )
-        .bind(conv)
-        .bind(req.user_id)
-        .execute(&pool)
-        .await?;
+        sqlx::query("DELETE FROM conversation_member WHERE conversation_id = $1 AND user_id = $2")
+            .bind(conv)
+            .bind(req.user_id)
+            .execute(&pool)
+            .await?;
     }
 
     Ok(Json(SuccessResponse { success: true }))
@@ -1062,18 +1041,8 @@ pub async fn block_instance(
     .fetch_one(&pool)
     .await?;
 
-    let is_admin: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM user_role ur
-            JOIN role r ON r.id = ur.role_id
-            WHERE ur.user_id = $1 AND LOWER(r.name) = 'admin'
-        )
-        "#,
-    )
-    .bind(auth_user.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let is_admin: bool =
+        ferrisfeed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
 
     if !is_member && !is_admin {
         return Err(AppError::Forbidden("Forbidden".into()));
@@ -1095,8 +1064,8 @@ pub async fn block_instance(
     .fetch_optional(&pool)
     .await?;
 
-    let instance_id = other_instance
-        .ok_or_else(|| AppError::NotFound("No remote participant found".into()))?;
+    let instance_id =
+        other_instance.ok_or_else(|| AppError::NotFound("No remote participant found".into()))?;
 
     sqlx::query(
         r#"

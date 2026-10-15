@@ -1,4 +1,7 @@
-use axum::{extract::{Path, State}, Json};
+use axum::{
+    extract::{Path, State},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use sqlx::PgPool;
@@ -132,26 +135,22 @@ pub async fn get_reactions(
     }
 
     let reactions = match target_type.as_str() {
-        "post" => {
-            sqlx::query_scalar::<_, Option<JsonValue>>(
-                "SELECT emoji_reactions FROM post WHERE id = $1",
-            )
-            .bind(target_id)
-            .fetch_optional(&pool)
-            .await?
-            .flatten()
-            .unwrap_or_else(|| json!({}))
-        }
-        "comment" => {
-            sqlx::query_scalar::<_, Option<JsonValue>>(
-                "SELECT emoji_reactions FROM post_reply WHERE id = $1",
-            )
-            .bind(target_id)
-            .fetch_optional(&pool)
-            .await?
-            .flatten()
-            .unwrap_or_else(|| json!({}))
-        }
+        "post" => sqlx::query_scalar::<_, Option<JsonValue>>(
+            "SELECT emoji_reactions FROM post WHERE id = $1",
+        )
+        .bind(target_id)
+        .fetch_optional(&pool)
+        .await?
+        .flatten()
+        .unwrap_or_else(|| json!({})),
+        "comment" => sqlx::query_scalar::<_, Option<JsonValue>>(
+            "SELECT emoji_reactions FROM post_reply WHERE id = $1",
+        )
+        .bind(target_id)
+        .fetch_optional(&pool)
+        .await?
+        .flatten()
+        .unwrap_or_else(|| json!({})),
         _ => unreachable!(),
     };
 

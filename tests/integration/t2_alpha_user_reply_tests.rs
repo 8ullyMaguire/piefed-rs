@@ -42,7 +42,11 @@ async fn register(client: &reqwest::Client, username: &str) -> String {
         .send()
         .await
         .expect("register failed");
-    assert!(resp.status().is_success(), "register failed: {}", resp.text().await.unwrap_or_default());
+    assert!(
+        resp.status().is_success(),
+        "register failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.expect("non-JSON register");
     v["token"].as_str().expect("no token").to_string()
 }
@@ -59,11 +63,20 @@ async fn create_community(client: &reqwest::Client, name: &str, token: &str) -> 
         .send()
         .await
         .expect("create community failed");
-    assert!(resp.status().is_success(), "create community failed: {}", resp.text().await.unwrap_or_default());
+    assert!(
+        resp.status().is_success(),
+        "create community failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     resp.json().await.expect("non-JSON community")
 }
 
-async fn create_post(client: &reqwest::Client, community_id: i64, title: &str, token: &str) -> Value {
+async fn create_post(
+    client: &reqwest::Client,
+    community_id: i64,
+    title: &str,
+    token: &str,
+) -> Value {
     let resp = client
         .post(format!("{}/api/posts", base_url()))
         .header("Authorization", format!("Bearer {token}"))
@@ -75,7 +88,11 @@ async fn create_post(client: &reqwest::Client, community_id: i64, title: &str, t
         .send()
         .await
         .expect("create post failed");
-    assert!(resp.status().is_success(), "create post failed: {}", resp.text().await.unwrap_or_default());
+    assert!(
+        resp.status().is_success(),
+        "create post failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     resp.json().await.expect("non-JSON post")
 }
 
@@ -94,9 +111,18 @@ async fn alpha_user_me_roundtrip() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "user/me not 200: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "user/me not 200: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.unwrap();
-    assert_eq!(v["person_view"]["person"]["user_name"], json!(name), "wrong username");
+    assert_eq!(
+        v["person_view"]["person"]["user_name"],
+        json!(name),
+        "wrong username"
+    );
 }
 
 #[tokio::test]
@@ -109,9 +135,18 @@ async fn alpha_user_get_by_name() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "user get not 200: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "user get not 200: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.unwrap();
-    assert_eq!(v["person_view"]["person"]["user_name"], json!(name), "wrong username");
+    assert_eq!(
+        v["person_view"]["person"]["user_name"],
+        json!(name),
+        "wrong username"
+    );
 }
 
 #[tokio::test]
@@ -126,7 +161,12 @@ async fn alpha_user_login_logout() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "login not 200: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "login not 200: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.unwrap();
     assert!(v["jwt"].is_string(), "no jwt in login response");
     // logout via alpha
@@ -136,7 +176,11 @@ async fn alpha_user_login_logout() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_success(), "logout failed: {}", resp.text().await.unwrap_or_default());
+    assert!(
+        resp.status().is_success(),
+        "logout failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -180,7 +224,12 @@ async fn alpha_user_block_unblock() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "block failed: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "block failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["blocked"], json!(true), "blocked not true");
     // unblock
@@ -191,7 +240,11 @@ async fn alpha_user_block_unblock() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_success(), "unblock failed: {}", resp.text().await.unwrap_or_default());
+    assert!(
+        resp.status().is_success(),
+        "unblock failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let _ = tb;
 }
 
@@ -212,9 +265,16 @@ async fn alpha_comment_crud_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "create comment failed: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "create comment failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.unwrap();
-    let cid = v["comment_view"]["comment"]["id"].as_i64().expect("no comment id");
+    let cid = v["comment_view"]["comment"]["id"]
+        .as_i64()
+        .expect("no comment id");
     // get
     let resp = client
         .get(format!("{}/api/alpha/comment?id={}", base_url(), cid))
@@ -223,10 +283,17 @@ async fn alpha_comment_crud_flow() {
         .unwrap();
     assert_eq!(resp.status(), 200, "get comment failed");
     let v: Value = resp.json().await.unwrap();
-    assert_eq!(v["comment_view"]["comment"]["content"], json!("first comment"));
+    assert_eq!(
+        v["comment_view"]["comment"]["content"],
+        json!("first comment")
+    );
     // list
     let resp = client
-        .get(format!("{}/api/alpha/comment/list?post_id={}", base_url(), post_id))
+        .get(format!(
+            "{}/api/alpha/comment/list?post_id={}",
+            base_url(),
+            post_id
+        ))
         .send()
         .await
         .unwrap();
@@ -242,9 +309,17 @@ async fn alpha_comment_crud_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "edit comment failed: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "edit comment failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.unwrap();
-    assert_eq!(v["comment_view"]["comment"]["content"], json!("edited comment"));
+    assert_eq!(
+        v["comment_view"]["comment"]["content"],
+        json!("edited comment")
+    );
     // delete
     let resp = client
         .post(format!("{}/api/alpha/comment/delete", base_url()))
@@ -253,7 +328,11 @@ async fn alpha_comment_crud_flow() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_success(), "delete comment failed: {}", resp.text().await.unwrap_or_default());
+    assert!(
+        resp.status().is_success(),
+        "delete comment failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -283,7 +362,12 @@ async fn alpha_comment_like() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "like failed: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "like failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["comment_view"]["my_vote"], json!(1), "my_vote not 1");
     // revert with score 0
@@ -296,7 +380,10 @@ async fn alpha_comment_like() {
         .unwrap();
     assert!(resp.status().is_success(), "revert like failed");
     let v: Value = resp.json().await.unwrap();
-    assert!(v["comment_view"]["my_vote"].is_null() || v["comment_view"]["my_vote"] == json!(0), "vote not reverted");
+    assert!(
+        v["comment_view"]["my_vote"].is_null() || v["comment_view"]["my_vote"] == json!(0),
+        "vote not reverted"
+    );
 }
 
 #[tokio::test]
@@ -326,7 +413,12 @@ async fn alpha_comment_report() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "report failed: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "report failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     // list reports
     let resp = client
         .get(format!("{}/api/alpha/comment/report/list", base_url()))
@@ -379,7 +471,11 @@ async fn alpha_user_follow_unfollow() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_success(), "follow failed: {}", resp.text().await.unwrap_or_default());
+    assert!(
+        resp.status().is_success(),
+        "follow failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let resp = client
         .post(format!("{}/api/alpha/user/unfollow", base_url()))
         .header("Authorization", format!("Bearer {ta}"))
@@ -387,7 +483,11 @@ async fn alpha_user_follow_unfollow() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_success(), "unfollow failed: {}", resp.text().await.unwrap_or_default());
+    assert!(
+        resp.status().is_success(),
+        "unfollow failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -431,9 +531,16 @@ async fn a_moderator_can_change_a_replys_collapsibility() {
         .send()
         .await
         .expect("reply failed");
-    assert_eq!(resp.status(), 200, "create reply: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "create reply: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let v: Value = resp.json().await.expect("non-JSON reply");
-    let cid = v["comment_view"]["comment"]["id"].as_i64().expect("no comment id");
+    let cid = v["comment_view"]["comment"]["id"]
+        .as_i64()
+        .expect("no comment id");
 
     // An ordinary user may not change it.
     let resp = client

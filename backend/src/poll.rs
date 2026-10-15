@@ -1,4 +1,7 @@
-use axum::{extract::{Path, State}, Json};
+use axum::{
+    extract::{Path, State},
+    Json,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -68,11 +71,10 @@ pub async fn create(
     }
 
     // Verify the post exists and the user owns it
-    let post_user_id: Option<i64> =
-        sqlx::query_scalar("SELECT user_id FROM post WHERE id = $1")
-            .bind(req.post_id)
-            .fetch_optional(&pool)
-            .await?;
+    let post_user_id: Option<i64> = sqlx::query_scalar("SELECT user_id FROM post WHERE id = $1")
+        .bind(req.post_id)
+        .fetch_optional(&pool)
+        .await?;
 
     match post_user_id {
         Some(owner_id) if owner_id == auth.user_id => {}
@@ -81,26 +83,24 @@ pub async fn create(
     }
 
     // Verify no poll already exists for this post
-    let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT post_id FROM poll WHERE post_id = $1",
-    )
-    .bind(req.post_id)
-    .fetch_optional(&pool)
-    .await?;
+    let existing: Option<i64> = sqlx::query_scalar("SELECT post_id FROM poll WHERE post_id = $1")
+        .bind(req.post_id)
+        .fetch_optional(&pool)
+        .await?;
 
     if existing.is_some() {
-        return Err(AppError::Conflict("Poll already exists for this post".into()));
+        return Err(AppError::Conflict(
+            "Poll already exists for this post".into(),
+        ));
     }
 
     // Create poll
-    sqlx::query(
-        "INSERT INTO poll (post_id, end_poll, mode) VALUES ($1, $2, $3)",
-    )
-    .bind(req.post_id)
-    .bind(req.end_poll)
-    .bind(mode)
-    .execute(&pool)
-    .await?;
+    sqlx::query("INSERT INTO poll (post_id, end_poll, mode) VALUES ($1, $2, $3)")
+        .bind(req.post_id)
+        .bind(req.end_poll)
+        .bind(mode)
+        .execute(&pool)
+        .await?;
 
     // Create choices
     let mut choices = Vec::new();
@@ -142,22 +142,18 @@ pub async fn vote(
     }
 
     // Look up which poll these choices belong to
-    let post_id: i64 = sqlx::query_scalar(
-        "SELECT post_id FROM poll_choice WHERE id = $1",
-    )
-    .bind(req.poll_choice_ids[0])
-    .fetch_optional(&pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Poll choice not found".into()))?;
+    let post_id: i64 = sqlx::query_scalar("SELECT post_id FROM poll_choice WHERE id = $1")
+        .bind(req.poll_choice_ids[0])
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Poll choice not found".into()))?;
 
     // Verify all choices belong to the same poll
     for &choice_id in &req.poll_choice_ids[1..] {
-        let cid: Option<i64> = sqlx::query_scalar(
-            "SELECT post_id FROM poll_choice WHERE id = $1",
-        )
-        .bind(choice_id)
-        .fetch_optional(&pool)
-        .await?;
+        let cid: Option<i64> = sqlx::query_scalar("SELECT post_id FROM poll_choice WHERE id = $1")
+            .bind(choice_id)
+            .fetch_optional(&pool)
+            .await?;
         if cid != Some(post_id) {
             return Err(AppError::Validation(
                 "All choices must belong to the same poll".into(),
@@ -166,13 +162,12 @@ pub async fn vote(
     }
 
     // Get poll info
-    let poll_info: (Option<DateTime<Utc>>, String) = sqlx::query_as(
-        "SELECT end_poll, mode FROM poll WHERE post_id = $1",
-    )
-    .bind(post_id)
-    .fetch_optional(&pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Poll not found".into()))?;
+    let poll_info: (Option<DateTime<Utc>>, String) =
+        sqlx::query_as("SELECT end_poll, mode FROM poll WHERE post_id = $1")
+            .bind(post_id)
+            .fetch_optional(&pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Poll not found".into()))?;
 
     let (end_poll, mode) = poll_info;
 
@@ -201,13 +196,11 @@ pub async fn vote(
 
     // Insert new votes
     for &choice_id in &req.poll_choice_ids {
-        sqlx::query(
-            "INSERT INTO poll_choice_vote (poll_choice_id, user_id) VALUES ($1, $2)",
-        )
-        .bind(choice_id)
-        .bind(auth.user_id)
-        .execute(&pool)
-        .await?;
+        sqlx::query("INSERT INTO poll_choice_vote (poll_choice_id, user_id) VALUES ($1, $2)")
+            .bind(choice_id)
+            .bind(auth.user_id)
+            .execute(&pool)
+            .await?;
     }
 
     // Update vote counts on poll_choice
@@ -237,13 +230,12 @@ pub async fn get_poll_results(
 }
 
 async fn get_poll_results_inner(pool: &PgPool, post_id: i64) -> AppResult<Json<PollResponse>> {
-    let poll_info: (Option<DateTime<Utc>>, String) = sqlx::query_as(
-        "SELECT end_poll, mode FROM poll WHERE post_id = $1",
-    )
-    .bind(post_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Poll not found".into()))?;
+    let poll_info: (Option<DateTime<Utc>>, String) =
+        sqlx::query_as("SELECT end_poll, mode FROM poll WHERE post_id = $1")
+            .bind(post_id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Poll not found".into()))?;
 
     let (end_poll, mode) = poll_info;
 

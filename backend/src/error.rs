@@ -5,28 +5,28 @@ use serde_json::json;
 pub enum AppError {
     #[error("Authentication required")]
     Unauthorized,
-    
+
     #[error("Invalid or expired token")]
     InvalidToken,
-    
+
     #[error("Forbidden: {0}")]
     Forbidden(String),
-    
+
     #[error("Not found: {0}")]
     NotFound(String),
-    
+
     #[error("Conflict: {0}")]
     Conflict(String),
-    
+
     #[error("Validation error: {0}")]
     Validation(String),
-    
+
     #[error("Bad request: {0}")]
     BadRequest(String),
-    
+
     #[error("Internal server error")]
     Internal(#[from] anyhow::Error),
-    
+
     #[error("Database error")]
     Database(#[from] sqlx::Error),
 }
@@ -43,14 +43,20 @@ impl IntoResponse for AppError {
             AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             AppError::Internal(e) => {
                 tracing::error!("Internal error: {:?}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".to_string(),
+                )
             }
             AppError::Database(e) => {
                 tracing::error!("Database error: {:?}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Database error".to_string(),
+                )
             }
         };
-        
+
         (status, Json(json!({ "error": message }))).into_response()
     }
 }

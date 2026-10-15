@@ -288,7 +288,12 @@ async fn other_member(pool: &PgPool, conversation_id: i64, sender_id: i64) -> Ap
     .ok_or_else(|| AppError::NotFound("Conversation member not found".to_string()))
 }
 
-fn pm_json(row: &MessageRow, creator: &PersonRow, recipient: &PersonRow, local: bool) -> PrivateMessageView {
+fn pm_json(
+    row: &MessageRow,
+    creator: &PersonRow,
+    recipient: &PersonRow,
+    local: bool,
+) -> PrivateMessageView {
     PrivateMessageView {
         private_message: PrivateMessage {
             id: row.id,
@@ -334,13 +339,11 @@ async fn fetch_message_for(
     user_id: i64,
     as_sender: bool,
 ) -> AppResult<MessageRow> {
-    let row = sqlx::query_as::<_, MessageRow>(
-        &format!("{} WHERE cm.id = $1", MESSAGE_SELECT),
-    )
-    .bind(message_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("Private message {} not found", message_id)))?;
+    let row = sqlx::query_as::<_, MessageRow>(&format!("{} WHERE cm.id = $1", MESSAGE_SELECT))
+        .bind(message_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Private message {} not found", message_id)))?;
 
     let is_member = is_member_of(pool, row.conversation_id, user_id).await?;
     if !is_member {
@@ -377,35 +380,23 @@ async fn is_member_of(pool: &PgPool, conversation_id: i64, user_id: i64) -> AppR
 }
 
 async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    let is_admin: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM user_role ur
-            JOIN role r ON r.id = ur.role_id
-            WHERE ur.user_id = $1 AND LOWER(r.name) = 'admin'
-        )
-        "#,
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-    if !is_admin {
-        return Err(AppError::Forbidden("incorrect login".to_string()));
+    // One definition, in the lib: ferrisfeed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
+    // `Admin` role). Nine copies of this question lived in this crate with two
+    // different rules, and two of them compared `r.name = 'admin'` case-sensitively
+    // while upstream's role is `'Admin'` -- so they could never have matched it.
+    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
+        return Ok(());
     }
-    Ok(())
+    Err(AppError::Forbidden("incorrect login".to_string()))
 }
 
 /// Notify every admin about a private message / conversation report.
-async fn notify_admins(pool: &PgPool, reporter_id: i64, targets: &serde_json::Value) -> AppResult<()> {
-    let admin_ids: Vec<i64> = sqlx::query_scalar(
-        r#"
-        SELECT DISTINCT ur.user_id
-        FROM user_role ur JOIN role r ON r.id = ur.role_id
-        WHERE LOWER(r.name) = 'admin'
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
+async fn notify_admins(
+    pool: &PgPool,
+    reporter_id: i64,
+    targets: &serde_json::Value,
+) -> AppResult<()> {
+    let admin_ids = ferrisfeed_backend::post::admin_ids(pool).await?;
 
     for admin_id in admin_ids {
         // pyfedi: NOTIF_REPORT (20), subtype 'chat_conversation_reported'
@@ -422,10 +413,12 @@ async fn notify_admins(pool: &PgPool, reporter_id: i64, targets: &serde_json::Va
         .bind(targets)
         .execute(pool)
         .await?;
-        sqlx::query("UPDATE \"user\" SET unread_notifications = unread_notifications + 1 WHERE id = $1")
-            .bind(admin_id)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE \"user\" SET unread_notifications = unread_notifications + 1 WHERE id = $1",
+        )
+        .bind(admin_id)
+        .execute(pool)
+        .await?;
     }
     Ok(())
 }
@@ -444,7 +437,11 @@ pub async fn list(
     let unread_only = params.unread_only.unwrap_or(false);
     let offset = (page - 1) * limit;
 
-    let unread_sql = if unread_only { "AND cm.read = FALSE" } else { "" };
+    let unread_sql = if unread_only {
+        "AND cm.read = FALSE"
+    } else {
+        ""
+    };
 
     let query_sql = format!(
         r#"
@@ -691,8 +688,8 @@ pub async fn create(
     .bind(req.recipient_id)
     .fetch_optional(&pool)
     .await?;
-    let (_, receive_mode, deleted) = recipient_info
-        .ok_or_else(|| AppError::NotFound("Recipient not found".to_string()))?;
+    let (_, receive_mode, deleted) =
+        recipient_info.ok_or_else(|| AppError::NotFound("Recipient not found".to_string()))?;
     if deleted {
         return Err(AppError::BadRequest("Recipient not found".to_string()));
     }
@@ -794,10 +791,12 @@ pub async fn create(
     .execute(&pool)
     .await?;
 
-    sqlx::query("UPDATE \"user\" SET unread_notifications = unread_notifications + 1 WHERE id = $1")
-        .bind(req.recipient_id)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "UPDATE \"user\" SET unread_notifications = unread_notifications + 1 WHERE id = $1",
+    )
+    .bind(req.recipient_id)
+    .execute(&pool)
+    .await?;
 
     let view = message_row_to_view(&pool, &message).await?;
     Ok(Json(PrivateMessageResponse {
@@ -1040,7 +1039,11 @@ pub async fn report_list(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let unresolved_only = params.unresolved_only.unwrap_or(true);
     let offset = (page - 1) * limit;
-    let unresolved_sql = if unresolved_only { "AND r.status < 3" } else { "" };
+    let unresolved_sql = if unresolved_only {
+        "AND r.status < 3"
+    } else {
+        ""
+    };
 
     // pyfedi precedence: private_message_id > conversation_id > all.
     let (rows, total): (Vec<ReportRow>, i64) = if let Some(pmid) = params.private_message_id {
@@ -1175,7 +1178,11 @@ pub async fn conversation_report_list(
     let unresolved_only = params.unresolved_only.unwrap_or(true);
     let message_history_limit = params.message_history_limit.unwrap_or(5).clamp(1, 50);
     let offset = (page - 1) * limit;
-    let unresolved_sql = if unresolved_only { "AND r.status < 3" } else { "" };
+    let unresolved_sql = if unresolved_only {
+        "AND r.status < 3"
+    } else {
+        ""
+    };
 
     let rows: Vec<ReportRow> = if let Some(cid) = params.conversation_id {
         let sql = format!(
@@ -1332,9 +1339,8 @@ pub async fn resolve_report(
     .fetch_optional(&pool)
     .await?;
 
-    let report = report.ok_or_else(|| {
-        AppError::BadRequest("invalid target of resolution".to_string())
-    })?;
+    let report =
+        report.ok_or_else(|| AppError::BadRequest("invalid target of resolution".to_string()))?;
 
     let msg_id = report.suspect_message_id.unwrap_or(0);
     let message = fetch_message_for_any(&pool, msg_id).await?;
@@ -1403,7 +1409,10 @@ pub fn router() -> Router<PgPool> {
         .route("/report/list", get(report_list))
         .route("/conversation/report/list", get(conversation_report_list))
         .route("/report/resolve", put(resolve_report))
-        .route("/conversation/report/resolve", put(resolve_conversation_report))
+        .route(
+            "/conversation/report/resolve",
+            put(resolve_conversation_report),
+        )
 }
 
 fn pm_report_view(row: &MessageRow, creator: &PersonRow, report: &ReportRow) -> serde_json::Value {

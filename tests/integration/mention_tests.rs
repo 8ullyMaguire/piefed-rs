@@ -155,7 +155,11 @@ async fn reply(client: &reqwest::Client, token: &str, post_id: i64, body: &str) 
 }
 
 /// Every `NOTIF_MENTION` row for one user about one comment.
-async fn mention_rows(pool: &PgPool, user_id: i64, comment_id: i64) -> Vec<(String, Option<String>, Value)> {
+async fn mention_rows(
+    pool: &PgPool,
+    user_id: i64,
+    comment_id: i64,
+) -> Vec<(String, Option<String>, Value)> {
     sqlx::query_as(
         r#"
         SELECT COALESCE(title, ''), subtype, COALESCE(targets, '{}'::jsonb)
@@ -250,7 +254,10 @@ async fn a_reply_naming_a_local_user_notifies_them_and_lands_in_their_mentions()
         &client,
         &author_token,
         post_id,
-        &format!("hello @{mentioned}@{} — please look at this", local_domain()),
+        &format!(
+            "hello @{mentioned}@{} — please look at this",
+            local_domain()
+        ),
     )
     .await;
 
@@ -473,13 +480,14 @@ async fn the_federated_create_names_the_recipients_and_reaches_the_remotes_inbox
         "a Mention is what a remote reader renders the link from: {remote_mention}"
     );
     assert_eq!(
-        remote_mention["name"], format!("@{remote_name}@{remote_domain}"),
+        remote_mention["name"],
+        format!("@{remote_name}@{remote_domain}"),
         "and the name is pyfedi's `mention_tag()`: {remote_mention}"
     );
     assert!(
-        object["cc"]
-            .as_array()
-            .is_some_and(|cc| cc.iter().any(|c| c.as_str() == Some(remote_public.as_str()))),
+        object["cc"].as_array().is_some_and(|cc| cc
+            .iter()
+            .any(|c| c.as_str() == Some(remote_public.as_str()))),
         "every recipient is appended to `cc` as well (`notes.py:158`): {object}"
     );
 

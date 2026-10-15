@@ -15,7 +15,7 @@ use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
 pub struct ListCommunitiesQuery {
-    pub sort: Option<String>,   // new | popular | alphabetical
+    pub sort: Option<String>, // new | popular | alphabetical
     pub search: Option<String>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
@@ -298,11 +298,7 @@ async fn build_community_response(
         .await
         .unwrap_or(false);
 
-        (
-            Some(member.is_some()),
-            member.flatten(),
-            Some(blocked),
-        )
+        (Some(member.is_some()), member.flatten(), Some(blocked))
     } else {
         (None, None, None)
     };
@@ -438,11 +434,7 @@ pub(crate) async fn posting_warning_for_community_instance(
 
 /// Ensure the user is owner (role=3) or moderator (role >= 2) of the community.
 /// Returns the role on success.
-async fn require_mod_or_owner(
-    pool: &PgPool,
-    user_id: i64,
-    community_id: i64,
-) -> AppResult<i32> {
+async fn require_mod_or_owner(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<i32> {
     let role = user_role(pool, user_id, community_id)
         .await?
         .ok_or_else(|| AppError::Forbidden("Forbidden".to_string()))?;
@@ -453,11 +445,7 @@ async fn require_mod_or_owner(
 }
 
 /// Ensure the user is owner (role=3) of the community.
-async fn require_owner(
-    pool: &PgPool,
-    user_id: i64,
-    community_id: i64,
-) -> AppResult<()> {
+async fn require_owner(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
     let role = user_role(pool, user_id, community_id)
         .await?
         .ok_or_else(|| AppError::Forbidden("Forbidden".to_string()))?;
@@ -612,12 +600,11 @@ pub async fn create(
     }
 
     // Check uniqueness
-    let exists = sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS(SELECT 1 FROM community WHERE name = $1)"#,
-    )
-    .bind(&req.name)
-    .fetch_one(&pool)
-    .await?;
+    let exists =
+        sqlx::query_scalar::<_, bool>(r#"SELECT EXISTS(SELECT 1 FROM community WHERE name = $1)"#)
+            .bind(&req.name)
+            .fetch_one(&pool)
+            .await?;
     if exists {
         return Err(AppError::Conflict("Community name already taken".into()));
     }
@@ -853,7 +840,9 @@ pub async fn join(
     .await?;
 
     if already_member {
-        return Err(AppError::Conflict("Already a member of this community".into()));
+        return Err(AppError::Conflict(
+            "Already a member of this community".into(),
+        ));
     }
 
     // Check if banned
@@ -961,13 +950,11 @@ pub async fn leave(
     }
 
     // Remove membership
-    sqlx::query(
-        r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#,
-    )
-    .bind(auth_user.user_id)
-    .bind(id)
-    .execute(&pool)
-    .await?;
+    sqlx::query(r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#)
+        .bind(auth_user.user_id)
+        .bind(id)
+        .execute(&pool)
+        .await?;
 
     // Decrement subscriptions_count (clamp to 0)
     sqlx::query(
@@ -1157,13 +1144,11 @@ pub async fn remove_moderator(
     }
 
     // Demote to member
-    sqlx::query(
-        r#"UPDATE community_member SET role = 1 WHERE user_id = $1 AND community_id = $2"#,
-    )
-    .bind(target_user_id)
-    .bind(id)
-    .execute(&pool)
-    .await?;
+    sqlx::query(r#"UPDATE community_member SET role = 1 WHERE user_id = $1 AND community_id = $2"#)
+        .bind(target_user_id)
+        .bind(id)
+        .execute(&pool)
+        .await?;
 
     Ok(Json(SuccessResponse {
         success: true,
@@ -1190,7 +1175,9 @@ pub async fn ban_user(
     // Cannot ban the owner
     let target_role = user_role(&pool, target_user_id, id).await?;
     if target_role == Some(3) {
-        return Err(AppError::BadRequest("Cannot ban the community owner".into()));
+        return Err(AppError::BadRequest(
+            "Cannot ban the community owner".into(),
+        ));
     }
 
     // Check if already banned
@@ -1203,7 +1190,9 @@ pub async fn ban_user(
     .await?;
 
     if already_banned {
-        return Err(AppError::Conflict("User is already banned from this community".into()));
+        return Err(AppError::Conflict(
+            "User is already banned from this community".into(),
+        ));
     }
 
     // Insert ban
@@ -1222,13 +1211,12 @@ pub async fn ban_user(
     .await?;
 
     // Remove from community_member
-    let deleted = sqlx::query(
-        r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#,
-    )
-    .bind(target_user_id)
-    .bind(id)
-    .execute(&pool)
-    .await?;
+    let deleted =
+        sqlx::query(r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#)
+            .bind(target_user_id)
+            .bind(id)
+            .execute(&pool)
+            .await?;
 
     // Decrement subscription count if they were a member
     if deleted.rows_affected() > 0 {
@@ -1260,16 +1248,17 @@ pub async fn unban_user(
 ) -> AppResult<Json<SuccessResponse>> {
     require_mod_or_owner(&pool, auth_user.user_id, id).await?;
 
-    let deleted = sqlx::query(
-        r#"DELETE FROM community_ban WHERE user_id = $1 AND community_id = $2"#,
-    )
-    .bind(target_user_id)
-    .bind(id)
-    .execute(&pool)
-    .await?;
+    let deleted =
+        sqlx::query(r#"DELETE FROM community_ban WHERE user_id = $1 AND community_id = $2"#)
+            .bind(target_user_id)
+            .bind(id)
+            .execute(&pool)
+            .await?;
 
     if deleted.rows_affected() == 0 {
-        return Err(AppError::NotFound("User is not banned from this community".into()));
+        return Err(AppError::NotFound(
+            "User is not banned from this community".into(),
+        ));
     }
 
     Ok(Json(SuccessResponse {
@@ -1299,13 +1288,11 @@ pub async fn toggle_block(
 
     if existing {
         // Remove block
-        sqlx::query(
-            r#"DELETE FROM community_block WHERE user_id = $1 AND community_id = $2"#,
-        )
-        .bind(auth_user.user_id)
-        .bind(id)
-        .execute(&pool)
-        .await?;
+        sqlx::query(r#"DELETE FROM community_block WHERE user_id = $1 AND community_id = $2"#)
+            .bind(auth_user.user_id)
+            .bind(id)
+            .execute(&pool)
+            .await?;
 
         Ok(Json(BlockResponse { blocked: false }))
     } else {
@@ -1323,13 +1310,12 @@ pub async fn toggle_block(
         .await?;
 
         // Also remove membership if they were a member
-        let was_member = sqlx::query(
-            r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#,
-        )
-        .bind(auth_user.user_id)
-        .bind(id)
-        .execute(&pool)
-        .await?;
+        let was_member =
+            sqlx::query(r#"DELETE FROM community_member WHERE user_id = $1 AND community_id = $2"#)
+                .bind(auth_user.user_id)
+                .bind(id)
+                .execute(&pool)
+                .await?;
 
         if was_member.rows_affected() > 0 {
             sqlx::query(
@@ -1362,7 +1348,9 @@ pub async fn report_community(
 
     // Validate inputs
     if req.reasons.trim().is_empty() {
-        return Err(AppError::Validation("Report reasons must not be empty".into()));
+        return Err(AppError::Validation(
+            "Report reasons must not be empty".into(),
+        ));
     }
 
     // Check for duplicate report by same user in last 24 hours
@@ -1454,7 +1442,10 @@ mod tests {
     fn instance_warning_follows_the_communitys_own() {
         assert_eq!(
             effective_posting_warnings("", "Be nice", "This instance is unmoderated"),
-            vec!["Be nice".to_string(), "This instance is unmoderated".to_string()]
+            vec![
+                "Be nice".to_string(),
+                "This instance is unmoderated".to_string()
+            ]
         );
     }
 
@@ -1479,7 +1470,8 @@ mod tests {
 
     #[test]
     fn test_create_request_deserialize() {
-        let json = r#"{"name": "test-community", "title": "Test Community", "description": "A test"}"#;
+        let json =
+            r#"{"name": "test-community", "title": "Test Community", "description": "A test"}"#;
         let req: CreateCommunityRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.name, "test-community");
         assert_eq!(req.title, "Test Community");
@@ -1550,8 +1542,8 @@ mod tests {
 
     #[test]
     fn test_list_members_query_deserialize() {
-        let q: ListMembersQuery = serde_json::from_str(r#"{"role": 2, "page": 2, "per_page": 10}"#)
-            .unwrap();
+        let q: ListMembersQuery =
+            serde_json::from_str(r#"{"role": 2, "page": 2, "per_page": 10}"#).unwrap();
         assert_eq!(q.role, Some(2));
         assert_eq!(q.page, Some(2));
         assert_eq!(q.per_page, Some(10));
@@ -1564,8 +1556,11 @@ mod tests {
 // which only main.rs declares, and that is how five copies of this decision came to
 // exist: each was written where its first caller happened to be able to reach one.
 
-
-pub(crate) async fn is_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
+pub(crate) async fn is_community_mod(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<bool> {
     let row = sqlx::query_as::<_, BoolRow>(
         r#"
         SELECT EXISTS(

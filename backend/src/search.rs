@@ -1,4 +1,7 @@
-use axum::{extract::{Query, State}, Json};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -88,7 +91,9 @@ pub async fn search(
     Query(params): Query<SearchParams>,
 ) -> AppResult<Json<SearchResponse>> {
     if params.q.trim().is_empty() {
-        return Err(AppError::Validation("Search query must not be empty".into()));
+        return Err(AppError::Validation(
+            "Search query must not be empty".into(),
+        ));
     }
 
     let search_type = params.search_type.as_deref().unwrap_or("all");
@@ -96,8 +101,10 @@ pub async fn search(
     let per_page: i64 = params.per_page.unwrap_or(20).min(100);
     let offset = (page - 1) * per_page;
 
-    let ts_query = format!("plainto_tsquery('simple', '{}')", 
-        params.q.replace('\'', "''"));
+    let ts_query = format!(
+        "plainto_tsquery('simple', '{}')",
+        params.q.replace('\'', "''")
+    );
 
     let search_all = search_type == "all";
     let search_posts = search_all || search_type == "post";
@@ -117,7 +124,17 @@ pub async fn search(
         .await
         .unwrap_or(0);
 
-        let rows: Vec<(i64, String, Option<String>, Option<String>, i32, i32, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(&format!(
+        let rows: Vec<(
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            i32,
+            i32,
+            String,
+            String,
+            chrono::DateTime<chrono::Utc>,
+        )> = sqlx::query_as(&format!(
             "SELECT p.id, p.title, p.url, p.body, p.score, p.reply_count, \
              c.name as community_name, u.user_name as author_name, p.created_at \
              FROM post p \
@@ -136,19 +153,31 @@ pub async fn search(
 
         posts = rows
             .into_iter()
-            .map(|(id, title, url, body, score, reply_count, community_name, author_name, created_at)| {
-                PostSearchResult {
+            .map(
+                |(
                     id,
                     title,
                     url,
                     body,
-                    score: score.into(),
-                    reply_count: reply_count.into(),
+                    score,
+                    reply_count,
                     community_name,
                     author_name,
                     created_at,
-                }
-            })
+                )| {
+                    PostSearchResult {
+                        id,
+                        title,
+                        url,
+                        body,
+                        score: score.into(),
+                        reply_count: reply_count.into(),
+                        community_name,
+                        author_name,
+                        created_at,
+                    }
+                },
+            )
             .collect();
     }
 
@@ -164,7 +193,15 @@ pub async fn search(
         .await
         .unwrap_or(0);
 
-        let rows: Vec<(i64, String, i64, String, String, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(&format!(
+        let rows: Vec<(
+            i64,
+            String,
+            i64,
+            String,
+            String,
+            i32,
+            chrono::DateTime<chrono::Utc>,
+        )> = sqlx::query_as(&format!(
             "SELECT pr.id, pr.body, pr.post_id, p.title as post_title, \
              u.user_name as author_name, pr.score, pr.created_at \
              FROM post_reply pr \
@@ -183,17 +220,19 @@ pub async fn search(
 
         comments = rows
             .into_iter()
-            .map(|(id, body, post_id, post_title, author_name, score, created_at)| {
-                CommentSearchResult {
-                    id,
-                    body,
-                    post_id,
-                    post_title,
-                    author_name,
-                    score: score.into(),
-                    created_at,
-                }
-            })
+            .map(
+                |(id, body, post_id, post_title, author_name, score, created_at)| {
+                    CommentSearchResult {
+                        id,
+                        body,
+                        post_id,
+                        post_title,
+                        author_name,
+                        score: score.into(),
+                        created_at,
+                    }
+                },
+            )
             .collect();
     }
 
@@ -225,16 +264,18 @@ pub async fn search(
 
         communities = rows
             .into_iter()
-            .map(|(id, name, title, description, post_count, subscriptions_count)| {
-                CommunitySearchResult {
-                    id,
-                    name,
-                    title,
-                    description,
-                    post_count: post_count.into(),
-                    subscriptions_count: subscriptions_count.into(),
-                }
-            })
+            .map(
+                |(id, name, title, description, post_count, subscriptions_count)| {
+                    CommunitySearchResult {
+                        id,
+                        name,
+                        title,
+                        description,
+                        post_count: post_count.into(),
+                        subscriptions_count: subscriptions_count.into(),
+                    }
+                },
+            )
             .collect();
     }
 
@@ -250,29 +291,32 @@ pub async fn search(
         .await
         .unwrap_or(0);
 
-        let rows: Vec<(i64, String, Option<String>, Option<String>, i32)> = sqlx::query_as(&format!(
-            "SELECT id, user_name, title, about, post_count \
+        let rows: Vec<(i64, String, Option<String>, Option<String>, i32)> =
+            sqlx::query_as(&format!(
+                "SELECT id, user_name, title, about, post_count \
              FROM \"user\" \
              WHERE search_vector @@ {tsq} AND banned = FALSE AND deleted = FALSE \
              ORDER BY ts_rank(search_vector, {tsq}) DESC \
              LIMIT {limit} OFFSET {offset}",
-            tsq = ts_query,
-            limit = per_page,
-            offset = offset
-        ))
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
+                tsq = ts_query,
+                limit = per_page,
+                offset = offset
+            ))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
 
         users = rows
             .into_iter()
-            .map(|(id, user_name, title, about, post_count)| UserSearchResult {
-                id,
-                user_name,
-                title,
-                about,
-                post_count: post_count.into(),
-            })
+            .map(
+                |(id, user_name, title, about, post_count)| UserSearchResult {
+                    id,
+                    user_name,
+                    title,
+                    about,
+                    post_count: post_count.into(),
+                },
+            )
             .collect();
     }
 
@@ -295,10 +339,7 @@ pub async fn suggest(
     State(pool): State<PgPool>,
     Query(params): Query<HashMap<String, String>>,
 ) -> AppResult<Json<Vec<SearchSuggestion>>> {
-    let q = params
-        .get("q")
-        .map(|s| s.trim())
-        .unwrap_or("");
+    let q = params.get("q").map(|s| s.trim()).unwrap_or("");
 
     if q.is_empty() {
         return Ok(Json(vec![]));
@@ -344,14 +385,13 @@ pub async fn suggest(
     }
 
     // Tag suggestions
-    let tag_names: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM tag WHERE name ILIKE $1 ORDER BY name LIMIT $2",
-    )
-    .bind(&pattern)
-    .bind(limit)
-    .fetch_all(&pool)
-    .await
-    .unwrap_or_default();
+    let tag_names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM tag WHERE name ILIKE $1 ORDER BY name LIMIT $2")
+            .bind(&pattern)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
 
     for name in tag_names {
         suggestions.push(SearchSuggestion {

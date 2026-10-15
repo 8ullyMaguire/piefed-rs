@@ -1,15 +1,19 @@
 #![recursion_limit = "512"]
-use axum::{routing::{get, post as axum_post}, Router, Json};
+use axum::{
+    routing::{get, post as axum_post},
+    Json, Router,
+};
 use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use tower_http::cors::{Any, CorsLayer};
 // Sessions not needed — using JWT auth
 // use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
-use tracing_subscriber;
 use serde_json::{json, Value};
+use tracing_subscriber;
 
 mod activitypub;
 mod admin;
+mod alpha_post_pm;
 mod alpha_site_comm;
 mod alpha_user_reply;
 mod auth;
@@ -20,13 +24,13 @@ mod community;
 mod community_settings;
 mod config;
 pub mod db;
+mod domain;
 mod error;
-mod http_signature;
-mod send_queue;
 mod event;
 mod favorite;
 mod feed;
 mod hashtag;
+mod http_signature;
 mod instance;
 mod lemmy_compat;
 mod markdown;
@@ -37,6 +41,7 @@ mod notification;
 mod poll;
 mod post;
 mod post_move;
+mod private_message;
 mod profile;
 mod reaction;
 mod rss;
@@ -44,22 +49,20 @@ mod rss_feeds;
 mod rss_ingest;
 mod scheduled_post;
 mod search;
+mod send_queue;
 mod tag;
 mod topic;
-mod domain;
 mod user_settings;
 mod video;
 mod voting;
-mod private_message;
-mod alpha_post_pm;
 
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
     dotenvy::dotenv().ok();
 
-    let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://localhost/piefed".to_string());
+    let database_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://localhost/piefed".to_string());
 
     let pool = PgPoolOptions::new()
         .max_connections(5)
@@ -91,9 +94,15 @@ async fn main() {
         .route("/register", axum_post(auth::register))
         .route("/login", axum_post(auth::login))
         .route("/logout", axum_post(auth::logout))
-        .route("/reset-password-request", axum_post(auth::reset_password_request))
+        .route(
+            "/reset-password-request",
+            axum_post(auth::reset_password_request),
+        )
         .route("/reset-password", axum_post(auth::reset_password))
-        .route("/verify-email-request", axum_post(auth::verify_email_request))
+        .route(
+            "/verify-email-request",
+            axum_post(auth::verify_email_request),
+        )
         .route("/verify-email", axum_post(auth::verify_email))
         .route("/me", get(auth::me))
         .with_state(pool.clone());
@@ -115,7 +124,10 @@ async fn main() {
         .route("/move", axum_post(post_move::move_post))
         .route("/schedule", axum_post(scheduled_post::schedule))
         .route("/scheduled", get(scheduled_post::list_scheduled))
-        .route("/scheduled/{id}/cancel", axum_post(scheduled_post::cancel_scheduled))
+        .route(
+            "/scheduled/{id}/cancel",
+            axum_post(scheduled_post::cancel_scheduled),
+        )
         .with_state(pool.clone());
 
     // ── Comment routes ───────────────────────────────────────────
@@ -142,19 +154,31 @@ async fn main() {
         .route("/{id}/join", axum_post(community::join))
         .route("/{id}/leave", axum_post(community::leave))
         .route("/{id}/members", get(community::members))
-        .route("/{id}/moderators/add/{user_id}", axum_post(community::add_moderator))
-        .route("/{id}/moderators/remove/{user_id}", axum_post(community::remove_moderator))
+        .route(
+            "/{id}/moderators/add/{user_id}",
+            axum_post(community::add_moderator),
+        )
+        .route(
+            "/{id}/moderators/remove/{user_id}",
+            axum_post(community::remove_moderator),
+        )
         .route("/{id}/ban/{user_id}", axum_post(community::ban_user))
         .route("/{id}/unban/{user_id}", axum_post(community::unban_user))
         .route("/{id}/block", axum_post(community::toggle_block))
         .route("/{id}/report", axum_post(community::report_community))
         .route("/{id}/settings", get(community_settings::get_settings))
-        .route("/{id}/settings", axum_post(community_settings::update_settings))
+        .route(
+            "/{id}/settings",
+            axum_post(community_settings::update_settings),
+        )
         // RSS feeds the community aggregates. POST for the update too, which is
         // what every other edit in this router does (`edit_post`).
         .route("/{id}/rss-feeds", get(rss_feeds::list_feeds))
         .route("/{id}/rss-feeds", axum_post(rss_feeds::create_feed))
-        .route("/{id}/rss-feeds/{feed_id}", axum_post(rss_feeds::update_feed))
+        .route(
+            "/{id}/rss-feeds/{feed_id}",
+            axum_post(rss_feeds::update_feed),
+        )
         .route(
             "/{id}/rss-feeds/{feed_id}",
             axum::routing::delete(rss_feeds::delete_feed),
@@ -173,7 +197,10 @@ async fn main() {
     let user_routes = Router::new()
         .route("/users/{username}", get(profile::get_profile))
         .route("/users/{username}/follow", axum_post(profile::follow_user))
-        .route("/users/{username}/unfollow", axum_post(profile::unfollow_user))
+        .route(
+            "/users/{username}/unfollow",
+            axum_post(profile::unfollow_user),
+        )
         .route("/users/{username}/followers", get(profile::list_followers))
         .route("/users/{username}/following", get(profile::list_following))
         .route("/users/{username}/block", axum_post(profile::block_user))
@@ -259,11 +286,20 @@ async fn main() {
         .route("/reports", get(admin::list_reports))
         .route("/reports/{id}/resolve", axum_post(admin::resolve_report))
         .route("/communities", get(admin::list_communities))
-        .route("/communities/{id}", axum::routing::delete(admin::delete_community))
+        .route(
+            "/communities/{id}",
+            axum::routing::delete(admin::delete_community),
+        )
         .route("/instances", get(admin::list_instances))
         .route("/instances/{id}/trust", axum_post(admin::trust_instance))
-        .route("/registration/approve/{id}", axum_post(admin::approve_registration))
-        .route("/registration/deny/{id}", axum_post(admin::deny_registration))
+        .route(
+            "/registration/approve/{id}",
+            axum_post(admin::approve_registration),
+        )
+        .route(
+            "/registration/deny/{id}",
+            axum_post(admin::deny_registration),
+        )
         // Runs the RSS sweep now instead of waiting for the ticker.
         .route("/rss/run", axum_post(rss_feeds::run_now))
         .with_state(pool.clone());
@@ -339,19 +375,19 @@ async fn main() {
         .merge(lemmy_compat::router())
         .merge(ap_routes)
         .merge(rss_routes)
-        .fallback_service(get(
-            |uri: axum::http::Uri| async move {
-                serve_frontend(uri).await
-            },
-        ))
+        .fallback_service(get(|uri: axum::http::Uri| async move {
+            serve_frontend(uri).await
+        }))
         .with_state(pool.clone())
         // Same URL, two audiences: a browser gets the SPA shell for the paths
         // that ActivityPub also owns, the fediverse gets the actor.
         .layer(axum::middleware::from_fn(negotiate_html))
-        .layer(CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any));
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        );
 
     let port: u16 = std::env::var("PORT")
         .unwrap_or_else(|_| "8006".to_string())
@@ -396,8 +432,7 @@ async fn main() {
     if tick_seconds > 0 {
         let tick_pool = pool.clone();
         tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_secs(tick_seconds));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(tick_seconds));
             interval.tick().await; // the first tick is immediate; wait a period
             loop {
                 interval.tick().await;
@@ -416,7 +451,9 @@ async fn main() {
         });
     }
 
-    axum::serve(listener, app.into_make_service()).await.unwrap();
+    axum::serve(listener, app.into_make_service())
+        .await
+        .unwrap();
 }
 
 /// A browser and a fediverse client can ask for the same URL and expect
@@ -507,8 +544,8 @@ async fn serve_frontend(uri: axum::http::Uri) -> axum::response::Response {
 /// `cf-cache-status: HIT, age: 2134`. A deploy that nobody can see is a deploy
 /// that looks like it failed, so the policy is explicit now.
 async fn serve_file(path: std::path::PathBuf, versioned: bool) -> axum::response::Response {
-    use axum::response::IntoResponse;
     use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
 
     let cache_control = if versioned {
         "public, max-age=31536000, immutable"
@@ -658,9 +695,12 @@ mod tests {
         // wasm magic, then 0x80/0xff: a lone continuation byte and an invalid
         // lead byte. Real .wasm files are full of both.
         let wasm = dir.join("app_bg.wasm");
-        tokio::fs::write(&wasm, [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x80, 0xff])
-            .await
-            .unwrap();
+        tokio::fs::write(
+            &wasm,
+            [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x80, 0xff],
+        )
+        .await
+        .unwrap();
         let resp = serve_file(wasm, false).await;
         assert_eq!(
             resp.status(),

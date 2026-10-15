@@ -1,8 +1,8 @@
 use axum::extract::{Path, State};
 use axum::Json;
+use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use chrono::{Utc, NaiveDate};
 
 use crate::auth_middleware::AuthUser;
 use crate::error::{AppError, AppResult};
@@ -61,18 +61,13 @@ fn validate_vote_value(value: i32) -> AppResult<()> {
 ///
 /// For `instance` mode, we treat it as "members" for now since instance-level
 /// trust is handled at the federation layer.
-async fn check_downvote_allowed(
-    pool: &PgPool,
-    user_id: i64,
-    community_id: i64,
-) -> AppResult<()> {
-    let mode: (String,) = sqlx::query_as(
-        "SELECT downvote_accept_mode FROM community WHERE id = $1",
-    )
-    .bind(community_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Community not found".into()))?;
+async fn check_downvote_allowed(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
+    let mode: (String,) =
+        sqlx::query_as("SELECT downvote_accept_mode FROM community WHERE id = $1")
+            .bind(community_id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Community not found".into()))?;
 
     match mode.0.as_str() {
         "anyone" | "all" => Ok(()),
@@ -176,13 +171,12 @@ async fn upsert_post_vote(
     value: i32,
 ) -> AppResult<(i32, i32)> {
     // Fetch existing vote (if any)
-    let existing: Option<(i32,)> = sqlx::query_as(
-        "SELECT value FROM post_vote WHERE user_id = $1 AND post_id = $2",
-    )
-    .bind(user_id)
-    .bind(post_id)
-    .fetch_optional(pool)
-    .await?;
+    let existing: Option<(i32,)> =
+        sqlx::query_as("SELECT value FROM post_vote WHERE user_id = $1 AND post_id = $2")
+            .bind(user_id)
+            .bind(post_id)
+            .fetch_optional(pool)
+            .await?;
 
     let effective_value = match existing {
         Some((old,)) if old == value => {
@@ -196,14 +190,12 @@ async fn upsert_post_vote(
         }
         Some(_) => {
             // Different value — update
-            sqlx::query(
-                "UPDATE post_vote SET value = $1 WHERE user_id = $2 AND post_id = $3",
-            )
-            .bind(value)
-            .bind(user_id)
-            .bind(post_id)
-            .execute(pool)
-            .await?;
+            sqlx::query("UPDATE post_vote SET value = $1 WHERE user_id = $2 AND post_id = $3")
+                .bind(value)
+                .bind(user_id)
+                .bind(post_id)
+                .execute(pool)
+                .await?;
             value
         }
         None => {
@@ -228,12 +220,10 @@ async fn upsert_post_vote(
     update_post_vote_counts(pool, post_id).await?;
 
     // Read back the final score
-    let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT score FROM post WHERE id = $1",
-    )
-    .bind(post_id)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<(i32,)> = sqlx::query_as("SELECT score FROM post WHERE id = $1")
+        .bind(post_id)
+        .fetch_optional(pool)
+        .await?;
 
     let score = row.map(|r| r.0).unwrap_or(0);
     Ok((score, effective_value))
@@ -287,13 +277,11 @@ async fn upsert_comment_vote(
 
     let effective_value = match existing {
         Some((old,)) if old == value => {
-            sqlx::query(
-                "DELETE FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2",
-            )
-            .bind(user_id)
-            .bind(comment_id)
-            .execute(pool)
-            .await?;
+            sqlx::query("DELETE FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2")
+                .bind(user_id)
+                .bind(comment_id)
+                .execute(pool)
+                .await?;
             0
         }
         Some(_) => {
@@ -326,12 +314,10 @@ async fn upsert_comment_vote(
 
     update_comment_vote_counts(pool, comment_id).await?;
 
-    let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT score FROM post_reply WHERE id = $1",
-    )
-    .bind(comment_id)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<(i32,)> = sqlx::query_as("SELECT score FROM post_reply WHERE id = $1")
+        .bind(comment_id)
+        .fetch_optional(pool)
+        .await?;
 
     let score = row.map(|r| r.0).unwrap_or(0);
     Ok((score, effective_value))
@@ -351,13 +337,12 @@ pub async fn vote_post(
     validate_vote_value(req.value)?;
 
     // Fetch the post to get its community for downvote checks
-    let post: (i64, Option<i64>) = sqlx::query_as(
-        "SELECT id, community_id FROM post WHERE id = $1",
-    )
-    .bind(req.post_id)
-    .fetch_optional(&pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Post not found".into()))?;
+    let post: (i64, Option<i64>) =
+        sqlx::query_as("SELECT id, community_id FROM post WHERE id = $1")
+            .bind(req.post_id)
+            .fetch_optional(&pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Post not found".into()))?;
 
     // If downvoting, enforce community policy
     if req.value == -1 {
@@ -370,8 +355,7 @@ pub async fn vote_post(
     check_vote_quota(&pool, auth.user_id).await?;
 
     // Upsert and recalculate
-    let (score, user_vote) =
-        upsert_post_vote(&pool, auth.user_id, req.post_id, req.value).await?;
+    let (score, user_vote) = upsert_post_vote(&pool, auth.user_id, req.post_id, req.value).await?;
 
     // ── ActivityPub: propagate the vote as a Like/Undo-Like activity ──
     crate::activitypub::enqueue_post_vote(&pool, auth.user_id, req.post_id, req.value).await?;
@@ -390,13 +374,12 @@ pub async fn vote_comment(
     validate_vote_value(req.value)?;
 
     // Fetch the comment to get its community for downvote checks
-    let comment: (i64, Option<i64>) = sqlx::query_as(
-        "SELECT id, community_id FROM post_reply WHERE id = $1",
-    )
-    .bind(req.comment_id)
-    .fetch_optional(&pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Comment not found".into()))?;
+    let comment: (i64, Option<i64>) =
+        sqlx::query_as("SELECT id, community_id FROM post_reply WHERE id = $1")
+            .bind(req.comment_id)
+            .fetch_optional(&pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Comment not found".into()))?;
 
     // If downvoting, enforce community policy
     if req.value == -1 {
@@ -412,7 +395,8 @@ pub async fn vote_comment(
         upsert_comment_vote(&pool, auth.user_id, req.comment_id, req.value).await?;
 
     // ── ActivityPub: propagate the vote as a Like/Undo-Like activity ──
-    crate::activitypub::enqueue_comment_vote(&pool, auth.user_id, req.comment_id, req.value).await?;
+    crate::activitypub::enqueue_comment_vote(&pool, auth.user_id, req.comment_id, req.value)
+        .await?;
 
     Ok(Json(VoteResponse { score, user_vote }))
 }

@@ -1,4 +1,7 @@
-use axum::{extract::{Query, State}, Json};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -67,9 +70,7 @@ pub async fn list(
     State(pool): State<PgPool>,
     Query(params): Query<HashMap<String, String>>,
 ) -> AppResult<Json<EventListResponse>> {
-    let community_id: Option<i64> = params
-        .get("community_id")
-        .and_then(|s| s.parse().ok());
+    let community_id: Option<i64> = params.get("community_id").and_then(|s| s.parse().ok());
     let upcoming_only: bool = params
         .get("upcoming_only")
         .map(|s| s == "true" || s == "1")
@@ -105,10 +106,7 @@ pub async fn list(
     };
 
     // Count query
-    let count_query = format!(
-        "SELECT COUNT(*) FROM event e {}",
-        where_str
-    );
+    let count_query = format!("SELECT COUNT(*) FROM event e {}", where_str);
 
     let total: i64 = if let Some(cid) = community_id {
         sqlx::query_scalar(&count_query)
@@ -116,9 +114,7 @@ pub async fn list(
             .fetch_one(&pool)
             .await?
     } else {
-        sqlx::query_scalar(&count_query)
-            .fetch_one(&pool)
-            .await?
+        sqlx::query_scalar(&count_query).fetch_one(&pool).await?
     };
 
     // Data query
@@ -185,12 +181,11 @@ pub async fn create(
     Json(req): Json<CreateEventRequest>,
 ) -> AppResult<Json<EventResponse>> {
     // Validate community exists
-    let _community_name: String =
-        sqlx::query_scalar("SELECT name FROM community WHERE id = $1")
-            .bind(req.community_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(|_| AppError::NotFound("Community not found".into()))?;
+    let _community_name: String = sqlx::query_scalar("SELECT name FROM community WHERE id = $1")
+        .bind(req.community_id)
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| AppError::NotFound("Community not found".into()))?;
 
     // Validate user is a member of the community
     let is_member: bool = sqlx::query_scalar(
@@ -204,7 +199,6 @@ pub async fn create(
     if !is_member {
         return Err(AppError::Forbidden("Forbidden".to_string()));
     }
-
 
     // Validate event_start is in the future
     if req.event_start <= Utc::now() {

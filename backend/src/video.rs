@@ -87,9 +87,8 @@ pub async fn upload(
     // Ensure upload directory exists
     let upload_dir = std::env::var("UPLOAD_DIR").unwrap_or_else(|_| "uploads".to_string());
     let video_dir = std::path::PathBuf::from(&upload_dir).join("videos");
-    std::fs::create_dir_all(&video_dir).map_err(|e| {
-        AppError::Internal(anyhow::anyhow!("Failed to create upload dir: {}", e))
-    })?;
+    std::fs::create_dir_all(&video_dir)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to create upload dir: {}", e)))?;
 
     // Generate a unique filename to avoid collisions
     let unique_name = uuid::Uuid::new_v4().to_string();
@@ -101,9 +100,8 @@ pub async fn upload(
     let file_path = video_dir.join(&stored_filename);
 
     // Write file to disk
-    std::fs::write(&file_path, &data).map_err(|e| {
-        AppError::Internal(anyhow::anyhow!("Failed to write video file: {}", e))
-    })?;
+    std::fs::write(&file_path, &data)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to write video file: {}", e)))?;
 
     // Build the public URL
     let base_url = std::env::var("DOMAIN").unwrap_or_else(|_| "localhost".to_string());

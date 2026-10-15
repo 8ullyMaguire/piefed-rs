@@ -179,7 +179,11 @@ pub fn Communities() -> impl IntoView {
         if busy.get_untracked() {
             return;
         }
-        let (n, t, d) = (name.get_untracked(), title.get_untracked(), description.get_untracked());
+        let (n, t, d) = (
+            name.get_untracked(),
+            title.get_untracked(),
+            description.get_untracked(),
+        );
         if n.trim().is_empty() || t.trim().is_empty() {
             error.set(Some("A community needs a name and a title.".into()));
             return;
@@ -447,17 +451,18 @@ pub fn PostPage() -> impl IntoView {
     let draft = RwSignal::new(String::new());
     let comment_error = RwSignal::new(None::<String>);
 
-    let submit_comment = Callback::new(move |(post_id, parent, body): (i64, Option<i64>, String)| {
-        leptos::task::spawn_local(async move {
-            match api::create_comment(post_id, &body, parent).await {
-                Ok(_) => {
-                    comment_error.set(None);
-                    version.update(|v| *v += 1);
+    let submit_comment =
+        Callback::new(move |(post_id, parent, body): (i64, Option<i64>, String)| {
+            leptos::task::spawn_local(async move {
+                match api::create_comment(post_id, &body, parent).await {
+                    Ok(_) => {
+                        comment_error.set(None);
+                        version.update(|v| *v += 1);
+                    }
+                    Err(e) => comment_error.set(Some(e.message)),
                 }
-                Err(e) => comment_error.set(Some(e.message)),
-            }
+            });
         });
-    });
 
     view! {
         {render_load(post, move |p| {
@@ -575,7 +580,10 @@ pub fn Submit() -> impl IntoView {
     let auth = state::auth();
     let query = use_query_map();
     let navigate = use_navigate();
-    let communities = state::loader(|| (), |_| async { api::communities("alphabetical", 1).await });
+    let communities = state::loader(
+        || (),
+        |_| async { api::communities("alphabetical", 1).await },
+    );
 
     // A community the first page of the list does not contain is still reachable:
     // typing filters on the server. Without this the select silently offered the
@@ -670,7 +678,11 @@ pub fn Submit() -> impl IntoView {
             error.set(Some("Pick a community.".into()));
             return;
         };
-        let (t, b, u) = (title.get_untracked(), body.get_untracked(), url.get_untracked());
+        let (t, b, u) = (
+            title.get_untracked(),
+            body.get_untracked(),
+            url.get_untracked(),
+        );
         if t.trim().is_empty() {
             error.set(Some("A post needs a title.".into()));
             return;
@@ -684,8 +696,12 @@ pub fn Submit() -> impl IntoView {
         let navigate = navigate.clone();
         leptos::task::spawn_local(async move {
             let tags = tags.get_untracked();
-            match api::create_post(community.id, t.trim(), &b, &u, nsfw.get_untracked(), &tags).await {
-                Ok(created) => navigate(&format!("/post/{}", created.id), NavigateOptions::default()),
+            match api::create_post(community.id, t.trim(), &b, &u, nsfw.get_untracked(), &tags)
+                .await
+            {
+                Ok(created) => {
+                    navigate(&format!("/post/{}", created.id), NavigateOptions::default())
+                }
                 Err(e) => error.set(Some(e.message)),
             }
             busy.set(false);
@@ -920,7 +936,11 @@ pub fn Register() -> impl IntoView {
         }
         busy.set(true);
         error.set(None);
-        let (u, e, p) = (username.get_untracked(), email.get_untracked(), password.get_untracked());
+        let (u, e, p) = (
+            username.get_untracked(),
+            email.get_untracked(),
+            password.get_untracked(),
+        );
         let navigate = navigate.clone();
         leptos::task::spawn_local(async move {
             match api::register(&u, &e, &p).await {

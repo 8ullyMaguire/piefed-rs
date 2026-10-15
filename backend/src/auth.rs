@@ -1,8 +1,8 @@
-use axum::{extract::State, http::HeaderMap, Json};
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
+use axum::{extract::State, http::HeaderMap, Json};
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -99,10 +99,14 @@ pub async fn register(
 ) -> AppResult<Json<AuthResponse>> {
     // Validate input
     if req.username.len() < 3 || req.username.len() > 255 {
-        return Err(AppError::Validation("Username must be 3-255 characters".into()));
+        return Err(AppError::Validation(
+            "Username must be 3-255 characters".into(),
+        ));
     }
     if req.password.len() < 8 {
-        return Err(AppError::Validation("Password must be at least 8 characters".into()));
+        return Err(AppError::Validation(
+            "Password must be at least 8 characters".into(),
+        ));
     }
     if !req.email.contains('@') {
         return Err(AppError::Validation("Invalid email address".into()));
@@ -276,7 +280,9 @@ pub async fn reset_password(
     Json(req): Json<ResetPasswordRequest>,
 ) -> AppResult<Json<MessageResponse>> {
     if req.new_password.len() < 8 {
-        return Err(AppError::Validation("Password must be at least 8 characters".into()));
+        return Err(AppError::Validation(
+            "Password must be at least 8 characters".into(),
+        ));
     }
 
     let secret = jwt_secret();
@@ -289,7 +295,9 @@ pub async fn reset_password(
 
     let user_id = data.claims.get("reset_password").and_then(|v| v.as_i64());
     let Some(user_id) = user_id else {
-        return Err(AppError::BadRequest("Invalid or expired reset token".into()));
+        return Err(AppError::BadRequest(
+            "Invalid or expired reset token".into(),
+        ));
     };
 
     // Confirm the user still exists
@@ -300,7 +308,9 @@ pub async fn reset_password(
     .fetch_one(&pool)
     .await?;
     if !exists {
-        return Err(AppError::BadRequest("Invalid or expired reset token".into()));
+        return Err(AppError::BadRequest(
+            "Invalid or expired reset token".into(),
+        ));
     }
 
     let password_hash = hash_password(&req.new_password)?;
@@ -335,7 +345,8 @@ pub async fn verify_email_request(
 
     let Some(user) = user else {
         return Ok(Json(ResetTokenResponse {
-            message: "If an account with that email exists, a verification link has been sent".into(),
+            message: "If an account with that email exists, a verification link has been sent"
+                .into(),
             token: None,
         }));
     };
@@ -361,7 +372,9 @@ pub async fn verify_email(
 ) -> AppResult<Json<MessageResponse>> {
     let token = req.token.trim();
     if token.is_empty() {
-        return Err(AppError::BadRequest("Verification token is required".into()));
+        return Err(AppError::BadRequest(
+            "Verification token is required".into(),
+        ));
     }
 
     let user = sqlx::query_as::<_, UserRow>(
@@ -372,12 +385,10 @@ pub async fn verify_email(
     .await?
     .ok_or_else(|| AppError::BadRequest("Invalid verification token".into()))?;
 
-    sqlx::query(
-        r#"UPDATE "user" SET verified = TRUE, verification_token = NULL WHERE id = $1"#,
-    )
-    .bind(user.id)
-    .execute(&pool)
-    .await?;
+    sqlx::query(r#"UPDATE "user" SET verified = TRUE, verification_token = NULL WHERE id = $1"#)
+        .bind(user.id)
+        .execute(&pool)
+        .await?;
 
     Ok(Json(MessageResponse {
         message: "Email verified".into(),

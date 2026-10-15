@@ -92,7 +92,9 @@ async fn create_post(client: &reqwest::Client, token: &str, community_id: i64) -
         .await
         .expect("create post failed");
     let body: Value = resp.json().await.unwrap_or(Value::Null);
-    body["id"].as_i64().unwrap_or_else(|| panic!("no post id in {body}"))
+    body["id"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no post id in {body}"))
 }
 
 async fn reply(client: &reqwest::Client, token: &str, post_id: i64, body: &str) -> i64 {
@@ -196,6 +198,43 @@ fn alpha_of<'a>(body: &'a Value, id: i64) -> Option<&'a Value> {
 
 /// The stamp: a reply by the post's own author is not collapsible, everyone
 /// else's is — on both surfaces, because the client renders one thread.
+
+/// Grant `username` the instance-admin role.
+///
+/// This is the file's ONE deliberate database write, and it is here because there is no
+/// other way: the only endpoint that grants a role is `POST /api/admin/users/{id}/role`,
+/// which `require_admin` gates, and a fresh instance has no administrator and nothing that
+/// seeds one (`backend/src/admin.rs` is the only writer of `user_role`). An operator of a
+/// brand-new port has the same dead end; that is recorded as its own item rather than
+/// papered over here. The write mirrors `admin::change_role`'s find-or-create of the role
+/// so it stays correct whichever way that constraint is declared.
+async fn make_instance_admin(username: &str) {
+    let url = std::env::var("DATABASE_URL")
+        .expect("the lane exports DATABASE_URL (scripts/test-lane.sh)");
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to the lane's postgres");
+    sqlx::query(
+        "INSERT INTO role (name) SELECT 'admin' WHERE NOT EXISTS (SELECT 1 FROM role WHERE LOWER(name) = 'admin')",
+    )
+    .execute(&pool)
+    .await
+    .expect("find-or-create the admin role");
+    let user_id: i64 = sqlx::query_scalar("SELECT id FROM \"user\" WHERE user_name = $1")
+        .bind(username)
+        .fetch_one(&pool)
+        .await
+        .expect("the registered user exists");
+    sqlx::query(
+        "INSERT INTO user_role (user_id, role_id)
+         SELECT $1, r.id FROM role r WHERE LOWER(r.name) = 'admin' ON CONFLICT DO NOTHING",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect("grant the admin role");
+}
+
 #[tokio::test]
 async fn a_replys_collapsibility_is_decided_by_who_wrote_the_post() {
     let client = reqwest::Client::new();
@@ -440,7 +479,11 @@ async fn the_moderation_flag_matches_what_the_endpoint_accepts() {
         .send()
         .await
         .expect("toggle request failed");
-    assert!(ok.status().is_success(), "the moderator's toggle was refused: {}", ok.status());
+    assert!(
+        ok.status().is_success(),
+        "the moderator's toggle was refused: {}",
+        ok.status()
+    );
 
     let refused = client
         .post(format!("{}/api/alpha/comment/collapsible", base_url()))
@@ -457,6 +500,64 @@ async fn the_moderation_flag_matches_what_the_endpoint_accepts() {
 
     // The stored fact moved, which is what later readers are served from.
     let after = core_comments(&client, post_id, Some(&author_token)).await;
-    assert_eq!(core_of(&after, reply_id)["collapsible"], json!(false),
-        "the moderator's change must be the stored fact: {after}");
+    assert_eq!(
+        core_of(&after, reply_id)["collapsible"],
+        json!(false),
+        "the moderator's change must be the stored fact: {after}"
+    );
+}
+
+/// An instance admin with NO standing in this community is exempt from both reply
+/// visibility rules, on both surfaces — and that exemption is not the same question as
+/// the moderation authority the moderator control asks.
+///
+/// Upstream exempts `viewer.is_admin_or_staff() or community.is_moderator()`
+/// (`app/post/util.py:162`). The port used to exempt only the community moderator, with a
+/// comment claiming the admin half could not be expressed because "on a single instance
+/// there is no such user" — measured false: the operator IS the admin, and this test makes
+/// one. The admin here deliberately creates neither the community nor the post, so the
+/// exemption cannot be coming from the moderator path the way it would if the fixture
+/// reused the author.
+#[tokio::test]
+async fn an_instance_admin_with_no_standing_sees_the_thread_open_on_both_surfaces() {
+    let client = reqwest::Client::new();
+    let (_author, author_token) = register(&client, "iaauthor").await;
+    let (_writer, writer_token) = register(&client, "iawriter").await;
+    let (_viewer, viewer_token) = register(&client, "iaviewer").await;
+    let (admin, admin_token) = register(&client, "iaadmin").await;
+    let community_id = create_community(&client, &author_token).await;
+    let post_id = create_post(&client, &author_token, community_id).await;
+    let by_writer = reply(&client, &writer_token, post_id, "a stranger's answer").await;
+    make_instance_admin(&admin).await;
+
+    // The control: an ordinary signed-in reader with the same threshold DOES see it collapsed,
+    // so the admin's open thread is the exemption and not a threshold that failed to apply.
+    set_thresholds(&client, &viewer_token, None, Some(1)).await;
+    set_thresholds(&client, &admin_token, None, Some(1)).await;
+    let viewer = core_comments(&client, post_id, Some(&viewer_token)).await;
+    assert_eq!(
+        core_of(&viewer, by_writer)["collapsed"],
+        json!(true),
+        "an ordinary reader at this threshold sees it collapsed: {viewer}"
+    );
+    let admin_view = core_comments(&client, post_id, Some(&admin_token)).await;
+    assert_eq!(
+        core_of(&admin_view, by_writer)["collapsed"],
+        json!(false),
+        "an instance admin with no standing here is exempt, as upstream's is_admin_or_staff is: {admin_view}"
+    );
+
+    // The alpha surface resolves the same question through the same call, so it must agree.
+    let alpha_view = alpha_comments(&client, post_id, Some(&admin_token)).await;
+    assert_eq!(
+        alpha_of(&alpha_view, by_writer).expect("the reply is on the alpha listing")["collapsed"],
+        json!(false),
+        "the alpha listing exempts the admin too: {alpha_view}"
+    );
+    let alpha_viewer = alpha_comments(&client, post_id, Some(&viewer_token)).await;
+    assert_eq!(
+        alpha_of(&alpha_viewer, by_writer).expect("the reply is on the alpha listing")["collapsed"],
+        json!(true),
+        "and it still collapses for an ordinary reader: {alpha_viewer}"
+    );
 }

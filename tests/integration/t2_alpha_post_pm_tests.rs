@@ -42,11 +42,20 @@ async fn register_login(client: &reqwest::Client, suffix: &str) -> (String, Stri
         .send()
         .await
         .expect("register failed");
-    assert_eq!(reg_resp.status(), 200, "register failed: {}", reg_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        reg_resp.status(),
+        200,
+        "register failed: {}",
+        reg_resp.text().await.unwrap_or_default()
+    );
     let reg_body: Value = reg_resp.json().await.expect("register non-JSON");
     let user_id = reg_body["user_id"]
         .as_i64()
-        .or_else(|| reg_body["user_id"].as_str().and_then(|s| s.parse::<i64>().ok()))
+        .or_else(|| {
+            reg_body["user_id"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+        })
         .unwrap()
         .to_string();
 
@@ -87,7 +96,12 @@ async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -
         .expect("no community id")
 }
 
-async fn create_post(client: &reqwest::Client, token: &str, community_id: i64, suffix: &str) -> i64 {
+async fn create_post(
+    client: &reqwest::Client,
+    token: &str,
+    community_id: i64,
+    suffix: &str,
+) -> i64 {
     let title = unique(suffix);
     let resp = client
         .post(&format!("{}/api/posts", base_url()))
@@ -124,9 +138,18 @@ async fn post_crud_lifecycle() {
         .send()
         .await
         .expect("get post failed");
-    assert_eq!(get_resp.status(), 200, "get post: {}", get_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        get_resp.status(),
+        200,
+        "get post: {}",
+        get_resp.text().await.unwrap_or_default()
+    );
     let get_body: Value = get_resp.json().await.expect("get post non-JSON");
-    assert!(get_body["post_view"]["id"].is_number(), "post_view.id missing: {}", get_body);
+    assert!(
+        get_body["post_view"]["id"].is_number(),
+        "post_view.id missing: {}",
+        get_body
+    );
 
     // list
     let list_resp = client
@@ -137,9 +160,17 @@ async fn post_crud_lifecycle() {
         .expect("list posts failed");
     assert_eq!(list_resp.status(), 200);
     let list_body: Value = list_resp.json().await.expect("list posts non-JSON");
-    assert!(list_body["posts"].is_array(), "posts missing: {}", list_body);
     assert!(
-        list_body["posts"].as_array().unwrap().iter().any(|p| p["id"].as_i64() == Some(post_id)),
+        list_body["posts"].is_array(),
+        "posts missing: {}",
+        list_body
+    );
+    assert!(
+        list_body["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"].as_i64() == Some(post_id)),
         "created post not in list"
     );
 
@@ -151,7 +182,12 @@ async fn post_crud_lifecycle() {
         .send()
         .await
         .expect("like post failed");
-    assert_eq!(like_resp.status(), 200, "like post: {}", like_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        like_resp.status(),
+        200,
+        "like post: {}",
+        like_resp.text().await.unwrap_or_default()
+    );
 
     // save
     let save_resp = client
@@ -161,7 +197,12 @@ async fn post_crud_lifecycle() {
         .send()
         .await
         .expect("save post failed");
-    assert_eq!(save_resp.status(), 200, "save post: {}", save_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        save_resp.status(),
+        200,
+        "save post: {}",
+        save_resp.text().await.unwrap_or_default()
+    );
 
     // report
     let report_resp = client
@@ -171,7 +212,12 @@ async fn post_crud_lifecycle() {
         .send()
         .await
         .expect("report post failed");
-    assert_eq!(report_resp.status(), 200, "report post: {}", report_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        report_resp.status(),
+        200,
+        "report post: {}",
+        report_resp.text().await.unwrap_or_default()
+    );
 
     // delete
     let del_resp = client
@@ -181,7 +227,12 @@ async fn post_crud_lifecycle() {
         .send()
         .await
         .expect("delete post failed");
-    assert_eq!(del_resp.status(), 200, "delete post: {}", del_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        del_resp.status(),
+        200,
+        "delete post: {}",
+        del_resp.text().await.unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -208,15 +259,30 @@ async fn post_report_list_and_resolve() {
         .send()
         .await
         .expect("report list failed");
-    assert_eq!(list_resp.status(), 200, "report list: {}", list_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        list_resp.status(),
+        200,
+        "report list: {}",
+        list_resp.text().await.unwrap_or_default()
+    );
     let list_body: Value = list_resp.json().await.expect("report list non-JSON");
-    assert!(list_body["reports"].is_array(), "reports missing: {}", list_body);
     assert!(
-        list_body["reports"].as_array().unwrap().iter().any(|r| r["post_report"]["post_id"].as_i64() == Some(post_id)),
+        list_body["reports"].is_array(),
+        "reports missing: {}",
+        list_body
+    );
+    assert!(
+        list_body["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["post_report"]["post_id"].as_i64() == Some(post_id)),
         "report not in list: {}",
         list_body
     );
-    let report_id = list_body["reports"][0]["post_report"]["id"].as_i64().unwrap();
+    let report_id = list_body["reports"][0]["post_report"]["id"]
+        .as_i64()
+        .unwrap();
 
     // resolve
     let resolve_resp = client
@@ -226,7 +292,12 @@ async fn post_report_list_and_resolve() {
         .send()
         .await
         .expect("resolve report failed");
-    assert_eq!(resolve_resp.status(), 200, "resolve report: {}", resolve_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resolve_resp.status(),
+        200,
+        "resolve report: {}",
+        resolve_resp.text().await.unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -246,7 +317,12 @@ async fn private_message_flow() {
         .send()
         .await
         .expect("send PM failed");
-    assert_eq!(send_resp.status(), 200, "send PM: {}", send_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        send_resp.status(),
+        200,
+        "send PM: {}",
+        send_resp.text().await.unwrap_or_default()
+    );
 
     // recipient list
     let list_resp = client
@@ -255,25 +331,48 @@ async fn private_message_flow() {
         .send()
         .await
         .expect("PM list failed");
-    assert_eq!(list_resp.status(), 200, "PM list: {}", list_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        list_resp.status(),
+        200,
+        "PM list: {}",
+        list_resp.text().await.unwrap_or_default()
+    );
     let list_body: Value = list_resp.json().await.expect("PM list non-JSON");
-    assert!(list_body["private_messages"].is_array(), "private_messages missing: {}", list_body);
     assert!(
-        list_body["private_messages"].as_array().unwrap().iter().any(|m| m["private_message"]["content"] == "hello pm test"),
+        list_body["private_messages"].is_array(),
+        "private_messages missing: {}",
+        list_body
+    );
+    assert!(
+        list_body["private_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["private_message"]["content"] == "hello pm test"),
         "PM not in recipient list: {}",
         list_body
     );
 
     // mark_as_read
-    let msg_id = list_body["private_messages"][0]["private_message"]["id"].as_i64().unwrap();
+    let msg_id = list_body["private_messages"][0]["private_message"]["id"]
+        .as_i64()
+        .unwrap();
     let read_resp = client
-        .post(&format!("{}/api/alpha/private_message/mark_as_read", base_url()))
+        .post(&format!(
+            "{}/api/alpha/private_message/mark_as_read",
+            base_url()
+        ))
         .header("Authorization", format!("Bearer {}", recipient_token))
         .json(&json!({"private_message_id": msg_id, "read": true}))
         .send()
         .await
         .expect("mark PM read failed");
-    assert_eq!(read_resp.status(), 200, "mark PM read: {}", read_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        read_resp.status(),
+        200,
+        "mark PM read: {}",
+        read_resp.text().await.unwrap_or_default()
+    );
 
     // delete (sender can delete their own message)
     let del_resp = client
@@ -283,7 +382,12 @@ async fn private_message_flow() {
         .send()
         .await
         .expect("delete PM failed");
-    assert_eq!(del_resp.status(), 200, "delete PM: {}", del_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        del_resp.status(),
+        200,
+        "delete PM: {}",
+        del_resp.text().await.unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -304,9 +408,18 @@ async fn upload_image_and_delete() {
         .send()
         .await
         .expect("upload failed");
-    assert_eq!(up_resp.status(), 200, "upload: {}", up_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        up_resp.status(),
+        200,
+        "upload: {}",
+        up_resp.text().await.unwrap_or_default()
+    );
     let up_body: Value = up_resp.json().await.expect("upload non-JSON");
-    assert!(up_body["file_id"].is_number(), "file_id missing: {}", up_body);
+    assert!(
+        up_body["file_id"].is_number(),
+        "file_id missing: {}",
+        up_body
+    );
     let file_id = up_body["file_id"].as_i64().unwrap();
 
     // delete
@@ -317,7 +430,12 @@ async fn upload_image_and_delete() {
         .send()
         .await
         .expect("delete image failed");
-    assert_eq!(del_resp.status(), 200, "delete image: {}", del_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        del_resp.status(),
+        200,
+        "delete image: {}",
+        del_resp.text().await.unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -327,10 +445,18 @@ async fn admin_registration_applications() {
 
     // list applications — a normal registered user is NOT admin, so this must 403
     let list_resp = client
-        .get(&format!("{}/api/alpha/admin/registration_application/list", base_url()))
+        .get(&format!(
+            "{}/api/alpha/admin/registration_application/list",
+            base_url()
+        ))
         .header("Authorization", format!("Bearer {}", admin_token))
         .send()
         .await
         .expect("admin list failed");
-    assert_eq!(list_resp.status(), 403, "admin list should 403 for non-admin: {}", list_resp.text().await.unwrap_or_default());
+    assert_eq!(
+        list_resp.status(),
+        403,
+        "admin list should 403 for non-admin: {}",
+        list_resp.text().await.unwrap_or_default()
+    );
 }

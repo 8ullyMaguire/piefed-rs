@@ -169,18 +169,17 @@ async fn build_domain_response(
     row: &DomainRow,
     user_id: Option<i64>,
 ) -> AppResult<DomainResponse> {
-    let blocked_by_me = match user_id {
-        Some(uid) => {
-            sqlx::query_scalar::<_, bool>(
+    let blocked_by_me =
+        match user_id {
+            Some(uid) => sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM domain_block WHERE domain_id = $1 AND user_id = $2)",
             )
             .bind(row.id)
             .bind(uid)
             .fetch_one(pool)
-            .await?
-        }
-        None => false,
-    };
+            .await?,
+            None => false,
+        };
     Ok(DomainResponse {
         id: row.id,
         name: row.name.clone(),
@@ -197,21 +196,10 @@ async fn build_domain_response(
 }
 
 async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    let is_admin: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1
-            FROM user_role ur
-            JOIN role r ON r.id = ur.role_id
-            WHERE ur.user_id = $1
-              AND LOWER(r.name) = 'admin'
-        )
-        "#,
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-    if is_admin {
+    // Delegates so the twelve admin endpoints behind this agree with every other admin check in
+    // the port -- including upstream's `id == 1` rule, without which none of them are reachable
+    // on a fresh instance.
+    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
         Ok(())
     } else {
         Err(AppError::Forbidden("Forbidden".to_string()))
@@ -234,12 +222,10 @@ pub async fn list_domains(
     let mut where_clauses: Vec<String> = Vec::new();
     // Only show non-banned domains to regular users; admins see everything
     let is_admin = match &auth.0 {
-        Some(u) => {
-            require_admin(&pool, u.user_id)
-                .await
-                .map(|_| true)
-                .unwrap_or(false)
-        }
+        Some(u) => require_admin(&pool, u.user_id)
+            .await
+            .map(|_| true)
+            .unwrap_or(false),
         None => false,
     };
     if !is_admin {
@@ -288,7 +274,9 @@ pub async fn list_domains(
 
     let rows: Vec<DomainRow> = if let Some(ref search) = params.search {
         if search.trim().is_empty() {
-            sqlx::query_as::<_, DomainRow>(&data_sql).fetch_all(&pool).await?
+            sqlx::query_as::<_, DomainRow>(&data_sql)
+                .fetch_all(&pool)
+                .await?
         } else {
             sqlx::query_as::<_, DomainRow>(&format!(
                 "{} AND d.name ILIKE '%' || $1 || '%'",
@@ -299,7 +287,9 @@ pub async fn list_domains(
             .await?
         }
     } else {
-        sqlx::query_as::<_, DomainRow>(&data_sql).fetch_all(&pool).await?
+        sqlx::query_as::<_, DomainRow>(&data_sql)
+            .fetch_all(&pool)
+            .await?
     };
 
     let uid = auth.0.as_ref().map(|u| u.user_id);
@@ -332,16 +322,17 @@ pub async fn get_domain(
     };
     // Banned domains are hidden from non-admin users (upstream returns 404)
     let is_admin = match &auth.0 {
-        Some(u) => {
-            require_admin(&pool, u.user_id)
-                .await
-                .map(|_| true)
-                .unwrap_or(false)
-        }
+        Some(u) => require_admin(&pool, u.user_id)
+            .await
+            .map(|_| true)
+            .unwrap_or(false),
         None => false,
     };
     if row.banned.unwrap_or(false) && !is_admin {
-        return Err(AppError::NotFound(format!("Domain '{}' not found", name_or_id)));
+        return Err(AppError::NotFound(format!(
+            "Domain '{}' not found",
+            name_or_id
+        )));
     }
     let resp = build_domain_response(&pool, &row, auth.0.as_ref().map(|u| u.user_id)).await?;
     Ok(Json(resp))
@@ -375,12 +366,11 @@ pub async fn domain_posts(
     let per_page = params.per_page.unwrap_or(100).clamp(1, 100);
     let offset = (page - 1) * per_page;
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post WHERE domain_id = $1 AND deleted = FALSE",
-    )
-    .bind(row.id)
-    .fetch_one(&pool)
-    .await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM post WHERE domain_id = $1 AND deleted = FALSE")
+            .bind(row.id)
+            .fetch_one(&pool)
+            .await?;
 
     let rows: Vec<serde_json::Value> = sqlx::query(
         r#"
@@ -651,12 +641,11 @@ pub async fn domain_stats(
     Path(domain_id): Path<i64>,
 ) -> AppResult<Json<DomainStatsResponse>> {
     let row = domain_row_by_id(&pool, domain_id).await?;
-    let posts_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post WHERE domain_id = $1 AND deleted = FALSE",
-    )
-    .bind(domain_id)
-    .fetch_one(&pool)
-    .await?;
+    let posts_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM post WHERE domain_id = $1 AND deleted = FALSE")
+            .bind(domain_id)
+            .fetch_one(&pool)
+            .await?;
     let unique_authors: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT user_id) FROM post WHERE domain_id = $1 AND deleted = FALSE AND user_id IS NOT NULL",
     )

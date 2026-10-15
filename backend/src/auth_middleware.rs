@@ -12,10 +12,10 @@ use crate::error::AppError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
-    pub sub: i64,       // user_id (BIGINT)
+    pub sub: i64, // user_id (BIGINT)
     pub username: String,
-    pub exp: usize,     // expiration timestamp
-    pub iat: usize,     // issued at timestamp
+    pub exp: usize, // expiration timestamp
+    pub iat: usize, // issued at timestamp
 }
 
 #[derive(Debug, Clone)]
@@ -44,20 +44,18 @@ fn jwt_secret() -> String {
 /// SHA-256 hex digest of a raw token string. Used to identify tokens in the
 /// `revoked_token` table without storing the raw JWT.
 pub fn token_hash(token: &str) -> String {
-    let digest = hash(MessageDigest::sha256(), token.as_bytes())
-        .expect("sha256 digest of token");
+    let digest = hash(MessageDigest::sha256(), token.as_bytes()).expect("sha256 digest of token");
     digest.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// Check whether a token (by its hash) has been revoked.
 pub async fn is_token_revoked(pool: &PgPool, token: &str) -> Result<bool, AppError> {
     let hash = token_hash(token);
-    let revoked: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM revoked_token WHERE token_hash = $1)",
-    )
-    .bind(&hash)
-    .fetch_one(pool)
-    .await?;
+    let revoked: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM revoked_token WHERE token_hash = $1)")
+            .bind(&hash)
+            .fetch_one(pool)
+            .await?;
     Ok(revoked)
 }
 

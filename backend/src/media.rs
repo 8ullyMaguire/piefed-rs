@@ -201,10 +201,7 @@ pub async fn upload(
         .await
         .map_err(|e| AppError::BadRequest(format!("Multipart error: {}", e)))?
     {
-        filename = field
-            .file_name()
-            .unwrap_or("unknown")
-            .to_string();
+        filename = field.file_name().unwrap_or("unknown").to_string();
         content_type = field
             .content_type()
             .unwrap_or("application/octet-stream")
@@ -283,12 +280,11 @@ pub async fn list_media(
     let per_page = params.per_page.unwrap_or(20).min(100);
     let offset = (page - 1) * per_page;
 
-    let count_row = sqlx::query_as::<_, CountRow>(
-        "SELECT COUNT(*) AS count FROM file WHERE user_id = $1",
-    )
-    .bind(auth_user.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let count_row =
+        sqlx::query_as::<_, CountRow>("SELECT COUNT(*) AS count FROM file WHERE user_id = $1")
+            .bind(auth_user.user_id)
+            .fetch_one(&pool)
+            .await?;
 
     let rows = sqlx::query_as::<_, FileRow>(
         r#"
@@ -345,13 +341,12 @@ pub async fn delete_media(
     .ok_or_else(|| AppError::NotFound("File not found".into()))?;
 
     // Check ownership via user_id — we need a separate query since FileRow doesn't store user_id
-    let owner: Option<(i64,)> = sqlx::query_as(
-        "SELECT user_id FROM file WHERE id = $1 AND user_id = $2",
-    )
-    .bind(file_id)
-    .bind(auth_user.user_id)
-    .fetch_optional(&pool)
-    .await?;
+    let owner: Option<(i64,)> =
+        sqlx::query_as("SELECT user_id FROM file WHERE id = $1 AND user_id = $2")
+            .bind(file_id)
+            .bind(auth_user.user_id)
+            .fetch_optional(&pool)
+            .await?;
 
     if owner.is_none() {
         return Err(AppError::Forbidden("Forbidden".to_string()));
@@ -404,10 +399,7 @@ pub async fn upload_community_media(
                 community_id = text.parse::<i64>().ok();
             }
             "file" => {
-                filename = field
-                    .file_name()
-                    .unwrap_or("unknown")
-                    .to_string();
+                filename = field.file_name().unwrap_or("unknown").to_string();
                 content_type = field
                     .content_type()
                     .unwrap_or("application/octet-stream")
@@ -425,8 +417,8 @@ pub async fn upload_community_media(
         }
     }
 
-    let community_id = community_id
-        .ok_or_else(|| AppError::Validation("community_id is required".into()))?;
+    let community_id =
+        community_id.ok_or_else(|| AppError::Validation("community_id is required".into()))?;
 
     if data.is_empty() {
         return Err(AppError::BadRequest("No file uploaded".into()));
@@ -523,7 +515,10 @@ mod tests {
         assert_eq!(media_type_from_mime("image/jpeg"), "image/jpeg");
         assert_eq!(media_type_from_mime("image/png"), "image/png");
         assert_eq!(media_type_from_mime("video/mp4"), "video/mp4");
-        assert_eq!(media_type_from_mime("application/octet-stream"), "application/octet-stream");
+        assert_eq!(
+            media_type_from_mime("application/octet-stream"),
+            "application/octet-stream"
+        );
     }
 
     #[test]

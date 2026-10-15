@@ -24,8 +24,8 @@ use sqlx::PgPool;
 use sqlx::Row;
 
 use crate::auth_middleware::{create_token, revoke_token, AuthUser, OptionalAuthUser};
-use crate::error::{AppError, AppResult};
 use crate::config::ap_base;
+use crate::error::{AppError, AppResult};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -217,19 +217,10 @@ struct UserIdQuery {
 // ---------------------------------------------------------------------------
 
 async fn is_admin_user(pool: &PgPool, user_id: i64) -> AppResult<bool> {
-    let row = sqlx::query(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM user_role ur
-            JOIN role r ON r.id = ur.role_id
-            WHERE ur.user_id = $1 AND r.name = 'admin'
-        ) AS is_admin
-        "#,
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(row.get::<bool, _>("is_admin"))
+    // One definition, in the lib: `ferrisfeed_backend::post::is_admin_or_staff` holds upstream's
+    // rule (`id == 1` OR the `Admin` role). This module's own copy compared `r.name = 'admin'`
+    // case-sensitively while upstream's role is `'Admin'`, so it could never have matched it.
+    Ok(ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await?)
 }
 
 fn person_json(r: &sqlx::postgres::PgRow) -> Value {
@@ -1127,7 +1118,7 @@ async fn comment_list(
     let view = crate::post::ThreadView::for_community(&pool, viewer, community_id).await?;
     let reply_filter = view
         .visibility
-        .reply_predicates("post_reply", view.moderator)
+        .reply_predicates("post_reply", view.reply_filter_exempt())
         .join(" ");
 
     let rows = if let Some(pid) = post_id {

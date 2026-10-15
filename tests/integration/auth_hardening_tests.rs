@@ -102,7 +102,11 @@ async fn test_create_comment_requires_auth() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 401, "create_comment without auth must be 401");
+    assert_eq!(
+        resp.status(),
+        401,
+        "create_comment without auth must be 401"
+    );
 }
 
 #[tokio::test]
@@ -113,7 +117,11 @@ async fn test_join_community_requires_auth() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 401, "join community without auth must be 401");
+    assert_eq!(
+        resp.status(),
+        401,
+        "join community without auth must be 401"
+    );
 }
 
 #[tokio::test]
@@ -285,7 +293,11 @@ async fn test_password_reset_unknown_email_no_token() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "reset request must not leak user existence");
+    assert_eq!(
+        resp.status(),
+        200,
+        "reset request must not leak user existence"
+    );
     let body: Value = resp.json().await.unwrap();
     assert!(
         body["token"].is_null(),
@@ -347,5 +359,9 @@ async fn test_email_verification_bad_token() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400, "bad verification token must be rejected");
+    assert_eq!(
+        resp.status(),
+        400,
+        "bad verification token must be rejected"
+    );
 }

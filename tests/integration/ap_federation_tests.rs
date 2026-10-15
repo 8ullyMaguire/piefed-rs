@@ -93,7 +93,12 @@ async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -
 }
 
 /// Create a post and return the post id.
-async fn create_post(client: &reqwest::Client, token: &str, community_id: i64, suffix: &str) -> i64 {
+async fn create_post(
+    client: &reqwest::Client,
+    token: &str,
+    community_id: i64,
+    suffix: &str,
+) -> i64 {
     let title = unique(suffix);
     let resp = client
         .post(&format!("{}/api/posts", base_url()))
@@ -136,19 +141,30 @@ async fn test_actor_json_shape_user() {
 
     assert_eq!(actor["type"], "Person");
     assert_eq!(
-        actor["preferredUsername"],
-        username,
+        actor["preferredUsername"], username,
         "preferredUsername should be the username"
     );
     assert_eq!(actor["id"], format!("{}/u/{}", ACTOR_BASE, username));
-    assert_eq!(actor["inbox"], format!("{}/u/{}/inbox", ACTOR_BASE, username));
-    assert_eq!(actor["outbox"], format!("{}/u/{}/outbox", ACTOR_BASE, username));
+    assert_eq!(
+        actor["inbox"],
+        format!("{}/u/{}/inbox", ACTOR_BASE, username)
+    );
+    assert_eq!(
+        actor["outbox"],
+        format!("{}/u/{}/outbox", ACTOR_BASE, username)
+    );
     assert_eq!(
         actor["followers"],
         format!("{}/u/{}/followers", ACTOR_BASE, username)
     );
-    assert!(actor["publicKey"]["publicKeyPem"].as_str().unwrap().starts_with("-----BEGIN"));
-    assert_eq!(actor["endpoints"]["sharedInbox"], format!("{}/inbox", ACTOR_BASE));
+    assert!(actor["publicKey"]["publicKeyPem"]
+        .as_str()
+        .unwrap()
+        .starts_with("-----BEGIN"));
+    assert_eq!(
+        actor["endpoints"]["sharedInbox"],
+        format!("{}/inbox", ACTOR_BASE)
+    );
 }
 
 #[tokio::test]
@@ -170,9 +186,18 @@ async fn test_actor_json_shape_community() {
     assert_eq!(actor["preferredUsername"], name);
     assert_eq!(actor["id"], format!("{}/c/{}", ACTOR_BASE, name));
     assert_eq!(actor["outbox"], format!("{}/c/{}/outbox", ACTOR_BASE, name));
-    assert_eq!(actor["followers"], format!("{}/c/{}/followers", ACTOR_BASE, name));
-    assert_eq!(actor["featured"], format!("{}/c/{}/featured", ACTOR_BASE, name));
-    assert!(actor["publicKey"]["publicKeyPem"].as_str().unwrap().starts_with("-----BEGIN"));
+    assert_eq!(
+        actor["followers"],
+        format!("{}/c/{}/followers", ACTOR_BASE, name)
+    );
+    assert_eq!(
+        actor["featured"],
+        format!("{}/c/{}/featured", ACTOR_BASE, name)
+    );
+    assert!(actor["publicKey"]["publicKeyPem"]
+        .as_str()
+        .unwrap()
+        .starts_with("-----BEGIN"));
 }
 
 /// The community's default hashtag travels with its actor, because a remote
@@ -247,7 +272,8 @@ async fn test_webfinger_user() {
     let resp = client
         .get(&format!(
             "{}/.well-known/webfinger?resource=acct:{}@localhost",
-            base_url(), username
+            base_url(),
+            username
         ))
         .send()
         .await
@@ -260,10 +286,7 @@ async fn test_webfinger_user() {
         .iter()
         .find(|l| l["rel"] == "self")
         .expect("no self link");
-    assert_eq!(
-        self_link["href"],
-        format!("{}/u/{}", ACTOR_BASE, username)
-    );
+    assert_eq!(self_link["href"], format!("{}/u/{}", ACTOR_BASE, username));
     assert_eq!(self_link["type"], "application/activity+json");
 }
 
@@ -385,10 +408,7 @@ async fn test_nodeinfo_variants() {
     let disc: Value = resp.json().await.unwrap();
     let links = disc["links"].as_array().unwrap();
     assert!(!links.is_empty());
-    let hrefs: Vec<&str> = links
-        .iter()
-        .filter_map(|l| l["href"].as_str())
-        .collect();
+    let hrefs: Vec<&str> = links.iter().filter_map(|l| l["href"].as_str()).collect();
     assert!(hrefs.iter().any(|h| h.contains("2.0")));
     assert!(hrefs.iter().any(|h| h.contains("2.1")));
 
@@ -403,7 +423,10 @@ async fn test_nodeinfo_variants() {
         let ni: Value = resp.json().await.unwrap();
         assert_eq!(ni["version"], "2.0");
         assert_eq!(ni["software"]["name"], "piefed");
-        assert!(ni["protocols"].as_array().unwrap().contains(&json!("activitypub")));
+        assert!(ni["protocols"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("activitypub")));
     }
 
     // 2.1

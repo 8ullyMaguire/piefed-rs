@@ -122,7 +122,10 @@ async fn a_running_instance_has_its_own_row() {
         )
     });
 
-    assert!(id > 0, "the local instance row must have a real id, got {id}");
+    assert!(
+        id > 0,
+        "the local instance row must have a real id, got {id}"
+    );
     assert_eq!(
         software.as_deref(),
         Some("piefed-rs"),

@@ -235,12 +235,10 @@ async fn test_v3_federated_instances_shape_with_blocked() {
     // yet, so an inserted instance can take id=1 and be hidden. Re-seed after
     // any id collision to keep the test deterministic: insert a dummy first so
     // our test instance never lands on id 1.
-    let guard: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM instance ORDER BY id LIMIT 1",
-    )
-    .fetch_optional(&pool)
-    .await
-    .expect("read first instance id");
+    let guard: Option<i64> = sqlx::query_scalar("SELECT id FROM instance ORDER BY id LIMIT 1")
+        .fetch_optional(&pool)
+        .await
+        .expect("read first instance id");
     let local_id: i64 = match guard {
         Some(first) => first,
         None => {
@@ -311,11 +309,15 @@ async fn test_v3_federated_instances_shape_with_blocked() {
     // The banned instance appears in blocked and NOT in linked
     let blocked = fi["blocked"].as_array().unwrap();
     assert!(
-        blocked.iter().any(|b| b["domain"].as_str() == Some(banned_domain.as_str())),
+        blocked
+            .iter()
+            .any(|b| b["domain"].as_str() == Some(banned_domain.as_str())),
         "seeded banned instance must be in blocked"
     );
     assert!(
-        !linked.iter().any(|i| i["domain"].as_str() == Some(banned_domain.as_str())),
+        !linked
+            .iter()
+            .any(|i| i["domain"].as_str() == Some(banned_domain.as_str())),
         "banned instance must NOT be in linked"
     );
 
@@ -455,11 +457,12 @@ async fn test_is_email_banned_true_and_false() {
     )
     .await
     .expect("reconnect to dev DB");
-    let user_email: Option<String> = sqlx::query_scalar("SELECT email FROM \"user\" WHERE user_name = $1")
-        .bind(&username)
-        .fetch_optional(&pool)
-        .await
-        .expect("fetch user email");
+    let user_email: Option<String> =
+        sqlx::query_scalar("SELECT email FROM \"user\" WHERE user_name = $1")
+            .bind(&username)
+            .fetch_optional(&pool)
+            .await
+            .expect("fetch user email");
     pool.close().await;
     let user_email = user_email.expect("user must have an email");
 

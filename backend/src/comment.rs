@@ -1,6 +1,6 @@
 use crate::auth_middleware::{AuthUser, OptionalAuthUser};
-use crate::error::{AppError, AppResult};
 use crate::community::BoolRow;
+use crate::error::{AppError, AppResult};
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -165,12 +165,15 @@ struct CountRow {
     count: i64,
 }
 
-
 // ---------------------------------------------------------------------------
 // Helper: build CommentResponse from a CommentRow + username
 // ---------------------------------------------------------------------------
 
-fn row_to_response(row: &CommentRow, username: &str, view: Option<&crate::post::ThreadView>) -> CommentResponse {
+fn row_to_response(
+    row: &CommentRow,
+    username: &str,
+    view: Option<&crate::post::ThreadView>,
+) -> CommentResponse {
     CommentResponse {
         id: row.id,
         post_id: row.post_id,
@@ -333,7 +336,10 @@ pub async fn list_comments(
     // as the page, or `total` would promise comments the page cannot show.
     let viewer = auth.0.as_ref().map(|u| u.user_id);
     let view = crate::post::ThreadView::for_post(&pool, viewer, params.post_id).await?;
-    let reply_filter = view.visibility.reply_predicates("pr", view.moderator).join(" ");
+    let reply_filter = view
+        .visibility
+        .reply_predicates("pr", view.moderator)
+        .join(" ");
 
     // Count total comments for this post
     let total: i64 = sqlx::query_as::<_, CountRow>(&format!(
@@ -658,9 +664,9 @@ pub async fn create_comment(
     // precedes `:147`): a notification is about what was written, not about what
     // could be delivered. The same recipients are resolved again by the enqueue
     // below, where they become the Note's `Mention` tags and extra inboxes.
-    let parent_author = crate::mentions::parent_author_id(&pool, row.post_id, row.parent_id).await?;
-    let mentions =
-        crate::mentions::resolve(&pool, trimmed, auth.user_id, parent_author).await?;
+    let parent_author =
+        crate::mentions::parent_author_id(&pool, row.post_id, row.parent_id).await?;
+    let mentions = crate::mentions::resolve(&pool, trimmed, auth.user_id, parent_author).await?;
     crate::mentions::notify_locals(
         &pool,
         &mentions,
@@ -1161,7 +1167,7 @@ mod tests {
             from_bot: false,
             collapsible: true,
             can_moderate: false,
-        collapsed: true,
+            collapsed: true,
             edited_at: None,
             created_at: Utc::now(),
         };

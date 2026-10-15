@@ -110,10 +110,7 @@ pub async fn list(
     };
 
     // Count query
-    let count_sql = format!(
-        "SELECT COUNT(*) AS count FROM mod_log ml {}",
-        where_clause
-    );
+    let count_sql = format!("SELECT COUNT(*) AS count FROM mod_log ml {}", where_clause);
     let count_query = sqlx::query_as::<_, CountRow>(&count_sql);
     let count_query = if let Some(cid) = params.community_id {
         count_query.bind(cid)

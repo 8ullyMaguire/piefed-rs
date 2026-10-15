@@ -223,10 +223,12 @@ pub async fn notify_locals(
         .execute(pool)
         .await?;
 
-        sqlx::query("UPDATE \"user\" SET unread_notifications = unread_notifications + 1 WHERE id = $1")
-            .bind(recipient.user_id)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE \"user\" SET unread_notifications = unread_notifications + 1 WHERE id = $1",
+        )
+        .bind(recipient.user_id)
+        .execute(pool)
+        .await?;
 
         notified += 1;
     }
@@ -390,10 +392,7 @@ mod tests {
         let handles = parse_handles("@a.b-c_d@sub.domain-name.co.uk");
         assert_eq!(
             handles,
-            vec![(
-                "a.b-c_d".to_string(),
-                "sub.domain-name.co.uk".to_string()
-            )]
+            vec![("a.b-c_d".to_string(), "sub.domain-name.co.uk".to_string())]
         );
     }
 }

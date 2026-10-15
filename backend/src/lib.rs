@@ -1,7 +1,7 @@
 #![recursion_limit = "512"]
+pub mod activitypub;
 pub mod auth;
 pub mod auth_middleware;
-pub mod activitypub;
 pub mod community;
 pub mod config;
 pub mod db;

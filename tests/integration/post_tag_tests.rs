@@ -85,7 +85,10 @@ async fn create_community(
         .expect("create community failed");
     let status = resp.status();
     let created: Value = resp.json().await.unwrap_or(Value::Null);
-    assert!(status.is_success(), "create community ({status}): {created}");
+    assert!(
+        status.is_success(),
+        "create community ({status}): {created}"
+    );
     let id = created["community"]["id"]
         .as_i64()
         .or_else(|| created["id"].as_i64())
@@ -261,8 +264,14 @@ async fn a_community_default_hashtag_applies_to_posts_that_bring_none() {
         "a post with no tags of its own takes the community's default hashtag — \
          the consumer `default_hashtag` was stored for: {created}"
     );
-    assert_eq!(tags_of(&core_post(&client, id).await), vec!["photography".to_string()]);
-    assert_eq!(tags_of(&alpha_post(&client, id).await), vec!["photography".to_string()]);
+    assert_eq!(
+        tags_of(&core_post(&client, id).await),
+        vec!["photography".to_string()]
+    );
+    assert_eq!(
+        tags_of(&alpha_post(&client, id).await),
+        vec!["photography".to_string()]
+    );
 }
 
 #[tokio::test]
@@ -378,7 +387,11 @@ async fn a_tag_page_does_not_promise_posts_it_will_not_show() {
     );
 
     let listed: Value = client
-        .get(format!("{}/api/tags/{}/posts?per_page=100", base_url(), tag))
+        .get(format!(
+            "{}/api/tags/{}/posts?per_page=100",
+            base_url(),
+            tag
+        ))
         .send()
         .await
         .expect("tag listing failed")

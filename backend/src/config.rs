@@ -66,7 +66,6 @@ pub fn stored_domain() -> String {
 /// behaviour — fail fast rather than serve with broken config.
 #[derive(Clone, Debug)]
 
-
 pub struct Config {
     /// PostgreSQL connection URL
     pub database_url: String,

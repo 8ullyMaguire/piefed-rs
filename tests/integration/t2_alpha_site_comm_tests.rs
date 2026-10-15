@@ -104,7 +104,10 @@ async fn alpha_community_edit_applies_fields_the_core_accepts() {
         .expect("alpha edit failed");
     let status = resp.status();
     let edited: Value = resp.json().await.unwrap_or(Value::Null);
-    assert!(status.is_success(), "alpha edit failed ({status}): {edited}");
+    assert!(
+        status.is_success(),
+        "alpha edit failed ({status}): {edited}"
+    );
 
     let core: Value = client
         .get(format!("{}/api/communities/by-name/{}", base_url(), name))
@@ -115,7 +118,10 @@ async fn alpha_community_edit_applies_fields_the_core_accepts() {
         .await
         .expect("community read returned no json");
     let c = core.get("community").unwrap_or(&core);
-    assert_eq!(c["title"], "after", "the field the old handler did write: {core}");
+    assert_eq!(
+        c["title"], "after",
+        "the field the old handler did write: {core}"
+    );
     assert_eq!(
         c["content_warning"], "spoilers ahead",
         "content_warning was in the request and dropped: {core}"
@@ -163,10 +169,25 @@ async fn alpha_community_edit_applies_fields_the_core_accepts() {
     // (`private` is published as `hidden`) or fields the view carries in its
     // sibling `counts`/`subscribed` objects rather than on the community.
     let editable = [
-        "title", "description", "rules", "nsfw", "nsfl", "content_warning", "theme",
-        "local_only", "restricted_to_mods", "question_answer", "ai_generated",
-        "new_mods_wanted", "searchable", "default_hashtag", "posting_warning",
-        "posting_warning_override", "icon_id", "image_id", "topic_id",
+        "title",
+        "description",
+        "rules",
+        "nsfw",
+        "nsfl",
+        "content_warning",
+        "theme",
+        "local_only",
+        "restricted_to_mods",
+        "question_answer",
+        "ai_generated",
+        "new_mods_wanted",
+        "searchable",
+        "default_hashtag",
+        "posting_warning",
+        "posting_warning_override",
+        "icon_id",
+        "image_id",
+        "topic_id",
     ];
     for field in editable {
         assert!(
@@ -177,7 +198,10 @@ async fn alpha_community_edit_applies_fields_the_core_accepts() {
         );
     }
 
-    assert_eq!(ac["hidden"], false, "`private` is published as `hidden` here");
+    assert_eq!(
+        ac["hidden"], false,
+        "`private` is published as `hidden` here"
+    );
 }
 
 #[tokio::test]
@@ -228,7 +252,10 @@ async fn alpha_site_instance_chooser() {
         body["name"].is_string() || body["name"].is_null(),
         "no name in chooser"
     );
-    assert!(body["registration_mode"].is_string(), "no registration_mode");
+    assert!(
+        body["registration_mode"].is_string(),
+        "no registration_mode"
+    );
 }
 
 // ────────────────────────────── Misc ──────────────────────────────
@@ -253,7 +280,10 @@ async fn alpha_search() {
 async fn alpha_suggest_completion() {
     let client = reqwest::Client::new();
     let resp = client
-        .get(&format!("{}/api/alpha/suggest_completion?q=test", base_url()))
+        .get(&format!(
+            "{}/api/alpha/suggest_completion?q=test",
+            base_url()
+        ))
         .send()
         .await
         .expect("GET suggest failed");
@@ -289,7 +319,10 @@ async fn alpha_modlog() {
     assert_eq!(resp.status(), 200, "modlog not 200");
     let body: Value = resp.json().await.expect("non-JSON");
     assert!(body["removed_posts"].is_array(), "no removed_posts");
-    assert!(body["hidden_communities"].is_array(), "no hidden_communities");
+    assert!(
+        body["hidden_communities"].is_array(),
+        "no hidden_communities"
+    );
 }
 
 // ────────────────────────────── Community ──────────────────────────────
@@ -595,5 +628,8 @@ async fn alpha_topic_list() {
         .expect("GET topic/list failed");
     assert_eq!(resp.status(), 200, "topic/list not 200");
     let body: Value = resp.json().await.expect("non-JSON");
-    assert!(body.is_array() || body["children"].is_array(), "no topic tree");
+    assert!(
+        body.is_array() || body["children"].is_array(),
+        "no topic tree"
+    );
 }

@@ -20,11 +20,7 @@ pub struct MovePostRequest {
 // Helper: check moderator status (role >= 2 means mod or owner)
 // ---------------------------------------------------------------------------
 
-async fn require_community_mod(
-    pool: &PgPool,
-    user_id: i64,
-    community_id: i64,
-) -> AppResult<()> {
+async fn require_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
     // The crate's one moderator check. It reads the same `role >= 2` member row AND the
     // community's owner, a branch this copy lacked: an owner whose row is missing was
     // refused here while every other surface admitted them.
@@ -63,12 +59,11 @@ pub async fn move_post(
     let _title = post.2;
 
     // 2. Validate target community exists and is different
-    let target_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)",
-    )
-    .bind(req.target_community_id)
-    .fetch_one(&pool)
-    .await?;
+    let target_exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)")
+            .bind(req.target_community_id)
+            .fetch_one(&pool)
+            .await?;
 
     if !target_exists {
         return Err(AppError::NotFound(format!(

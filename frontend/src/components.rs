@@ -256,8 +256,14 @@ pub fn TagStrip(tags: Vec<String>) -> impl IntoView {
 #[component]
 pub fn PostCard(post: Post) -> impl IntoView {
     let href = format!("/post/{}", post.id);
-    let community = post.community_name.clone().unwrap_or_else(|| "unknown".into());
-    let author = post.author_username.clone().unwrap_or_else(|| "[deleted]".into());
+    let community = post
+        .community_name
+        .clone()
+        .unwrap_or_else(|| "unknown".into());
+    let author = post
+        .author_username
+        .clone()
+        .unwrap_or_else(|| "[deleted]".into());
     let when = api::relative_time(&post.created_at);
     // Prefer the rendered body over the markdown source.
     //

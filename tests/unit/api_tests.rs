@@ -18,7 +18,7 @@ async fn test_health_endpoint() {
         .send()
         .await
         .expect("Failed to send request");
-    
+
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["status"], "ok");
@@ -139,11 +139,18 @@ async fn test_community_url_serves_html_to_browsers_and_activitypub_to_clients()
 
     let page = client
         .get(format!("{}/c/general", base_url()))
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
         .send()
         .await
         .expect("Failed to send request");
-    assert_eq!(page.status(), 200, "a browser navigation must not 404 the route");
+    assert_eq!(
+        page.status(),
+        200,
+        "a browser navigation must not 404 the route"
+    );
     let content_type = page
         .headers()
         .get("content-type")
@@ -206,7 +213,9 @@ async fn test_frontend_versioned_assets_are_immutable_and_bare_ones_revalidate()
         .await
         .expect("Failed to send request");
     assert_eq!(
-        resp.headers().get("cache-control").map(|v| v.to_str().unwrap()),
+        resp.headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap()),
         Some("public, max-age=31536000, immutable"),
         "a stamped asset URL should be cacheable forever"
     );
@@ -217,7 +226,9 @@ async fn test_frontend_versioned_assets_are_immutable_and_bare_ones_revalidate()
         .await
         .expect("Failed to send request");
     assert_eq!(
-        resp.headers().get("cache-control").map(|v| v.to_str().unwrap()),
+        resp.headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap()),
         Some("no-cache"),
         "the bare URL must revalidate: the edge caches .js by extension and would \
          otherwise serve the previous build"

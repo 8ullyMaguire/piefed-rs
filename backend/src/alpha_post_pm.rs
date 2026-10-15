@@ -299,21 +299,15 @@ async fn fetch_post_row(pool: &PgPool, post_id: i64) -> AppResult<sqlx::postgres
 }
 
 async fn require_admin_user(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    use sqlx::Row;
-    let is_admin: Option<bool> = sqlx::query(
-        "SELECT EXISTS(SELECT 1 FROM user_role ur JOIN role r ON r.id = ur.role_id WHERE ur.user_id = $1 AND r.name = 'admin')",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    .map(|r| r.get("exists"));
-    if is_admin.unwrap_or(false) {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden("Admin privileges required".into()))
+    // One definition, in the lib: ferrisfeed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
+    // `Admin` role). Nine copies of this question lived in this crate with two
+    // different rules, and two of them compared `r.name = 'admin'` case-sensitively
+    // while upstream's role is `'Admin'` -- so they could never have matched it.
+    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
+        return Ok(());
     }
+    Err(AppError::Forbidden("Forbidden".to_string()))
 }
-
 
 // ---------------------------------------------------------------------------
 // Post routes
@@ -334,7 +328,8 @@ async fn post_list(
     // `app/api/alpha/utils/post.py`: `ignore_bots == 1` drops bot posts and
     // `ignore_reposters == 1` drops reposts. These clauses carry no binds, so
     // they can be appended without touching `idx`.
-    let visibility = crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
+    let visibility =
+        crate::post::viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
 
     let mut query = String::from(
         "SELECT p.id, p.title, p.body, p.body_html, p.url, p.slug, \
@@ -398,7 +393,11 @@ async fn post_list(
 
     let rows = q2.fetch_all(&pool).await?;
     let posts: Vec<serde_json::Value> = rows.iter().map(post_json).collect();
-    let next_page = if posts.len() as i64 == max { Some(page + 1) } else { None };
+    let next_page = if posts.len() as i64 == max {
+        Some(page + 1)
+    } else {
+        None
+    };
     Ok(Json(json!({ "posts": posts, "next_page": next_page })))
 }
 
@@ -416,7 +415,8 @@ async fn get_post(
     Query(q): Query<GetPostQuery>,
     auth: OptionalAuthUser,
 ) -> AppResult<Json<serde_json::Value>> {
-    let post_id = q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
+    let post_id =
+        q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
     let _viewer = auth.0.map(|a| a.user_id);
     let row = fetch_post_row(&pool, post_id).await?;
     let pv = post_json(&row);
@@ -427,7 +427,8 @@ async fn post_replies(
     State(pool): State<PgPool>,
     Query(q): Query<GetPostRepliesQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let post_id = q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
+    let post_id =
+        q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
     let page = q.page.unwrap_or(1).max(1);
     let max = q.max.unwrap_or(50).clamp(1, 200);
     let offset = (page - 1) * max;
@@ -463,7 +464,11 @@ async fn post_replies(
             "replies": child_arr,
         }));
     }
-    let next_page = if top.len() as i64 == max { Some(page + 1) } else { None };
+    let next_page = if top.len() as i64 == max {
+        Some(page + 1)
+    } else {
+        None
+    };
     Ok(Json(json!({ "replies": tree, "next_page": next_page })))
 }
 
@@ -487,13 +492,12 @@ async fn post_like(
     let score = body.score;
     // Ensure post exists
     fetch_post_row(&pool, post_id).await?;
-    let existing: Option<(i64, i32)> = sqlx::query_as(
-        "SELECT id, value FROM post_vote WHERE user_id = $1 AND post_id = $2",
-    )
-    .bind(auth.user_id)
-    .bind(post_id)
-    .fetch_optional(&pool)
-    .await?;
+    let existing: Option<(i64, i32)> =
+        sqlx::query_as("SELECT id, value FROM post_vote WHERE user_id = $1 AND post_id = $2")
+            .bind(auth.user_id)
+            .bind(post_id)
+            .fetch_optional(&pool)
+            .await?;
     if score == 0 {
         // revert: delete vote
         sqlx::query("DELETE FROM post_vote WHERE user_id = $1 AND post_id = $2")
@@ -551,13 +555,12 @@ async fn post_save(
 ) -> AppResult<Json<serde_json::Value>> {
     let post_id = body.post_id;
     fetch_post_row(&pool, post_id).await?;
-    let exists: Option<(i64,)> = sqlx::query_as(
-        "SELECT post_id FROM post_bookmark WHERE user_id = $1 AND post_id = $2",
-    )
-    .bind(auth.user_id)
-    .bind(post_id)
-    .fetch_optional(&pool)
-    .await?;
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT post_id FROM post_bookmark WHERE user_id = $1 AND post_id = $2")
+            .bind(auth.user_id)
+            .bind(post_id)
+            .fetch_optional(&pool)
+            .await?;
     let save = body.save.unwrap_or(exists.is_none());
     if save {
         if exists.is_none() {
@@ -593,17 +596,21 @@ async fn post_subscribe(
     .fetch_optional(&pool)
     .await?;
     if exists.is_some() {
-        sqlx::query("DELETE FROM post_notification_subscription WHERE user_id = $1 AND post_id = $2")
-            .bind(auth.user_id)
-            .bind(post_id)
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM post_notification_subscription WHERE user_id = $1 AND post_id = $2",
+        )
+        .bind(auth.user_id)
+        .bind(post_id)
+        .execute(&pool)
+        .await?;
     } else {
-        sqlx::query("INSERT INTO post_notification_subscription (user_id, post_id) VALUES ($1, $2)")
-            .bind(auth.user_id)
-            .bind(post_id)
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO post_notification_subscription (user_id, post_id) VALUES ($1, $2)",
+        )
+        .bind(auth.user_id)
+        .bind(post_id)
+        .execute(&pool)
+        .await?;
     }
     let row = fetch_post_row(&pool, post_id).await?;
     Ok(Json(json!({ "post_view": post_json(&row) })))
@@ -846,13 +853,11 @@ async fn hide_post(
     let post_id = body.post_id;
     fetch_post_row(&pool, post_id).await?;
     // personal hide: upsert into post_hide (user-level)
-    sqlx::query(
-        "INSERT INTO post_hide (user_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(auth.user_id)
-    .bind(post_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("INSERT INTO post_hide (user_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(auth.user_id)
+        .bind(post_id)
+        .execute(&pool)
+        .await?;
     Ok(Json(json!({ "ok": "ok" })))
 }
 
@@ -911,13 +916,11 @@ async fn post_mark_as_read(
 ) -> AppResult<Json<serde_json::Value>> {
     let post_id = body.post_id;
     fetch_post_row(&pool, post_id).await?;
-    sqlx::query(
-        "INSERT INTO post_read (user_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(auth.user_id)
-    .bind(post_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("INSERT INTO post_read (user_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(auth.user_id)
+        .bind(post_id)
+        .execute(&pool)
+        .await?;
     Ok(Json(json!({ "ok": "ok" })))
 }
 
@@ -925,7 +928,8 @@ async fn post_like_list(
     State(pool): State<PgPool>,
     Query(q): Query<GetPostQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let post_id = q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
+    let post_id =
+        q.id.ok_or_else(|| AppError::Validation("id required".into()))?;
     let rows = sqlx::query(
         r#"
         SELECT u.id, u.user_name, u.title, u.avatar_id, u.created
@@ -990,10 +994,11 @@ async fn poll_vote(
 ) -> AppResult<Json<serde_json::Value>> {
     use sqlx::Row;
     // Verify option exists
-    let opt: Option<(i64, i64)> = sqlx::query_as("SELECT id, poll_id FROM poll_option WHERE id = $1")
-        .bind(body.option_id)
-        .fetch_optional(&pool)
-        .await?;
+    let opt: Option<(i64, i64)> =
+        sqlx::query_as("SELECT id, poll_id FROM poll_option WHERE id = $1")
+            .bind(body.option_id)
+            .fetch_optional(&pool)
+            .await?;
     if opt.is_none() {
         return Err(AppError::NotFound("Poll option not found".into()));
     }
@@ -1034,16 +1039,19 @@ async fn upload_image(
     let mut filename = String::new();
     let mut content_type = String::new();
     let mut data = Vec::new();
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
-        AppError::BadRequest(format!("Multipart error: {}", e))
-    })? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Multipart error: {}", e)))?
+    {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             filename = field.file_name().unwrap_or("").to_string();
             content_type = field.content_type().unwrap_or("").to_string();
-            let bytes = field.bytes().await.map_err(|e| {
-                AppError::BadRequest(format!("Read error: {}", e))
-            })?;
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Read error: {}", e)))?;
             data = bytes.to_vec();
         }
     }
@@ -1090,15 +1098,19 @@ async fn upload_community_image(
     let mut filename = String::new();
     let mut content_type = String::new();
     let mut data = Vec::new();
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
-        AppError::BadRequest(format!("Multipart error: {}", e))
-    })? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Multipart error: {}", e)))?
+    {
         if field.name().unwrap_or("") == "file" {
             filename = field.file_name().unwrap_or("").to_string();
             content_type = field.content_type().unwrap_or("").to_string();
-            data = field.bytes().await.map_err(|e| {
-                AppError::BadRequest(format!("Read error: {}", e))
-            })?.to_vec();
+            data = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Read error: {}", e)))?
+                .to_vec();
         }
     }
     if data.is_empty() {
@@ -1152,15 +1164,19 @@ async fn upload_user_image(
     let mut filename = String::new();
     let mut content_type = String::new();
     let mut data = Vec::new();
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
-        AppError::BadRequest(format!("Multipart error: {}", e))
-    })? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Multipart error: {}", e)))?
+    {
         if field.name().unwrap_or("") == "file" {
             filename = field.file_name().unwrap_or("").to_string();
             content_type = field.content_type().unwrap_or("").to_string();
-            data = field.bytes().await.map_err(|e| {
-                AppError::BadRequest(format!("Read error: {}", e))
-            })?.to_vec();
+            data = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Read error: {}", e)))?
+                .to_vec();
         }
     }
     if data.is_empty() {
@@ -1205,9 +1221,10 @@ async fn image_delete(
     auth: AuthUser,
     Json(body): Json<serde_json::Value>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let file_id = body.get("file_id").and_then(|v| v.as_i64()).ok_or_else(|| {
-        AppError::Validation("file_id required".into())
-    })?;
+    let file_id = body
+        .get("file_id")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| AppError::Validation("file_id required".into()))?;
     // owner check
     let owner: Option<(i64,)> = sqlx::query_as("SELECT user_id FROM file WHERE id = $1")
         .bind(file_id)
@@ -1270,12 +1287,11 @@ async fn admin_registration_approve(
 ) -> AppResult<Json<serde_json::Value>> {
     require_admin_user(&pool, auth.user_id).await?;
     let approve = body.approve.unwrap_or(true);
-    let reg: Option<(String, String)> = sqlx::query_as(
-        "SELECT user_name, email FROM user_registration WHERE id = $1",
-    )
-    .bind(body.id)
-    .fetch_optional(&pool)
-    .await?;
+    let reg: Option<(String, String)> =
+        sqlx::query_as("SELECT user_name, email FROM user_registration WHERE id = $1")
+            .bind(body.id)
+            .fetch_optional(&pool)
+            .await?;
     if reg.is_none() {
         return Err(AppError::NotFound("Registration not found".into()));
     }
@@ -1340,12 +1356,21 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/post/poll_vote", axum_post(poll_vote))
         // Upload
         .route("/upload/image", axum_post(upload_image))
-        .route("/upload/community_image/{community_id}", axum_post(upload_community_image))
+        .route(
+            "/upload/community_image/{community_id}",
+            axum_post(upload_community_image),
+        )
         .route("/upload/user_image", axum_post(upload_user_image))
         .route("/image/delete", axum_post(image_delete))
         // Admin
-        .route("/admin/registration_application/list", get(admin_registration_list))
-        .route("/admin/registration_application/approve", put(admin_registration_approve))
+        .route(
+            "/admin/registration_application/list",
+            get(admin_registration_list),
+        )
+        .route(
+            "/admin/registration_application/approve",
+            put(admin_registration_approve),
+        )
         // Stubs
         .route("/admin/add", axum_post(not_yet_implemented))
         .route("/admin/purge/person", axum_post(not_yet_implemented))

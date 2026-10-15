@@ -83,7 +83,12 @@ async fn create_community(client: &reqwest::Client, token: &str, suffix: &str) -
 }
 
 /// Create a post in a community, return the post id.
-async fn create_post(client: &reqwest::Client, token: &str, community_id: i64, suffix: &str) -> i64 {
+async fn create_post(
+    client: &reqwest::Client,
+    token: &str,
+    community_id: i64,
+    suffix: &str,
+) -> i64 {
     let title = unique(suffix);
     let resp = client
         .post(&format!("{}/api/posts", base_url()))
@@ -157,7 +162,10 @@ async fn test_feed_lifecycle() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let items: Value = resp.json().await.unwrap();
-    assert!(items["total"].as_i64().unwrap() >= 1, "feed items should include the post");
+    assert!(
+        items["total"].as_i64().unwrap() >= 1,
+        "feed items should include the post"
+    );
     let posts = items["posts"].as_array().unwrap();
     assert!(
         posts.iter().any(|p| p["id"] == json!(post_id)),
@@ -239,7 +247,10 @@ async fn test_feed_subscribe_unsubscribe() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let members: Value = resp.json().await.unwrap();
-    assert!(members["total"].as_i64().unwrap() >= 2, "owner + subscriber");
+    assert!(
+        members["total"].as_i64().unwrap() >= 2,
+        "owner + subscriber"
+    );
 
     // Duplicate subscribe → conflict
     let resp = client
@@ -295,7 +306,11 @@ async fn test_feed_notification_toggle() {
 
     // Toggle on
     let resp = client
-        .post(&format!("{}/api/feeds/{}/notification", base_url(), feed_id))
+        .post(&format!(
+            "{}/api/feeds/{}/notification",
+            base_url(),
+            feed_id
+        ))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -316,7 +331,11 @@ async fn test_feed_notification_toggle() {
 
     // Toggle off
     let resp = client
-        .post(&format!("{}/api/feeds/{}/notification", base_url(), feed_id))
+        .post(&format!(
+            "{}/api/feeds/{}/notification",
+            base_url(),
+            feed_id
+        ))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -344,7 +363,10 @@ async fn test_feed_add_remote() {
     let feed: Value = resp.json().await.unwrap();
     assert_eq!(feed["name"], "technology");
     assert_eq!(feed["title"], "Remote Tech Feed");
-    assert_eq!(feed["is_local"], false, "remote feed should be marked non-local");
+    assert_eq!(
+        feed["is_local"], false,
+        "remote feed should be marked non-local"
+    );
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -408,7 +430,11 @@ async fn test_topic_crud_and_posts() {
         eprintln!("SKIP topic admin CRUD: admin role endpoint not wired in this server");
         return;
     }
-    assert!(resp.status().is_success(), "promote to admin failed: {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "promote to admin failed: {}",
+        resp.status()
+    );
 
     // Create a parent topic
     let name = unique("topic_parent");
@@ -423,7 +449,12 @@ async fn test_topic_crud_and_posts() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "create topic failed: {}", resp.text().await.unwrap_or_default());
+    assert_eq!(
+        resp.status(),
+        200,
+        "create topic failed: {}",
+        resp.text().await.unwrap_or_default()
+    );
     let parent: Value = resp.json().await.unwrap();
     let parent_id = parent["id"].as_i64().unwrap();
     assert_eq!(parent["machine_name"], name);
@@ -482,7 +513,11 @@ async fn test_topic_crud_and_posts() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_success(), "assign topic to community failed: {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "assign topic to community failed: {}",
+        resp.status()
+    );
     let post_id = create_post(&client, &token, comm_id, "topicpost").await;
 
     // Posts from the child topic (own communities)
@@ -504,11 +539,18 @@ async fn test_topic_crud_and_posts() {
         .await
         .unwrap();
     let posts: Value = resp.json().await.unwrap();
-    assert_eq!(posts["total"], 0, "parent should not include child posts by default");
+    assert_eq!(
+        posts["total"], 0,
+        "parent should not include child posts by default"
+    );
 
     // Topic notification toggle
     let resp = client
-        .post(&format!("{}/api/topics/{}/notification", base_url(), child_id))
+        .post(&format!(
+            "{}/api/topics/{}/notification",
+            base_url(),
+            child_id
+        ))
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .await
@@ -545,7 +587,11 @@ async fn test_topic_crud_and_posts() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "parent topic with no communities should delete");
+    assert_eq!(
+        resp.status(),
+        200,
+        "parent topic with no communities should delete"
+    );
 
     // Child now has parent_id = NULL (path changed to just child_name)
     let resp = client
@@ -582,7 +628,11 @@ async fn test_domain_block_unblock() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_success(), "create post failed: {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "create post failed: {}",
+        resp.status()
+    );
 
     // List domains — example.com should be present if the post route
     // populated domain_id. If not, fall back to creating a domain via the
@@ -697,7 +747,11 @@ async fn test_domain_ban_unban_and_stats() {
         eprintln!("SKIP domain ban test: admin role endpoint not wired in this server");
         return;
     }
-    assert!(resp.status().is_success(), "promote failed: {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "promote failed: {}",
+        resp.status()
+    );
     let _ = username;
 
     // Ensure a domain exists (create a post with a URL)

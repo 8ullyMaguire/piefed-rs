@@ -38,8 +38,7 @@ fn base_url() -> String {
 
 /// SHA-256 hex digest (pyfedi's `sha256_digest`).
 pub(crate) fn sha256_hex(input: &str) -> String {
-    let digest = hash(MessageDigest::sha256(), input.as_bytes())
-        .expect("sha256 digest of input");
+    let digest = hash(MessageDigest::sha256(), input.as_bytes()).expect("sha256 digest of input");
     digest.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -290,11 +289,10 @@ pub async fn lemmy_site(State(pool): State<PgPool>) -> AppResult<Json<Value>> {
     .await?;
 
     // All languages for the site (pyfedi: every row in the language table).
-    let languages: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, code, name FROM language ORDER BY id",
-    )
-    .fetch_all(&pool)
-    .await?;
+    let languages: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT id, code, name FROM language ORDER BY id")
+            .fetch_all(&pool)
+            .await?;
     let all_languages: Vec<Value> = languages
         .iter()
         .map(|(id, code, name)| json!({ "id": id, "code": code, "name": name }))
@@ -631,12 +629,11 @@ pub async fn is_ip_banned(
             result.push(false);
             continue;
         }
-        let banned: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM ip_ban WHERE ip_address = $1 ORDER BY id LIMIT 1",
-        )
-        .bind(ip)
-        .fetch_optional(&pool)
-        .await?;
+        let banned: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM ip_ban WHERE ip_address = $1 ORDER BY id LIMIT 1")
+                .bind(ip)
+                .fetch_optional(&pool)
+                .await?;
         result.push(banned.is_some());
         counter += 1;
         if counter >= 10 {
@@ -706,9 +703,15 @@ pub fn router() -> axum::Router<PgPool> {
 
     axum::Router::new()
         .route("/api/v1/instance", get(mastodon_instance))
-        .route("/api/v1/instance/domain_blocks", get(mastodon_domain_blocks))
+        .route(
+            "/api/v1/instance/domain_blocks",
+            get(mastodon_domain_blocks),
+        )
         .route("/api/v3/site", get(lemmy_site))
-        .route("/api/v3/federated_instances", get(lemmy_federated_instances))
+        .route(
+            "/api/v3/federated_instances",
+            get(lemmy_federated_instances),
+        )
         .route("/api/is_ip_banned", axum_post(is_ip_banned))
         .route("/api/is_email_banned", axum_post(is_email_banned))
 }

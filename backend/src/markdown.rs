@@ -35,10 +35,46 @@ use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag, TagEnd};
 
 /// The tag allowlist, verbatim from pyfedi `app/utils.py::allowed_tags`.
 const ALLOWED_TAGS: &[&str] = &[
-    "p", "strong", "a", "ul", "ol", "li", "em", "blockquote", "cite", "br", "h1", "h2", "h3", "h4",
-    "h5", "h6", "pre", "div", "video", "source", "code", "img", "details", "summary", "table",
-    "tr", "td", "th", "tbody", "thead", "hr", "span", "small", "sub", "sup", "s", "tg-spoiler",
-    "ruby", "rt", "rp",
+    "p",
+    "strong",
+    "a",
+    "ul",
+    "ol",
+    "li",
+    "em",
+    "blockquote",
+    "cite",
+    "br",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "pre",
+    "div",
+    "video",
+    "source",
+    "code",
+    "img",
+    "details",
+    "summary",
+    "table",
+    "tr",
+    "td",
+    "th",
+    "tbody",
+    "thead",
+    "hr",
+    "span",
+    "small",
+    "sub",
+    "sup",
+    "s",
+    "tg-spoiler",
+    "ruby",
+    "rt",
+    "rp",
 ];
 
 /// Tags whose *content* is dropped, not just their markup. pyfedi's loop calls
@@ -186,7 +222,11 @@ mod tests {
         // passes on the very defect these tests exist to rule out. Verified by
         // mutation (M6) -- with `contains` the mutation survives.
         let out = to_html("    let x = 1;\n    println!(\"{x}\");");
-        assert_eq!(out.matches("<pre><code>").count(), 1, "double-converted: {out}");
+        assert_eq!(
+            out.matches("<pre><code>").count(),
+            1,
+            "double-converted: {out}"
+        );
         assert!(out.contains("let x = 1;"), "{out}");
     }
 
@@ -207,7 +247,10 @@ mod tests {
         // never rendered: the tick disappears with no trace.
         let out = to_html("- [x] done");
         assert!(!out.contains("<input"), "{out}");
-        assert!(out.contains("[x] done"), "the literal text must survive: {out}");
+        assert!(
+            out.contains("[x] done"),
+            "the literal text must survive: {out}"
+        );
     }
 
     #[test]
@@ -256,7 +299,8 @@ mod tests {
 
     #[test]
     fn strips_iframe_and_style() {
-        let out = to_html("<iframe src=\"https://evil\"></iframe><style>body{display:none}</style>ok");
+        let out =
+            to_html("<iframe src=\"https://evil\"></iframe><style>body{display:none}</style>ok");
         assert!(!out.contains("iframe"), "{out}");
         assert!(!out.contains("display:none"), "{out}");
         assert!(out.contains("ok"), "{out}");
@@ -281,7 +325,10 @@ mod tests {
     #[test]
     fn relative_links_survive() {
         let out = to_html("[c](/c/technology)");
-        assert!(out.contains("href=\"/c/technology\""), "relative link was dropped: {out}");
+        assert!(
+            out.contains("href=\"/c/technology\""),
+            "relative link was dropped: {out}"
+        );
     }
 
     #[test]

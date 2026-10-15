@@ -25,12 +25,7 @@ fn rfc2822(dt: chrono::DateTime<chrono::Utc>) -> String {
 }
 
 /// Build a complete RSS 2.0 XML document from channel metadata and items.
-fn build_rss_xml(
-    title: &str,
-    link: &str,
-    description: &str,
-    items: Vec<RssItem>,
-) -> String {
+fn build_rss_xml(title: &str, link: &str, description: &str, items: Vec<RssItem>) -> String {
     let mut xml = String::with_capacity(4096);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n");
@@ -266,10 +261,7 @@ pub async fn user_feed(
                 let id_str = r.id.to_string();
                 let slug = r.slug.as_deref().unwrap_or(&id_str);
                 let community = r.community_name.as_deref().unwrap_or("unknown");
-                format!(
-                    "https://{}/community/{}/post/{}",
-                    base, community, slug
-                )
+                format!("https://{}/community/{}/post/{}", base, community, slug)
             });
             RssItem {
                 title: r.title,

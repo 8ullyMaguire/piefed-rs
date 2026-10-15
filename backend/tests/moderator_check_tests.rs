@@ -110,3 +110,56 @@ fn no_surface_reimplements_the_moderator_rule_as_an_exact_role_match() {
         "these lines match a moderator role EXACTLY, which excludes a community's owner (role 3): {offences:?}"
     );
 }
+
+/// The crate answers "is this user an instance admin?" in exactly one place, and that place
+/// carries upstream's whole rule.
+///
+/// It used to answer it in NINE, with two different rules: seven `require_admin` bodies, a
+/// boolean helper, and three inline copies in `chat.rs` -- and two of the nine compared
+/// `r.name = 'admin'` case-sensitively while upstream's role is named `'Admin'`, so those two
+/// gates could never have passed. Each copy was self-consistent, so no test could notice. This
+/// is the same failure the moderator check above already had, one question over.
+///
+/// Upstream's rule is `User.is_admin()` (`app/models.py:1255`): the first user is an admin
+/// unconditionally, otherwise it is the `Admin` role. Without the first-user half, a fresh
+/// instance has no administrator at all -- the only endpoint that grants a role is itself
+/// admin-gated.
+#[test]
+fn the_admin_check_is_declared_once_and_carries_upstreams_rule() {
+    let sources = backend_src();
+    let holders: Vec<&String> = sources
+        .iter()
+        .filter(|(_, body)| body.contains("FROM user_role ur"))
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        holders,
+        vec!["post.rs"],
+        "the admin-role query must live in exactly one file (the lib's post.rs)"
+    );
+
+    let lib = sources
+        .iter()
+        .find(|(name, _)| name == "post.rs")
+        .map(|(_, body)| body)
+        .expect("post.rs is in src/");
+    assert!(
+        lib.contains("if user_id == 1"),
+        "the check must carry upstream's first-user rule: `if self.id == 1: return True`"
+    );
+    assert!(
+        lib.contains("LOWER(r.name) = 'admin'"),
+        "the role comparison must be case-insensitive: upstream's role is named 'Admin'"
+    );
+
+    let case_sensitive: Vec<&String> = sources
+        .iter()
+        .filter(|(_, body)| body.contains("WHERE r.name ="))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        case_sensitive.is_empty(),
+        "these files compare the admin role case-sensitively and can never match upstream's \
+         'Admin': {case_sensitive:?}"
+    );
+}

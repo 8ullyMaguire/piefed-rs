@@ -3,10 +3,10 @@ use axum::{
     routing::{delete, get, put},
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use sqlx::PgPool;
 
 use crate::auth_middleware::AuthUser;
 use crate::error::{AppError, AppResult};
@@ -105,36 +105,41 @@ pub async fn list_notifications(
 
     // Count total matching rows
     let total: (i64,) = if unread_only {
-        sqlx::query_as(
-            "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE",
-        )
-        .bind(auth.user_id)
-        .fetch_one(&pool)
-        .await?
+        sqlx::query_as("SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE")
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?
     } else {
-        sqlx::query_as(
-            "SELECT COUNT(*) FROM notification WHERE user_id = $1",
-        )
-        .bind(auth.user_id)
-        .fetch_one(&pool)
-        .await?
+        sqlx::query_as("SELECT COUNT(*) FROM notification WHERE user_id = $1")
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?
     };
 
     // Count unread (always returned, even when filtering)
-    let unread: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE",
-    )
-    .bind(auth.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let unread: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE")
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?;
 
     // Fetch page of notifications
     // `subtype` is text since migration 012: it is pyfedi's notification vocabulary
     // (`comment_mention`, `chat_message`, …) and callers filter on the words.
-    let rows: Vec<(i64, Option<String>, Option<String>, bool, i64, Option<i64>, DateTime<Utc>, Option<i32>, Option<String>, Option<JsonValue>)> =
-        if unread_only {
-            sqlx::query_as(
-                r#"
+    let rows: Vec<(
+        i64,
+        Option<String>,
+        Option<String>,
+        bool,
+        i64,
+        Option<i64>,
+        DateTime<Utc>,
+        Option<i32>,
+        Option<String>,
+        Option<JsonValue>,
+    )> = if unread_only {
+        sqlx::query_as(
+            r#"
                 SELECT id, title, url, read, user_id, author_id, created_at,
                        notif_type, subtype, targets
                 FROM notification
@@ -142,15 +147,15 @@ pub async fn list_notifications(
                 ORDER BY created_at DESC
                 LIMIT $2 OFFSET $3
                 "#,
-            )
-            .bind(auth.user_id)
-            .bind(per_page)
-            .bind(offset)
-            .fetch_all(&pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                r#"
+        )
+        .bind(auth.user_id)
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            r#"
                 SELECT id, title, url, read, user_id, author_id, created_at,
                        notif_type, subtype, targets
                 FROM notification
@@ -158,13 +163,13 @@ pub async fn list_notifications(
                 ORDER BY created_at DESC
                 LIMIT $2 OFFSET $3
                 "#,
-            )
-            .bind(auth.user_id)
-            .bind(per_page)
-            .bind(offset)
-            .fetch_all(&pool)
-            .await?
-        };
+        )
+        .bind(auth.user_id)
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await?
+    };
 
     let notifications: Vec<NotificationResponse> = rows
         .into_iter()
@@ -244,12 +249,11 @@ pub async fn unread_count(
     auth: AuthUser,
     State(pool): State<PgPool>,
 ) -> AppResult<Json<UnreadCountResponse>> {
-    let row: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE",
-    )
-    .bind(auth.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let row: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE")
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?;
 
     Ok(Json(UnreadCountResponse { count: row.0 }))
 }
@@ -311,9 +315,7 @@ pub async fn update_preferences(
 
 /// Notification types known to the platform (mirrors pyfedi constants.py).
 /// Used for per-type preference lists and unread-by-type counts.
-pub const NOTIFICATION_TYPES: &[i32] = &[
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 20, 40, 41,
-];
+pub const NOTIFICATION_TYPES: &[i32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 20, 40, 41];
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NotificationTypeState {
@@ -364,13 +366,11 @@ pub async fn delete_notification(
     State(pool): State<PgPool>,
     Path(notif_id): Path<i64>,
 ) -> AppResult<Json<SuccessResponse>> {
-    let result = sqlx::query(
-        "DELETE FROM notification WHERE id = $1 AND user_id = $2",
-    )
-    .bind(notif_id)
-    .bind(auth.user_id)
-    .execute(&pool)
-    .await?;
+    let result = sqlx::query("DELETE FROM notification WHERE id = $1 AND user_id = $2")
+        .bind(notif_id)
+        .bind(auth.user_id)
+        .execute(&pool)
+        .await?;
 
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound(
@@ -391,27 +391,21 @@ pub async fn goto_notification(
     State(pool): State<PgPool>,
     Path(notif_id): Path<i64>,
 ) -> AppResult<Json<GotoResponse>> {
-    let row: Option<(
-        String,
-        Option<i32>,
-        Option<String>,
-        Option<JsonValue>,
-        bool,
-    )> = sqlx::query_as(
-        r#"
+    let row: Option<(String, Option<i32>, Option<String>, Option<JsonValue>, bool)> =
+        sqlx::query_as(
+            r#"
         SELECT COALESCE(url, ''), notif_type, subtype, targets, read
         FROM notification
         WHERE id = $1 AND user_id = $2
         "#,
-    )
-    .bind(notif_id)
-    .bind(auth.user_id)
-    .fetch_optional(&pool)
-    .await?;
+        )
+        .bind(notif_id)
+        .bind(auth.user_id)
+        .fetch_optional(&pool)
+        .await?;
 
-    let (url, notif_type, subtype, targets, was_read) = row.ok_or_else(|| {
-        AppError::NotFound("Notification not found or not owned by you".into())
-    })?;
+    let (url, notif_type, subtype, targets, was_read) =
+        row.ok_or_else(|| AppError::NotFound("Notification not found or not owned by you".into()))?;
 
     if !was_read {
         sqlx::query("UPDATE notification SET read = TRUE WHERE id = $1")
@@ -454,12 +448,11 @@ pub async fn get_preferences(
     .fetch_all(&pool)
     .await?;
 
-    let email_notifications: bool = sqlx::query_scalar(
-        "SELECT COALESCE(email_unread, FALSE) FROM \"user\" WHERE id = $1",
-    )
-    .bind(auth.user_id)
-    .fetch_one(&pool)
-    .await?;
+    let email_notifications: bool =
+        sqlx::query_scalar("SELECT COALESCE(email_unread, FALSE) FROM \"user\" WHERE id = $1")
+            .bind(auth.user_id)
+            .fetch_one(&pool)
+            .await?;
 
     let types = NOTIFICATION_TYPES
         .iter()
@@ -556,7 +549,12 @@ pub async fn unread_by_type(
 
     let unread = rows
         .into_iter()
-        .filter_map(|(t, c)| t.map(|notif_type| UnreadByTypeItem { notif_type, count: c }))
+        .filter_map(|(t, c)| {
+            t.map(|notif_type| UnreadByTypeItem {
+                notif_type,
+                count: c,
+            })
+        })
         .collect();
 
     Ok(Json(UnreadByTypeResponse { unread, total }))

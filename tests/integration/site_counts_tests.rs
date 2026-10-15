@@ -162,7 +162,11 @@ async fn test_site_counts_move_when_content_is_created() {
     // column the comment endpoint never touched, so every thread in the deployed
     // UI read "0 comments".
     let listed_posts = client
-        .get(&format!("{}/api/posts?community_id={}", base_url(), community_id))
+        .get(&format!(
+            "{}/api/posts?community_id={}",
+            base_url(),
+            community_id
+        ))
         .send()
         .await
         .expect("posts listing failed")

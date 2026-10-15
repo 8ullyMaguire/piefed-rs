@@ -28,8 +28,7 @@ pub fn token() -> Option<String> {
 }
 
 pub fn set_token(token: Option<&str>) {
-    let Some(storage) = leptos::web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
+    let Some(storage) = leptos::web_sys::window().and_then(|w| w.local_storage().ok().flatten())
     else {
         return;
     };
@@ -555,11 +554,19 @@ pub async fn set_comment_collapsible(
 }
 
 pub async fn join_community(id: i64) -> Result<serde_json::Value, ApiError> {
-    post_json(&format!("/api/communities/{id}/join"), &serde_json::json!({})).await
+    post_json(
+        &format!("/api/communities/{id}/join"),
+        &serde_json::json!({}),
+    )
+    .await
 }
 
 pub async fn leave_community(id: i64) -> Result<serde_json::Value, ApiError> {
-    post_json(&format!("/api/communities/{id}/leave"), &serde_json::json!({})).await
+    post_json(
+        &format!("/api/communities/{id}/leave"),
+        &serde_json::json!({}),
+    )
+    .await
 }
 
 // ─────────────────────────── formatting ───────────────────────────

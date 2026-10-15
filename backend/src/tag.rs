@@ -7,8 +7,8 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 
 use crate::auth_middleware::{AuthUser, OptionalAuthUser};
-use crate::post::{PostListResponse, PostResponse};
 use crate::error::{AppError, AppResult};
+use crate::post::{PostListResponse, PostResponse};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateTagRequest {
@@ -43,7 +43,6 @@ pub struct TagListResponse {
     pub page: i64,
     pub per_page: i64,
 }
-
 
 /// GET /api/tags — List all tags with post counts.
 pub async fn list(
@@ -250,7 +249,10 @@ pub async fn get_posts(
 
     let query_str = format!(
         "{} WHERE p.deleted = FALSE {} {} ORDER BY {} LIMIT $2 OFFSET $3",
-        crate::post::POST_PROJECTION, tag_filter, post_filter, order_clause
+        crate::post::POST_PROJECTION,
+        tag_filter,
+        post_filter,
+        order_clause
     );
 
     let posts = sqlx::query_as::<_, PostResponse>(&query_str)

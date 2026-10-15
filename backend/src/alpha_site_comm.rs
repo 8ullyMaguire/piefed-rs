@@ -19,9 +19,9 @@ use sqlx::Row;
 
 use crate::auth_middleware::{AuthUser, OptionalAuthUser};
 use crate::community::effective_posting_warnings;
-use crate::error::{AppError, AppResult};
-use crate::config::{ap_base, ap_domain};
 use crate::community::posting_warning_for_community_instance;
+use crate::config::{ap_base, ap_domain};
+use crate::error::{AppError, AppResult};
 
 pub fn router() -> axum::Router<PgPool> {
     use axum::routing::{get, post as axum_post, put};
@@ -32,7 +32,10 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/site/version", get(get_site_version))
         .route("/site/block", axum_post(block_site))
         .route("/site/instance_chooser", get(get_instance_chooser))
-        .route("/site/instance_chooser_search", get(instance_chooser_search))
+        .route(
+            "/site/instance_chooser_search",
+            get(instance_chooser_search),
+        )
         // Misc
         .route("/search", get(alpha_search))
         .route("/resolve_object", get(resolve_object))
@@ -53,7 +56,10 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/community/moderate/bans", get(community_moderate_bans))
         .route("/community/moderate/unban", put(community_moderate_unban))
         .route("/community/moderate/ban", axum_post(community_moderate_ban))
-        .route("/community/moderate/post/nsfw", axum_post(community_moderate_post_nsfw))
+        .route(
+            "/community/moderate/post/nsfw",
+            axum_post(community_moderate_post_nsfw),
+        )
         .route("/community/flair", axum_post(create_community_flair))
         .route("/community/flair", put(edit_community_flair))
         .route("/community/flair/delete", axum_post(delete_community_flair))
@@ -76,24 +82,22 @@ fn site_version() -> String {
 }
 
 async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    let is_admin: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT 1 FROM user_role ur
-        JOIN role r ON r.id = ur.role_id
-        WHERE ur.user_id = $1 AND r.name = 'admin'
-        "#,
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-    if is_admin.is_none() {
-        return Err(AppError::Forbidden("Admin privileges required".into()));
+    // One definition, in the lib: ferrisfeed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
+    // `Admin` role). Nine copies of this question lived in this crate with two
+    // different rules, and two of them compared `r.name = 'admin'` case-sensitively
+    // while upstream's role is `'Admin'` -- so they could never have matched it.
+    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
+        return Ok(());
     }
-    Ok(())
+    Err(AppError::Forbidden("Admin privileges required".into()))
 }
 
 /// Look up a user's community role: None=nonmember, 1=member, 2=moderator, 3=owner.
-async fn user_community_role(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<Option<i32>> {
+async fn user_community_role(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> AppResult<Option<i32>> {
     let role: Option<i32> = sqlx::query_scalar(
         "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
     )
@@ -105,7 +109,10 @@ async fn user_community_role(pool: &PgPool, user_id: i64, community_id: i64) -> 
 }
 
 async fn is_mod_or_owner(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
-    Ok(user_community_role(pool, user_id, community_id).await?.map(|r| r >= 2).unwrap_or(false))
+    Ok(user_community_role(pool, user_id, community_id)
+        .await?
+        .map(|r| r >= 2)
+        .unwrap_or(false))
 }
 
 fn community_view_json(
@@ -259,16 +266,19 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
     .bind(community_id)
     .fetch_all(pool)
     .await?;
-    let flair: Value = json!(flair_rows.iter().map(|r| {
-        json!({
-            "id": r.get::<i64, _>("id"),
-            "community_id": r.get::<Option<i64>, _>("community_id"),
-            "flair_title": r.get::<Option<String>, _>("name"),
-            "text_color": r.get::<Option<String>, _>("colour"),
-            "background_color": serde_json::Value::Null,
-            "blur_images": false,
+    let flair: Value = json!(flair_rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "community_id": r.get::<Option<i64>, _>("community_id"),
+                "flair_title": r.get::<Option<String>, _>("name"),
+                "text_color": r.get::<Option<String>, _>("colour"),
+                "background_color": serde_json::Value::Null,
+                "blur_images": false,
+            })
         })
-    }).collect::<Vec<_>>());
+        .collect::<Vec<_>>());
     // The same resolver the core `CommunityResponse` uses, so the two surfaces
     // cannot answer this differently (`posting_warning_tests` asserts they agree).
     let instance_warning = posting_warning_for_community_instance(pool, community_id).await?;
@@ -282,7 +292,9 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
 }
 
 async fn settings_row(pool: &PgPool) -> AppResult<sqlx::postgres::PgRow> {
-    let existing = sqlx::query("SELECT COUNT(*) FROM settings").fetch_one(pool).await?;
+    let existing = sqlx::query("SELECT COUNT(*) FROM settings")
+        .fetch_one(pool)
+        .await?;
     let count: i64 = existing.get(0);
     if count == 0 {
         // seed a default settings row so site-level endpoints work
@@ -306,9 +318,13 @@ async fn settings_row(pool: &PgPool) -> AppResult<sqlx::postgres::PgRow> {
 
 async fn get_site(State(pool): State<PgPool>, _auth: OptionalAuthUser) -> AppResult<Json<Value>> {
     let settings = settings_row(&pool).await?;
-    let site_name: String = settings.get::<Option<String>, _>("site_name").unwrap_or_else(|| "PieFed".to_string());
+    let site_name: String = settings
+        .get::<Option<String>, _>("site_name")
+        .unwrap_or_else(|| "PieFed".to_string());
     let description: Option<String> = settings.get("site_description");
-    let registration_mode: String = settings.get::<Option<String>, _>("registration_mode").unwrap_or_else(|| "open".to_string());
+    let registration_mode: String = settings
+        .get::<Option<String>, _>("registration_mode")
+        .unwrap_or_else(|| "open".to_string());
     let icon: Option<i64> = settings.get("icon_id");
     let sidebar: Option<String> = settings.get("site_css");
     // Local users only. Counting every row made this instance report five users
@@ -323,15 +339,18 @@ async fn get_site(State(pool): State<PgPool>, _auth: OptionalAuthUser) -> AppRes
     .fetch_one(&pool)
     .await?;
 
+    // The list of admins, from the one definition in the lib (upstream's `Site.admins()`: the
+    // `Admin` role or the first user). This copy compared `r.name = 'admin'` case-sensitively
+    // against a role upstream names `'Admin'`, so on a real instance this list was always empty.
+    let admin_ids = ferrisfeed_backend::post::admin_ids(&pool).await?;
     let admins: Vec<Value> = sqlx::query(
         r#"
         SELECT u.id, u.user_name, u.title, u.email, u.banned, u.deleted, u.created
         FROM "user" u
-        JOIN user_role ur ON ur.user_id = u.id
-        JOIN role r ON r.id = ur.role_id
-        WHERE r.name = 'admin'
+        WHERE u.id = ANY($1)
         "#,
     )
+    .bind(&admin_ids)
     .fetch_all(&pool)
     .await?
     .iter()
@@ -393,20 +412,21 @@ async fn block_site(
     require_admin(&pool, auth.user_id).await?;
     // block/unblock an instance: instance_id or domain
     if let Some(domain) = body.domain {
-        let blocked: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM instance WHERE domain = $1)",
-        )
-        .bind(&domain)
-        .fetch_one(&pool)
-        .await?;
+        let blocked: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM instance WHERE domain = $1)")
+                .bind(&domain)
+                .fetch_one(&pool)
+                .await?;
         if !blocked {
             return Err(AppError::NotFound(format!("Instance {domain}")));
         }
         if body.block {
-            sqlx::query("INSERT INTO banned_instances (domain) VALUES ($1) ON CONFLICT (domain) DO NOTHING")
-                .bind(&domain)
-                .execute(&pool)
-                .await?;
+            sqlx::query(
+                "INSERT INTO banned_instances (domain) VALUES ($1) ON CONFLICT (domain) DO NOTHING",
+            )
+            .bind(&domain)
+            .execute(&pool)
+            .await?;
         } else {
             sqlx::query("DELETE FROM banned_instances WHERE domain = $1")
                 .bind(&domain)
@@ -414,18 +434,21 @@ async fn block_site(
                 .await?;
         }
     } else if let Some(instance_id) = body.instance_id {
-        let domain: Option<String> = sqlx::query_scalar("SELECT domain FROM instance WHERE id = $1")
-            .bind(instance_id)
-            .fetch_optional(&pool)
-            .await?;
+        let domain: Option<String> =
+            sqlx::query_scalar("SELECT domain FROM instance WHERE id = $1")
+                .bind(instance_id)
+                .fetch_optional(&pool)
+                .await?;
         let Some(domain) = domain else {
             return Err(AppError::NotFound(format!("Instance {instance_id}")));
         };
         if body.block {
-            sqlx::query("INSERT INTO banned_instances (domain) VALUES ($1) ON CONFLICT (domain) DO NOTHING")
-                .bind(&domain)
-                .execute(&pool)
-                .await?;
+            sqlx::query(
+                "INSERT INTO banned_instances (domain) VALUES ($1) ON CONFLICT (domain) DO NOTHING",
+            )
+            .bind(&domain)
+            .execute(&pool)
+            .await?;
         } else {
             sqlx::query("DELETE FROM banned_instances WHERE domain = $1")
                 .bind(&domain)
@@ -440,10 +463,14 @@ async fn block_site(
 
 async fn get_instance_chooser(State(pool): State<PgPool>) -> AppResult<Json<Value>> {
     let settings = settings_row(&pool).await?;
-    let name: String = settings.get::<Option<String>, _>("site_name").unwrap_or_else(|| "PieFed".to_string());
+    let name: String = settings
+        .get::<Option<String>, _>("site_name")
+        .unwrap_or_else(|| "PieFed".to_string());
     let description: Option<String> = settings.get("site_description");
     let sidebar: Option<String> = settings.get("site_css");
-    let registration_mode: String = settings.get::<Option<String>, _>("registration_mode").unwrap_or_else(|| "open".to_string());
+    let registration_mode: String = settings
+        .get::<Option<String>, _>("registration_mode")
+        .unwrap_or_else(|| "open".to_string());
     let mau: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM \"user\" WHERE deleted = FALSE")
         .fetch_one(&pool)
         .await?;
@@ -495,7 +522,8 @@ async fn alpha_search(
     let pattern = format!("%{}%", q);
     let type_ = params.type_.unwrap_or_else(|| "All".to_string());
 
-    let mut result = json!({"type_": type_, "comments": [], "posts": [], "communities": [], "users": []});
+    let mut result =
+        json!({"type_": type_, "comments": [], "posts": [], "communities": [], "users": []});
 
     if type_ == "All" || type_ == "Posts" {
         let posts: Vec<Value> = sqlx::query(
@@ -601,7 +629,10 @@ async fn resolve_object(
 ) -> AppResult<Json<Value>> {
     let q = params.q.unwrap_or_default();
     // q can be a URL (https://host/c/name or /u/name) or a bare name
-    let trimmed = q.trim().trim_start_matches("https://").trim_start_matches("http://");
+    let trimmed = q
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
     let mut result = json!({});
 
     // Try community by name / path
@@ -624,12 +655,11 @@ async fn resolve_object(
         return Ok(Json(result));
     }
     // Try user by user_name
-    if let Some(row) = sqlx::query(
-        "SELECT id, user_name, title, created FROM \"user\" WHERE user_name = $1",
-    )
-    .bind(name)
-    .fetch_optional(&pool)
-    .await?
+    if let Some(row) =
+        sqlx::query("SELECT id, user_name, title, created FROM \"user\" WHERE user_name = $1")
+            .bind(name)
+            .fetch_optional(&pool)
+            .await?
     {
         result["user"] = json!({
             "id": row.get::<i64, _>("id"),
@@ -687,19 +717,20 @@ async fn alpha_federated_instances(State(pool): State<PgPool>) -> AppResult<Json
     })
     .collect();
 
-    let blocked: Vec<Value> = sqlx::query("SELECT id, domain, created_at FROM banned_instances ORDER BY domain")
-        .fetch_all(&pool)
-        .await?
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<i64, _>("id"),
-                "domain": r.get::<String, _>("domain"),
-                "published": r.get::<DateTime<Utc>, _>("created_at"),
-                "updated": r.get::<DateTime<Utc>, _>("created_at"),
+    let blocked: Vec<Value> =
+        sqlx::query("SELECT id, domain, created_at FROM banned_instances ORDER BY domain")
+            .fetch_all(&pool)
+            .await?
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.get::<i64, _>("id"),
+                    "domain": r.get::<String, _>("domain"),
+                    "published": r.get::<DateTime<Utc>, _>("created_at"),
+                    "updated": r.get::<DateTime<Utc>, _>("created_at"),
+                })
             })
-        })
-        .collect();
+            .collect();
 
     Ok(Json(json!({
         "federated_instances": {
@@ -767,9 +798,18 @@ async fn alpha_modlog(
     };
 
     let entries: Vec<Value> = if let Some(cid) = community_id {
-        sqlx::query(sql).bind(cid).bind(per_page as i64).bind(offset as i64).fetch_all(&pool).await?
+        sqlx::query(sql)
+            .bind(cid)
+            .bind(per_page as i64)
+            .bind(offset as i64)
+            .fetch_all(&pool)
+            .await?
     } else {
-        sqlx::query(sql).bind(per_page as i64).bind(offset as i64).fetch_all(&pool).await?
+        sqlx::query(sql)
+            .bind(per_page as i64)
+            .bind(offset as i64)
+            .fetch_all(&pool)
+            .await?
     }
     .iter()
     .map(|r| {
@@ -799,7 +839,8 @@ async fn alpha_modlog(
         let mut obj = json!({});
         obj[key] = entry;
         if let Ok(Some(community_name)) = r.try_get::<Option<String>, _>("community_name") {
-            obj["community"] = json!({"id": r.get::<Option<i64>, _>("community_id"), "name": community_name});
+            obj["community"] =
+                json!({"id": r.get::<Option<i64>, _>("community_id"), "name": community_name});
         }
         if let Ok(Some(mod_name)) = r.try_get::<Option<String>, _>("mod_name") {
             obj["moderator"] = json!({"id": r.get::<Option<i64>, _>("user_id"), "name": mod_name});
@@ -809,7 +850,23 @@ async fn alpha_modlog(
     .collect();
 
     let mut resp = json!({});
-    for key in ["removed_posts", "removed_comments", "removed_communities", "banned_users", "unbanned_users", "locked_posts", "featured_posts", "hidden_posts", "added_to_community", "removed_from_community", "hidden_communities", "admin_purged_posts", "admin_purged_comments", "admin_purged_communities", "admin_purged_persons"] {
+    for key in [
+        "removed_posts",
+        "removed_comments",
+        "removed_communities",
+        "banned_users",
+        "unbanned_users",
+        "locked_posts",
+        "featured_posts",
+        "hidden_posts",
+        "added_to_community",
+        "removed_from_community",
+        "hidden_communities",
+        "admin_purged_posts",
+        "admin_purged_comments",
+        "admin_purged_communities",
+        "admin_purged_persons",
+    ] {
         resp[key] = json!([]);
     }
     // group entries by their pyfedi top-level key
@@ -941,10 +998,16 @@ async fn list_communities(
         ));
     }
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM community WHERE banned = FALSE AND searchable = TRUE")
-        .fetch_one(&pool)
-        .await?;
-    let next_page = if (offset + rows.len() as i64) < total { Some(page + 1) } else { None };
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM community WHERE banned = FALSE AND searchable = TRUE",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let next_page = if (offset + rows.len() as i64) < total {
+        Some(page + 1)
+    } else {
+        None
+    };
 
     Ok(Json(json!({
         "communities": communities,
@@ -957,7 +1020,9 @@ async fn follow_community(
     auth: AuthUser,
     Json(body): Json<FollowCommunityRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let community_id = body
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
     let follow = body.follow.unwrap_or(true);
     if follow {
         sqlx::query(
@@ -971,10 +1036,12 @@ async fn follow_community(
         .bind(community_id)
         .execute(&pool)
         .await?;
-        sqlx::query("UPDATE community SET subscriptions_count = subscriptions_count + 1 WHERE id = $1")
-            .bind(community_id)
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "UPDATE community SET subscriptions_count = subscriptions_count + 1 WHERE id = $1",
+        )
+        .bind(community_id)
+        .execute(&pool)
+        .await?;
     } else {
         sqlx::query("DELETE FROM community_member WHERE user_id = $1 AND community_id = $2")
             .bind(auth.user_id)
@@ -987,10 +1054,15 @@ async fn follow_community(
             .await?;
     }
     let cv = community_view(&pool, community_id, Some(auth.user_id)).await?;
-    Ok(Json(json!({"community_view": cv, "discussion_languages": []})))
+    Ok(Json(
+        json!({"community_view": cv, "discussion_languages": []}),
+    ))
 }
 
-async fn leave_all_communities(State(pool): State<PgPool>, auth: AuthUser) -> AppResult<Json<Value>> {
+async fn leave_all_communities(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+) -> AppResult<Json<Value>> {
     sqlx::query("DELETE FROM community_member WHERE user_id = $1")
         .bind(auth.user_id)
         .execute(&pool)
@@ -1003,7 +1075,9 @@ async fn block_community(
     auth: AuthUser,
     Json(body): Json<BlockCommunityRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let community_id = body
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
     let block = body.block.unwrap_or(true);
     if block {
         sqlx::query(
@@ -1029,7 +1103,9 @@ async fn create_community(
     auth: AuthUser,
     Json(body): Json<CreateCommunityRequest>,
 ) -> AppResult<Json<Value>> {
-    let name = body.name.ok_or_else(|| AppError::Validation("name required".into()))?;
+    let name = body
+        .name
+        .ok_or_else(|| AppError::Validation("name required".into()))?;
     let title = body.title.unwrap_or_else(|| name.clone());
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community WHERE name = $1)")
         .bind(&name)
@@ -1065,7 +1141,9 @@ async fn create_community(
     .await?;
 
     let cv = community_view(&pool, id, None).await?;
-    Ok(Json(json!({"community_view": cv, "discussion_languages": []})))
+    Ok(Json(
+        json!({"community_view": cv, "discussion_languages": []}),
+    ))
 }
 
 async fn edit_community(
@@ -1073,7 +1151,9 @@ async fn edit_community(
     auth: AuthUser,
     Json(body): Json<EditCommunityRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let community_id = body
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
 
     // One implementation, called through its own extractors — the same way
     // `subscribe_community` below delegates to `follow_community`. This handler
@@ -1094,7 +1174,9 @@ async fn edit_community(
     )
     .await?;
     let cv = community_view(&pool, community_id, Some(auth.user_id)).await?;
-    Ok(Json(json!({"community_view": cv, "discussion_languages": []})))
+    Ok(Json(
+        json!({"community_view": cv, "discussion_languages": []}),
+    ))
 }
 
 async fn subscribe_community(
@@ -1118,7 +1200,9 @@ async fn delete_community(
     auth: AuthUser,
     Json(body): Json<DeleteCommunityRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let community_id = body
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
@@ -1128,7 +1212,9 @@ async fn delete_community(
         .bind(deleted)
         .execute(&pool)
         .await?;
-    Ok(Json(json!({"community_view": community_view(&pool, community_id, Some(auth.user_id)).await?})))
+    Ok(Json(
+        json!({"community_view": community_view(&pool, community_id, Some(auth.user_id)).await?}),
+    ))
 }
 
 async fn mod_community(
@@ -1136,21 +1222,23 @@ async fn mod_community(
     auth: AuthUser,
     Json(body): Json<ModCommunityRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
-    let person_id = body.person_id.ok_or_else(|| AppError::Validation("person_id required".into()))?;
+    let community_id = body
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let person_id = body
+        .person_id
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     let mod_ = body.mod_.unwrap_or(true);
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
     let role: i32 = if mod_ { 2 } else { 1 };
-    sqlx::query(
-        "UPDATE community_member SET role = $3 WHERE community_id = $1 AND user_id = $2",
-    )
-    .bind(community_id)
-    .bind(person_id)
-    .bind(role)
-    .execute(&pool)
-    .await?;
+    sqlx::query("UPDATE community_member SET role = $3 WHERE community_id = $1 AND user_id = $2")
+        .bind(community_id)
+        .bind(person_id)
+        .bind(role)
+        .execute(&pool)
+        .await?;
     let moderators: Vec<Value> = sqlx::query(
         r#"
         SELECT u.id, u.user_name FROM community_member cm JOIN "user" u ON u.id = cm.user_id
@@ -1171,7 +1259,9 @@ async fn community_moderate_bans(
     auth: AuthUser,
     Query(params): Query<CommunityModerationBansListRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = params.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let community_id = params
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
@@ -1210,8 +1300,12 @@ async fn community_moderate_ban(
     auth: AuthUser,
     Json(body): Json<CommunityModerationBanRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
-    let person_id = body.person_id.ok_or_else(|| AppError::Validation("person_id required".into()))?;
+    let community_id = body
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let person_id = body
+        .person_id
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
@@ -1242,8 +1336,12 @@ async fn community_moderate_unban(
     auth: AuthUser,
     Json(body): Json<CommunityModerationUnbanRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
-    let person_id = body.person_id.ok_or_else(|| AppError::Validation("person_id required".into()))?;
+    let community_id = body
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let person_id = body
+        .person_id
+        .ok_or_else(|| AppError::Validation("person_id required".into()))?;
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
@@ -1260,12 +1358,15 @@ async fn community_moderate_post_nsfw(
     auth: AuthUser,
     Json(body): Json<CommunityModerationNsfwRequest>,
 ) -> AppResult<Json<Value>> {
-    let post_id = body.post_id.ok_or_else(|| AppError::Validation("post_id required".into()))?;
+    let post_id = body
+        .post_id
+        .ok_or_else(|| AppError::Validation("post_id required".into()))?;
     let nsfw = body.nsfw.unwrap_or(true);
-    let community_id: Option<i64> = sqlx::query_scalar("SELECT community_id FROM post WHERE id = $1")
-        .bind(post_id)
-        .fetch_optional(&pool)
-        .await?;
+    let community_id: Option<i64> =
+        sqlx::query_scalar("SELECT community_id FROM post WHERE id = $1")
+            .bind(post_id)
+            .fetch_optional(&pool)
+            .await?;
     let Some(community_id) = community_id else {
         return Err(AppError::NotFound(format!("Post {post_id}")));
     };
@@ -1287,7 +1388,9 @@ async fn create_community_flair(
     auth: AuthUser,
     Json(body): Json<CommunityFlairCreateRequest>,
 ) -> AppResult<Json<Value>> {
-    let community_id = body.community_id.ok_or_else(|| AppError::Validation("community_id required".into()))?;
+    let community_id = body
+        .community_id
+        .ok_or_else(|| AppError::Validation("community_id required".into()))?;
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
@@ -1312,11 +1415,14 @@ async fn edit_community_flair(
     auth: AuthUser,
     Json(body): Json<CommunityFlairEditRequest>,
 ) -> AppResult<Json<Value>> {
-    let flair_id = body.flair_id.ok_or_else(|| AppError::Validation("flair_id required".into()))?;
-    let community_id: Option<i64> = sqlx::query_scalar("SELECT community_id FROM community_flair WHERE id = $1")
-        .bind(flair_id)
-        .fetch_optional(&pool)
-        .await?;
+    let flair_id = body
+        .flair_id
+        .ok_or_else(|| AppError::Validation("flair_id required".into()))?;
+    let community_id: Option<i64> =
+        sqlx::query_scalar("SELECT community_id FROM community_flair WHERE id = $1")
+            .bind(flair_id)
+            .fetch_optional(&pool)
+            .await?;
     let Some(community_id) = community_id else {
         return Err(AppError::NotFound(format!("Flair {flair_id}")));
     };
@@ -1344,11 +1450,14 @@ async fn delete_community_flair(
     auth: AuthUser,
     Json(body): Json<CommunityFlairDeleteRequest>,
 ) -> AppResult<Json<Value>> {
-    let flair_id = body.flair_id.ok_or_else(|| AppError::Validation("flair_id required".into()))?;
-    let community_id: Option<i64> = sqlx::query_scalar("SELECT community_id FROM community_flair WHERE id = $1")
-        .bind(flair_id)
-        .fetch_optional(&pool)
-        .await?;
+    let flair_id = body
+        .flair_id
+        .ok_or_else(|| AppError::Validation("flair_id required".into()))?;
+    let community_id: Option<i64> =
+        sqlx::query_scalar("SELECT community_id FROM community_flair WHERE id = $1")
+            .bind(flair_id)
+            .fetch_optional(&pool)
+            .await?;
     let Some(community_id) = community_id else {
         return Err(AppError::NotFound(format!("Flair {flair_id}")));
     };
@@ -1431,10 +1540,7 @@ async fn get_feed(
     })))
 }
 
-async fn list_feeds(
-    State(pool): State<PgPool>,
-    auth: OptionalAuthUser,
-) -> AppResult<Json<Value>> {
+async fn list_feeds(State(pool): State<PgPool>, auth: OptionalAuthUser) -> AppResult<Json<Value>> {
     let rows = sqlx::query(
         "SELECT id, name, machine_name, title, description, nsfw, nsfl, subscriptions_count, num_communities, created_at, public, parent_feed_id, is_instance_feed, user_id FROM feed ORDER BY created_at",
     )
@@ -1481,7 +1587,9 @@ async fn follow_feed(
     auth: AuthUser,
     Json(body): Json<FollowFeedRequest>,
 ) -> AppResult<Json<Value>> {
-    let feed_id = body.feed_id.ok_or_else(|| AppError::Validation("feed_id required".into()))?;
+    let feed_id = body
+        .feed_id
+        .ok_or_else(|| AppError::Validation("feed_id required".into()))?;
     let follow = body.follow.unwrap_or(true);
     if follow {
         // feed_join_request has no unique constraint; delete stale rows then insert
@@ -1523,9 +1631,13 @@ async fn create_feed(
     auth: AuthUser,
     Json(body): Json<CreateFeedRequest>,
 ) -> AppResult<Json<Value>> {
-    let name = body.name.ok_or_else(|| AppError::Validation("name required".into()))?;
+    let name = body
+        .name
+        .ok_or_else(|| AppError::Validation("name required".into()))?;
     if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err(AppError::Validation("Feed name may only contain letters, numbers and underscores".into()));
+        return Err(AppError::Validation(
+            "Feed name may only contain letters, numbers and underscores".into(),
+        ));
     }
     let title = body.title.unwrap_or_else(|| name.clone());
     let machine_name = name.clone();
@@ -1568,7 +1680,9 @@ async fn create_feed(
         .bind(id)
         .execute(&pool)
         .await?;
-    Ok(Json(json!({"feed_view": {"id": id, "name": name, "title": title, "actor_id": format!("{}/f/{}", ap_base(), name), "ap_domain": ap_domain(), "local": true, "subscribed": true, "owner": auth.user_id, "nsfw": body.nsfw.unwrap_or(false), "nsfl": body.nsfl.unwrap_or(false), "public": body.public.unwrap_or(true), "children": [], "communities": [], "communities_count": body.community_ids.as_ref().map(|c| c.len()).unwrap_or(0)}})))
+    Ok(Json(
+        json!({"feed_view": {"id": id, "name": name, "title": title, "actor_id": format!("{}/f/{}", ap_base(), name), "ap_domain": ap_domain(), "local": true, "subscribed": true, "owner": auth.user_id, "nsfw": body.nsfw.unwrap_or(false), "nsfl": body.nsfl.unwrap_or(false), "public": body.public.unwrap_or(true), "children": [], "communities": [], "communities_count": body.community_ids.as_ref().map(|c| c.len()).unwrap_or(0)}}),
+    ))
 }
 
 async fn edit_feed(
@@ -1576,7 +1690,9 @@ async fn edit_feed(
     auth: AuthUser,
     Json(body): Json<EditFeedRequest>,
 ) -> AppResult<Json<Value>> {
-    let feed_id = body.feed_id.ok_or_else(|| AppError::Validation("feed_id required".into()))?;
+    let feed_id = body
+        .feed_id
+        .ok_or_else(|| AppError::Validation("feed_id required".into()))?;
     let owner: Option<i64> = sqlx::query_scalar("SELECT user_id FROM feed WHERE id = $1")
         .bind(feed_id)
         .fetch_optional(&pool)
@@ -1612,7 +1728,9 @@ async fn delete_feed(
     auth: AuthUser,
     Json(body): Json<DeleteFeedRequest>,
 ) -> AppResult<Json<Value>> {
-    let feed_id = body.feed_id.ok_or_else(|| AppError::Validation("feed_id required".into()))?;
+    let feed_id = body
+        .feed_id
+        .ok_or_else(|| AppError::Validation("feed_id required".into()))?;
     let owner: Option<i64> = sqlx::query_scalar("SELECT user_id FROM feed WHERE id = $1")
         .bind(feed_id)
         .fetch_optional(&pool)
@@ -1865,7 +1983,10 @@ mod tests {
         // now come from (the assertions that used to live here tested a private
         // `ap_domain_from`, i.e. the copy rather than the behaviour).
         let base = crate::config::ap_base();
-        assert!(base.starts_with("http://") || base.starts_with("https://"), "{base}");
+        assert!(
+            base.starts_with("http://") || base.starts_with("https://"),
+            "{base}"
+        );
         assert!(format!("{base}/u/alice").starts_with(&base));
     }
 }

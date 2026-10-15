@@ -12,26 +12,14 @@ use crate::error::{AppError, AppResult};
 // Helper: verify caller is admin via user_role + role tables
 // ---------------------------------------------------------------------------
 pub(crate) async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    let is_admin: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1
-            FROM user_role ur
-            JOIN role r ON r.id = ur.role_id
-            WHERE ur.user_id = $1
-              AND LOWER(r.name) = 'admin'
-        )
-        "#,
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-
-    if !is_admin {
-        return Err(AppError::Forbidden("Forbidden".to_string()));
+    // One definition, in the lib: ferrisfeed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
+    // `Admin` role). Nine copies of this question lived in this crate with two
+    // different rules, and two of them compared `r.name = 'admin'` case-sensitively
+    // while upstream's role is `'Admin'` -- so they could never have matched it.
+    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
+        return Ok(());
     }
-
-    Ok(())
+    Err(AppError::Forbidden("Forbidden".to_string()))
 }
 // ---------------------------------------------------------------------------
 // Pagination query params
@@ -49,8 +37,6 @@ impl PaginationParams {
         ((page - 1) * per_page, per_page)
     }
 }
-
-
 
 // ===========================================================================
 // 1. GET /api/admin/settings
@@ -158,9 +144,10 @@ pub async fn update_settings(
     let id = match row_id {
         Some(id) => id,
         None => {
-            let new_id: i64 = sqlx::query_scalar("INSERT INTO settings DEFAULT VALUES RETURNING id")
-                .fetch_one(&pool)
-                .await?;
+            let new_id: i64 =
+                sqlx::query_scalar("INSERT INTO settings DEFAULT VALUES RETURNING id")
+                    .fetch_one(&pool)
+                    .await?;
             new_id
         }
     };
@@ -324,11 +311,7 @@ pub async fn list_users(
     }
 
     let total: i64 = count_query.fetch_one(&pool).await?;
-    let users = data_query
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&pool)
-        .await?;
+    let users = data_query.bind(limit).bind(offset).fetch_all(&pool).await?;
 
     Ok(Json(UserListResponse {
         users,
@@ -393,7 +376,11 @@ pub async fn change_role(
 
     let role_name = match req.role.as_str() {
         "admin" | "staff" | "user" => req.role.clone(),
-        _ => return Err(AppError::Validation("Invalid role. Must be admin, staff, or user".into())),
+        _ => {
+            return Err(AppError::Validation(
+                "Invalid role. Must be admin, staff, or user".into(),
+            ))
+        }
     };
 
     // Find or create the role, then set user_role
@@ -428,13 +415,11 @@ pub async fn change_role(
         .await?;
 
     // Assign new role
-    sqlx::query(
-        "INSERT INTO user_role (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(user_id)
-    .bind(role_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("INSERT INTO user_role (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(user_id)
+        .bind(role_id)
+        .execute(&pool)
+        .await?;
 
     Ok(Json(SuccessResponse { success: true }))
 }
@@ -451,7 +436,9 @@ pub async fn delete_user(
 
     // Prevent admin from deleting themselves
     if user_id == auth.user_id {
-        return Err(AppError::Validation("Cannot delete your own account via admin".into()));
+        return Err(AppError::Validation(
+            "Cannot delete your own account via admin".into(),
+        ));
     }
 
     let result = sqlx::query(
@@ -467,7 +454,9 @@ pub async fn delete_user(
     .await?;
 
     if result.rows_affected() == 0 {
-        return Err(AppError::NotFound("User not found or already deleted".into()));
+        return Err(AppError::NotFound(
+            "User not found or already deleted".into(),
+        ));
     }
 
     Ok(Json(SuccessResponse { success: true }))
@@ -566,10 +555,7 @@ pub async fn list_reports(
     let where_sql = where_clauses.join(" ");
 
     // Count query
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM report r WHERE 1=1 {}",
-        where_sql
-    );
+    let count_sql = format!("SELECT COUNT(*) FROM report r WHERE 1=1 {}", where_sql);
 
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
 
@@ -671,11 +657,7 @@ pub async fn list_reports(
         data_query = data_query.bind(rt);
     }
 
-    let reports = data_query
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&pool)
-        .await?;
+    let reports = data_query.bind(limit).bind(offset).fetch_all(&pool).await?;
 
     Ok(Json(ReportListResponse {
         reports,
@@ -704,7 +686,11 @@ pub async fn resolve_report(
     let status_val = match req.status.as_str() {
         "resolved" => 3,
         "discarded" => -1,
-        _ => return Err(AppError::Validation("Status must be 'resolved' or 'discarded'".into())),
+        _ => {
+            return Err(AppError::Validation(
+                "Status must be 'resolved' or 'discarded'".into(),
+            ))
+        }
     };
 
     let result = sqlx::query(
@@ -821,11 +807,7 @@ pub async fn list_communities(
         data_query = data_query.bind(search);
     }
 
-    let communities = data_query
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&pool)
-        .await?;
+    let communities = data_query.bind(limit).bind(offset).fetch_all(&pool).await?;
 
     Ok(Json(CommunityListResponse {
         communities,
@@ -964,11 +946,7 @@ pub async fn list_instances(
         data_query = data_query.bind(software);
     }
 
-    let instances = data_query
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&pool)
-        .await?;
+    let instances = data_query.bind(limit).bind(offset).fetch_all(&pool).await?;
 
     Ok(Json(InstanceListResponse {
         instances,
@@ -1038,7 +1016,9 @@ pub async fn approve_registration(
     .await?;
 
     if result.rows_affected() == 0 {
-        return Err(AppError::NotFound("Registration not found or already processed".into()));
+        return Err(AppError::NotFound(
+            "Registration not found or already processed".into(),
+        ));
     }
 
     Ok(Json(SuccessResponse { success: true }))
@@ -1081,13 +1061,13 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/reports", get(list_reports))
         .route("/reports/{id}/resolve", axum_post(resolve_report))
         .route("/communities", get(list_communities))
-        .route(
-            "/communities/{id}",
-            axum::routing::delete(delete_community),
-        )
+        .route("/communities/{id}", axum::routing::delete(delete_community))
         .route("/instances", get(list_instances))
         .route("/instances/{id}/trust", axum_post(trust_instance))
-        .route("/registration/approve/{id}", axum_post(approve_registration))
+        .route(
+            "/registration/approve/{id}",
+            axum_post(approve_registration),
+        )
         .route("/registration/deny/{id}", axum_post(deny_registration))
 }
 
@@ -1136,9 +1116,33 @@ mod tests {
 
     #[test]
     fn test_report_status_mapping() {
-        assert_eq!(match "resolved" { "resolved" => 3, _ => 0 }, 3);
-        assert_eq!(match "discarded" { "discarded" => -1, _ => 0 }, -1);
-        assert_eq!(match "new" { "new" => 0, _ => -2 }, 0);
-        assert_eq!(match "escalated" { "escalated" => 1, _ => -2 }, 1);
+        assert_eq!(
+            match "resolved" {
+                "resolved" => 3,
+                _ => 0,
+            },
+            3
+        );
+        assert_eq!(
+            match "discarded" {
+                "discarded" => -1,
+                _ => 0,
+            },
+            -1
+        );
+        assert_eq!(
+            match "new" {
+                "new" => 0,
+                _ => -2,
+            },
+            0
+        );
+        assert_eq!(
+            match "escalated" {
+                "escalated" => 1,
+                _ => -2,
+            },
+            1
+        );
     }
 }

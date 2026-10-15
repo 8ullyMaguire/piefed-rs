@@ -35,15 +35,14 @@ pub fn generate_keypair() -> Result<(String, String), AppError> {
     let rsa = Rsa::generate(2048).map_err(|e| {
         AppError::Internal(anyhow::anyhow!("Failed to generate RSA keypair: {}", e))
     })?;
-    let pkey = PKey::from_rsa(rsa).map_err(|e| {
-        AppError::Internal(anyhow::anyhow!("Failed to build PKey: {}", e))
+    let pkey = PKey::from_rsa(rsa)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to build PKey: {}", e)))?;
+    let private_key = pkey.private_key_to_pem_pkcs8().map_err(|e| {
+        AppError::Internal(anyhow::anyhow!("Failed to serialize private key: {}", e))
     })?;
-    let private_key = pkey
-        .private_key_to_pem_pkcs8()
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to serialize private key: {}", e)))?;
-    let public_key = pkey
-        .public_key_to_pem()
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to serialize public key: {}", e)))?;
+    let public_key = pkey.public_key_to_pem().map_err(|e| {
+        AppError::Internal(anyhow::anyhow!("Failed to serialize public key: {}", e))
+    })?;
     Ok((
         String::from_utf8_lossy(&private_key).to_string(),
         String::from_utf8_lossy(&public_key).to_string(),
@@ -52,16 +51,14 @@ pub fn generate_keypair() -> Result<(String, String), AppError> {
 
 /// Parse a PEM private key.
 pub fn load_private_key(pem: &str) -> Result<PKey<Private>, AppError> {
-    PKey::private_key_from_pem(pem.as_bytes()).map_err(|e| {
-        AppError::Internal(anyhow::anyhow!("Failed to parse private key: {}", e))
-    })
+    PKey::private_key_from_pem(pem.as_bytes())
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to parse private key: {}", e)))
 }
 
 /// Parse a PEM public key.
 pub fn load_public_key(pem: &str) -> Result<PKey<Public>, AppError> {
-    PKey::public_key_from_pem(pem.as_bytes()).map_err(|e| {
-        AppError::Internal(anyhow::anyhow!("Failed to parse public key: {}", e))
-    })
+    PKey::public_key_from_pem(pem.as_bytes())
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to parse public key: {}", e)))
 }
 
 /// SHA-256 digest header value: `SHA-256=<base64>`.
@@ -228,9 +225,9 @@ pub fn verify_request(
     let public_key = load_public_key(public_key_pem)?;
     let mut verifier = Verifier::new(MessageDigest::sha256(), &public_key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Verifier init failed: {}", e)))?;
-    verifier.set_rsa_padding(Padding::PKCS1).map_err(|e| {
-        AppError::Internal(anyhow::anyhow!("Failed to set RSA padding: {}", e))
-    })?;
+    verifier
+        .set_rsa_padding(Padding::PKCS1)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to set RSA padding: {}", e)))?;
     verifier
         .update(cleartext.as_bytes())
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Verifier update failed: {}", e)))?;
@@ -260,15 +257,16 @@ pub fn sign_request(
     let date = http_date();
 
     let mut signed_headers: Vec<(String, String)> = vec![
-        ("(request-target)".into(), format!("{} {}", method.to_lowercase(), path)),
+        (
+            "(request-target)".into(),
+            format!("{} {}", method.to_lowercase(), path),
+        ),
         ("host".into(), host.clone()),
         ("date".into(), date.clone()),
     ];
 
-    let mut request_headers: Vec<(String, String)> = vec![
-        ("Host".into(), host),
-        ("Date".into(), date),
-    ];
+    let mut request_headers: Vec<(String, String)> =
+        vec![("Host".into(), host), ("Date".into(), date)];
     if let Some(body_bytes) = body {
         let digest = calculate_digest(body_bytes);
         signed_headers.push(("digest".into(), digest.clone()));
@@ -281,9 +279,9 @@ pub fn sign_request(
     let private_key = load_private_key(private_key_pem)?;
     let mut signer = Signer::new(MessageDigest::sha256(), &private_key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Signer init failed: {}", e)))?;
-    signer.set_rsa_padding(Padding::PKCS1).map_err(|e| {
-        AppError::Internal(anyhow::anyhow!("Failed to set RSA padding: {}", e))
-    })?;
+    signer
+        .set_rsa_padding(Padding::PKCS1)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to set RSA padding: {}", e)))?;
     signer
         .update(cleartext.as_bytes())
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Signer update failed: {}", e)))?;
@@ -302,13 +300,20 @@ pub fn sign_request(
         key_id, header_names, sig_b64
     );
     request_headers.push(("Signature".into(), signature_value));
-    request_headers.push(("User-Agent".into(), format!("PieFed-RS/{}; +https://{}", env!("CARGO_PKG_VERSION"), domain_name())));
-    request_headers.push(("Accept".into(), "application/activity+json, application/ld+json".into()));
+    request_headers.push((
+        "User-Agent".into(),
+        format!(
+            "PieFed-RS/{}; +https://{}",
+            env!("CARGO_PKG_VERSION"),
+            domain_name()
+        ),
+    ));
+    request_headers.push((
+        "Accept".into(),
+        "application/activity+json, application/ld+json".into(),
+    ));
 
-    let map: HashMap<String, String> = request_headers
-        .into_iter()
-        .map(|(k, v)| (k, v))
-        .collect();
+    let map: HashMap<String, String> = request_headers.into_iter().map(|(k, v)| (k, v)).collect();
     Ok(map)
 }
 
@@ -343,7 +348,14 @@ mod tests {
     fn test_sign_and_verify_roundtrip() {
         let (private_key, public_key) = generate_keypair().unwrap();
         let body = b"{\"type\":\"Follow\"}";
-        let headers = sign_request("POST", "https://example.com/inbox", Some(body), &private_key, "https://example.com/u/alice#main-key").unwrap();
+        let headers = sign_request(
+            "POST",
+            "https://example.com/inbox",
+            Some(body),
+            &private_key,
+            "https://example.com/u/alice#main-key",
+        )
+        .unwrap();
         let signature = headers.get("Signature").unwrap().clone();
 
         let mut incoming: HashMap<String, String> = HashMap::new();
@@ -353,22 +365,50 @@ mod tests {
         incoming.insert("content-type".into(), "application/activity+json".into());
         incoming.insert("signature".into(), signature.clone());
 
-        verify_request("POST", "/inbox", &incoming, &incoming["signature"], &public_key, body).unwrap();
+        verify_request(
+            "POST",
+            "/inbox",
+            &incoming,
+            &incoming["signature"],
+            &public_key,
+            body,
+        )
+        .unwrap();
 
         // Tampered body fails digest check
-        let bad = verify_request("POST", "/inbox", &incoming, &incoming["signature"], &public_key, b"{\"type\":\"Evil\"}");
+        let bad = verify_request(
+            "POST",
+            "/inbox",
+            &incoming,
+            &incoming["signature"],
+            &public_key,
+            b"{\"type\":\"Evil\"}",
+        );
         assert!(bad.is_err());
 
         // Tampered signature fails
-        incoming.insert("signature".into(), signature.replace("signature=\"", "signature=\"A"));
-        let bad2 = verify_request("POST", "/inbox", &incoming, &incoming["signature"], &public_key, body);
+        incoming.insert(
+            "signature".into(),
+            signature.replace("signature=\"", "signature=\"A"),
+        );
+        let bad2 = verify_request(
+            "POST",
+            "/inbox",
+            &incoming,
+            &incoming["signature"],
+            &public_key,
+            body,
+        );
         assert!(bad2.is_err());
     }
 
     #[test]
     fn test_signature_part_extraction() {
         let sig = "keyId=\"https://example.com/u/alice#main-key\",headers=\"(request-target) host date\",signature=\"YWJj\",algorithm=\"rsa-sha256\"";
-        assert_eq!(signature_part(sig, "keyid"), "https://example.com/u/alice#main-key");
+        assert_eq!(
+            signature_part(sig, "keyid"),
+            "https://example.com/u/alice#main-key"
+        );
         assert_eq!(signature_part(sig, "algorithm"), "rsa-sha256");
     }
 }

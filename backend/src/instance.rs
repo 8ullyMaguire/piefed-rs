@@ -1,8 +1,8 @@
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    Json,
     response::IntoResponse,
+    Json,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -171,11 +171,7 @@ pub async fn list_instances(
         data_query = data_query.bind(software);
     }
 
-    let instances = data_query
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&pool)
-        .await?;
+    let instances = data_query.bind(limit).bind(offset).fetch_all(&pool).await?;
 
     Ok(Json(InstanceListResponse {
         instances,
@@ -312,13 +308,11 @@ pub async fn unblock_instance(
         .await?
         .ok_or_else(|| AppError::NotFound("Instance not found".into()))?;
 
-    sqlx::query(
-        "DELETE FROM instance_block WHERE user_id = $1 AND instance_id = $2",
-    )
-    .bind(auth.user_id)
-    .bind(instance_id)
-    .execute(&pool)
-    .await?;
+    sqlx::query("DELETE FROM instance_block WHERE user_id = $1 AND instance_id = $2")
+        .bind(auth.user_id)
+        .bind(instance_id)
+        .execute(&pool)
+        .await?;
 
     Ok(Json(SuccessResponse { success: true }))
 }
@@ -382,9 +376,7 @@ pub struct WebfingerLink {
     pub href: String,
 }
 
-pub async fn webfinger(
-    Query(query): Query<WebfingerQuery>,
-) -> AppResult<Json<WebfingerResponse>> {
+pub async fn webfinger(Query(query): Query<WebfingerQuery>) -> AppResult<Json<WebfingerResponse>> {
     // Parse acct:user@domain
     let resource = &query.resource;
     if !resource.starts_with("acct:") {
@@ -510,11 +502,10 @@ pub struct NodeInfoMetadata {
 
 pub async fn nodeinfo(State(pool): State<PgPool>) -> AppResult<Json<NodeInfo>> {
     // Total users
-    let total_users: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "user" WHERE deleted = false"#,
-    )
-    .fetch_one(&pool)
-    .await?;
+    let total_users: i64 =
+        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "user" WHERE deleted = false"#)
+            .fetch_one(&pool)
+            .await?;
 
     // Active users (30 days)
     let active_month: i64 = sqlx::query_scalar(
@@ -538,18 +529,15 @@ pub async fn nodeinfo(State(pool): State<PgPool>) -> AppResult<Json<NodeInfo>> {
     .await?;
 
     // Total posts
-    let total_posts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post WHERE deleted = false",
-    )
-    .fetch_one(&pool)
-    .await?;
+    let total_posts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM post WHERE deleted = false")
+        .fetch_one(&pool)
+        .await?;
 
     // Total comments
-    let total_comments: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM post_reply WHERE deleted = false",
-    )
-    .fetch_one(&pool)
-    .await?;
+    let total_comments: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM post_reply WHERE deleted = false")
+            .fetch_one(&pool)
+            .await?;
 
     // Site settings for metadata
     let settings = sqlx::query_as::<_, (Option<String>, Option<String>, bool)>(
@@ -585,9 +573,7 @@ pub async fn nodeinfo(State(pool): State<PgPool>) -> AppResult<Json<NodeInfo>> {
                 active_week,
                 active_day,
             },
-            posts: NodeInfoPosts {
-                total: total_posts,
-            },
+            posts: NodeInfoPosts { total: total_posts },
             comments: NodeInfoComments {
                 total: total_comments,
             },

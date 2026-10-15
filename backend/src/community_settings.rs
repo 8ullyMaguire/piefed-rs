@@ -241,12 +241,11 @@ pub async fn update_settings(
     Json(req): Json<UpdateCommunitySettingsRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     // Verify the community exists
-    let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)",
-    )
-    .bind(community_id)
-    .fetch_one(&pool)
-    .await?;
+    let exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM community WHERE id = $1)")
+            .bind(community_id)
+            .fetch_one(&pool)
+            .await?;
 
     if !exists {
         return Err(AppError::NotFound(format!(

@@ -1,4 +1,7 @@
-use axum::{extract::{Query, State}, Json};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -81,11 +84,10 @@ pub async fn toggle_favorite(
             }
         }
         "comment" => {
-            let exists: Option<i64> =
-                sqlx::query_scalar("SELECT id FROM post_reply WHERE id = $1")
-                    .bind(req.target_id)
-                    .fetch_optional(&pool)
-                    .await?;
+            let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM post_reply WHERE id = $1")
+                .bind(req.target_id)
+                .fetch_optional(&pool)
+                .await?;
             if exists.is_none() {
                 return Err(AppError::NotFound("Comment not found".into()));
             }
@@ -143,12 +145,11 @@ pub async fn list_favorites(
 
     match target_type {
         "post" => {
-            let total: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM post_bookmark WHERE user_id = $1",
-            )
-            .bind(auth.user_id)
-            .fetch_one(&pool)
-            .await?;
+            let total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM post_bookmark WHERE user_id = $1")
+                    .bind(auth.user_id)
+                    .fetch_one(&pool)
+                    .await?;
 
             let rows: Vec<(i64, DateTime<Utc>)> = sqlx::query_as(
                 "SELECT post_id, created_at FROM post_bookmark WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
@@ -176,12 +177,11 @@ pub async fn list_favorites(
             }))
         }
         "comment" => {
-            let total: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM post_reply_bookmark WHERE user_id = $1",
-            )
-            .bind(auth.user_id)
-            .fetch_one(&pool)
-            .await?;
+            let total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM post_reply_bookmark WHERE user_id = $1")
+                    .bind(auth.user_id)
+                    .fetch_one(&pool)
+                    .await?;
 
             let rows: Vec<(i64, DateTime<Utc>)> = sqlx::query_as(
                 "SELECT post_reply_id, created_at FROM post_reply_bookmark WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
