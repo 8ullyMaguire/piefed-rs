@@ -699,7 +699,7 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
 
     let activity = reply_to_activity(&reply, &mentions);
     // Deliver to the author's remote followers
-    enqueue_to_user_followers(pool, reply.author_ap_followers_url.as_deref(), &activity).await?;
+    enqueue_to_user_followers(pool, author_id, &activity).await?;
 
     // …and a copy to each *remote* mentioned recipient, whose inbox the followers
     // delivery does not necessarily reach (`notes.py:224-227`: "send copy of the
@@ -720,7 +720,7 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
             continue;
         }
         delivered.push(inbox);
-        enqueue_to_inbox(pool, inbox, &activity, author_id).await?;
+        enqueue_to_inbox(pool, inbox, &activity).await?;
     }
     Ok(())
 }
@@ -734,7 +734,7 @@ pub async fn enqueue_post_vote(
 ) -> AppResult<()> {
     let post: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT u.ap_public_url, p.ap_id
+        SELECT COALESCE(u.ap_inbox_url, ''), p.ap_id
         FROM post p
         LEFT JOIN "user" u ON u.id = p.user_id
         WHERE p.id = $1
@@ -775,7 +775,7 @@ pub async fn enqueue_post_vote(
             }
         })
     };
-    enqueue_to_inbox(pool, &target_ap, &activity, voter_id).await?;
+    enqueue_to_inbox(pool, &target_ap, &activity).await?;
     Ok(())
 }
 
@@ -788,7 +788,7 @@ pub async fn enqueue_comment_vote(
 ) -> AppResult<()> {
     let comment: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT u.ap_public_url, pr.ap_id
+        SELECT COALESCE(u.ap_inbox_url, ''), pr.ap_id
         FROM post_reply pr
         LEFT JOIN "user" u ON u.id = pr.user_id
         WHERE pr.id = $1
@@ -829,7 +829,7 @@ pub async fn enqueue_comment_vote(
             }
         })
     };
-    enqueue_to_inbox(pool, &target_ap, &activity, voter_id).await?;
+    enqueue_to_inbox(pool, &target_ap, &activity).await?;
     Ok(())
 }
 
@@ -857,7 +857,7 @@ pub async fn enqueue_follow(pool: &PgPool, user_id: i64, target: &str) -> AppRes
         "to": [target],
         "object": target
     });
-    enqueue_to_inbox(pool, &inbox, &activity, user_id).await?;
+    enqueue_to_inbox(pool, &inbox, &activity).await?;
     Ok(())
 }
 
@@ -871,17 +871,69 @@ async fn local_actor_url(pool: &PgPool, user_id: i64) -> AppResult<String> {
     Ok(format!("{}/u/{}", base, name))
 }
 
-/// Enqueue an activity to a specific remote inbox, signed by the given local
-/// actor (by id).
-async fn enqueue_to_inbox(
-    pool: &PgPool,
-    inbox_url: &str,
-    activity: &Value,
-    signer_id: i64,
-) -> AppResult<()> {
-    let actor_url = local_actor_url(pool, signer_id).await?;
-    let (private_key, _) = ensure_actor_keys(pool, &actor_url, "user", signer_id).await?;
-    send_queue::enqueue_activity(pool, inbox_url, activity, &actor_url, &private_key).await?;
+/// The actor an outbound activity will be signed as, keyed and ready.
+///
+/// The rule is the activity's **own** `actor`, not the local caller: that is
+/// what upstream signs with (a post's Announce carries the community and is
+/// signed with the community's key, a reply's Create carries its author and is
+/// signed with the author's — `app/shared/tasks/notes.py:218-229`), and it is
+/// what a receiver verifies, because the signature's `keyId` names the actor.
+///
+/// The key is stored under **exactly** this URL, since that is the URL the
+/// drain looks up; a remote actor URL is never a signer here and returns empty.
+pub async fn ensure_signer_for_activity(pool: &PgPool, activity: &Value) -> AppResult<String> {
+    let actor_url = activity
+        .get("actor")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if actor_url.is_empty() {
+        return Ok(actor_url);
+    }
+    let base = base_url();
+    if !actor_url.starts_with(&base) {
+        return Ok(String::new());
+    }
+    let resolved = match find_local_actor_by_url(pool, &actor_url).await? {
+        Some((kind, id, _name)) => Some((kind, id)),
+        None => {
+            // `find_local_actor_by_url` matches on `ap_profile_id`, which an actor
+            // provisioned without federation does not have; the activity's URL is
+            // still the one a receiver will look up, so resolve by its shape.
+            let rest = actor_url.trim_start_matches(&base).to_string();
+            if let Some(name) = rest.strip_prefix("/c/") {
+                sqlx::query_scalar::<_, i64>("SELECT id FROM community WHERE name = $1")
+                    .bind(name)
+                    .fetch_optional(pool)
+                    .await?
+                    .map(|id| ("community".to_string(), id))
+            } else if let Some(name) = rest.strip_prefix("/u/") {
+                sqlx::query_scalar::<_, i64>("SELECT id FROM \"user\" WHERE user_name = $1")
+                    .bind(name)
+                    .fetch_optional(pool)
+                    .await?
+                    .map(|id| ("user".to_string(), id))
+            } else {
+                None
+            }
+        }
+    };
+    if let Some((kind, id)) = resolved {
+        let _ = ensure_actor_keys(pool, &actor_url, &kind, id).await?;
+    }
+    Ok(actor_url)
+}
+
+/// Enqueue an activity to a specific remote inbox, signed as the activity's own
+/// actor.
+async fn enqueue_to_inbox(pool: &PgPool, inbox_url: &str, activity: &Value) -> AppResult<()> {
+    if send_queue::is_self_target(inbox_url) {
+        // An activity about a local object is already applied here; posting it back
+        // to ourselves is a request that can only fail and retry.
+        return Ok(());
+    }
+    let actor_url = ensure_signer_for_activity(pool, activity).await?;
+    send_queue::enqueue_activity(pool, inbox_url, activity, &actor_url).await?;
     Ok(())
 }
 
@@ -904,51 +956,56 @@ async fn enqueue_to_community_followers(
     .bind(community_id)
     .fetch_all(pool)
     .await?;
+    // Every one of these is signed: an unsigned POST is refused by any peer that
+    // checks signatures, which is all of them (this port's own inbox answers
+    // 400 "No signature header present"). The actor is the activity's own.
+    let signer = ensure_signer_for_activity(pool, activity).await?;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (inbox, shared) in rows {
         let target = shared
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| inbox.clone());
-        if target.is_empty() || !seen.insert(target.clone()) {
+        if target.is_empty() || send_queue::is_self_target(&target) || !seen.insert(target.clone()) {
             continue;
         }
-        let _ = send_queue::enqueue_activity_unsigned(pool, &target, activity).await;
+        let _ = send_queue::enqueue_activity(pool, &target, activity, &signer).await;
     }
     Ok(())
 }
 
-/// Enqueue an activity to the author's own followers (by followers URL),
-/// resolving each follower's inbox.
+/// Enqueue an activity to the author's own remote followers.
+///
+/// The follower set is resolved through `user_follower.user_id` rather than by
+/// matching the author's `ap_followers_url`: that column is nullable, and the
+/// old call site passed `unwrap_or("")`, so an author whose URL was never set
+/// delivered to nobody and nothing anywhere said so.
 async fn enqueue_to_user_followers(
     pool: &PgPool,
-    _followers_url: Option<&str>,
+    author_id: i64,
     activity: &Value,
 ) -> AppResult<()> {
-    // Resolve the followers of this user from the DB and deliver to each
-    // remote follower's inbox.
-    let followers_url = _followers_url.unwrap_or("");
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         r#"
         SELECT COALESCE(u2.ap_inbox_url, ''), i.shared_inbox
         FROM user_follower uf
-        JOIN "user" u ON u.id = uf.user_id
         JOIN "user" u2 ON u2.id = uf.follower_id
         LEFT JOIN instance i ON i.id = u2.instance_id
-        WHERE u.ap_followers_url = $1 AND u2.ap_public_url IS NOT NULL
+        WHERE uf.user_id = $1 AND u2.ap_public_url IS NOT NULL
         "#,
     )
-    .bind(followers_url)
+    .bind(author_id)
     .fetch_all(pool)
     .await?;
+    let signer = ensure_signer_for_activity(pool, activity).await?;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (inbox, shared) in rows {
         let target = shared
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| inbox.clone());
-        if target.is_empty() || !seen.insert(target.clone()) {
+        if target.is_empty() || send_queue::is_self_target(&target) || !seen.insert(target.clone()) {
             continue;
         }
-        let _ = send_queue::enqueue_activity_unsigned(pool, &target, activity).await;
+        let _ = send_queue::enqueue_activity(pool, &target, activity, &signer).await;
     }
     Ok(())
 }
@@ -2361,24 +2418,15 @@ async fn handle_follow(
     let follower_inbox = remote_actor.ap_inbox_url.clone().unwrap_or_default();
     let target_actor_url = target_ap_id.clone();
 
-    // Sign as the local target actor. The target user in this test was
-    // provisioned directly (no ap_key row) so the key may be missing; in
-    // that case we still record the intent via an enqueue with the raw
-    // accept (the drain worker will sign when a key exists).
-    if let Some((private_key, _public_key)) = actor_key(pool, &target_actor_url).await? {
-        if !follower_inbox.is_empty() {
-            let _ = send_queue::enqueue_activity(
-                pool,
-                &follower_inbox,
-                &accept,
-                &target_actor_url,
-                &private_key,
-            )
+    // Signed as the local target actor, whose key is created here if it does not
+    // exist yet (a directly-provisioned actor has no `ap_key` row). Signing is not
+    // optional: a peer refuses an unsigned Accept, so the follow would never
+    // complete — which is what the previous fallback to an unsigned enqueue
+    // produced. The key is ensured under exactly the URL the drain will sign as.
+    if !follower_inbox.is_empty() {
+        ensure_signer_for_activity(pool, &accept).await?;
+        let _ = send_queue::enqueue_activity(pool, &follower_inbox, &accept, &target_actor_url)
             .await;
-        }
-    } else {
-        // No key yet — enqueue unsigned so the reply is not lost
-        let _ = send_queue::enqueue_activity_unsigned(pool, &follower_inbox, &accept).await;
     }
 
     log_activity(
@@ -3762,13 +3810,26 @@ mod tests {
             "id": remote_url,
             "type": "Person",
             "preferredUsername": remote_name,
-            "inbox": format!("{}/inbox", base_url()),
+            // A host that is not this instance: the Accept is addressed here, and an
+            // inbox inside our own domain is an activity addressed to ourselves.
+            "inbox": "http://127.0.0.1:9/u/remote/inbox",
             "publicKey": {
                 "id": format!("{}#main-key", remote_url),
                 "owner": remote_url,
                 "publicKeyPem": pub_pem
             }
         });
+        // Clear this test's own inbox BEFORE the follow, not before the count: every
+        // run from before the cleanup below was fixed left its Accept behind (the
+        // cleanup named `send_queue.inbox_url`, a column that does not exist, and
+        // discarded the error), so an exact count would otherwise measure the residue
+        // of five runs. Emptying it after the follow deletes the row under test.
+        sqlx::query("DELETE FROM send_queue WHERE payload->>'url' = $1")
+            .bind("http://127.0.0.1:9/u/remote/inbox")
+            .execute(&pool)
+            .await
+            .expect("clear the follower's inbox before the follow");
+
         let (_kind, _rid, _) = upsert_remote_actor(&pool, &actor_doc).await.unwrap();
         // upsert_remote_actor stores the remote actor's user row with
         // ap_profile_id = actor_id.to_lowercase(). Our remote_url may contain
@@ -3808,37 +3869,49 @@ mod tests {
                 .unwrap();
         assert_eq!(target_check, 1, "target user must be the follow target");
 
-        // An Accept reply must be enqueued for delivery to the follower.
-        // send_queue rows carry activity_id (a hash of the Accept activity
-        // URL) — check that a row exists whose payload references our Accept.
+        // An Accept reply must be enqueued for delivery to the follower — to THIS
+        // follower's inbox, and without filtering on `sent`: the claim is that the
+        // Accept was queued, and a drain may legitimately have delivered it since.
+        // The first version counted Accepts anywhere in the queue, so it passed on
+        // other tests' rows long after this one stopped producing any.
         let accept_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM send_queue
-             WHERE sent = FALSE AND payload::text LIKE '%Accept%'",
+            "SELECT COUNT(*) FROM send_queue WHERE payload->>'url' = $1 \
+             AND payload::text LIKE '%Accept%'",
         )
+        .bind("http://127.0.0.1:9/u/remote/inbox")
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert!(
-            accept_count >= 1,
-            "Accept reply must be enqueued for delivery to the follower"
+        assert_eq!(
+            accept_count, 1,
+            "the Follow must be answered with exactly one Accept, addressed to the \
+             follower's inbox"
         );
 
-        // Clean up test rows so the dev DB stays tidy
-        let _ = sqlx::query("DELETE FROM user_follower WHERE follower_user_id IN (SELECT id FROM \"user\" WHERE username = $1)")
+        // Clean up test rows so the dev DB stays tidy. Not `let _ =`: this block named
+        // two columns that do not exist (`send_queue.inbox_url`, `"user".username`),
+        // so every statement here failed silently and the row it was meant to remove —
+        // an Accept addressed to our own domain — stayed in the queue for every later
+        // run to trip over. A cleanup that cannot work must not be silent.
+        sqlx::query("DELETE FROM user_follower WHERE follower_id IN (SELECT id FROM \"user\" WHERE user_name = $1)")
             .bind(&remote_name)
             .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM send_queue WHERE inbox_url = $1 AND sent = FALSE")
+            .await
+            .expect("clean up the follow row");
+        sqlx::query("DELETE FROM send_queue WHERE payload->>'url' = $1")
+            .bind("http://127.0.0.1:9/u/remote/inbox")
+            .execute(&pool)
+            .await
+            .expect("clean up the queued Accept");
+        sqlx::query("DELETE FROM \"user\" WHERE user_name = ANY($1)")
+            .bind(&vec![remote_name.clone(), target_name.clone()])
+            .execute(&pool)
+            .await
+            .expect("clean up the test users");
+        sqlx::query("DELETE FROM ap_key WHERE actor_url = $1")
             .bind(&remote_url)
             .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM \"user\" WHERE username = ANY($1)")
-            .bind(&vec![remote_name, target_name])
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM ap_key WHERE actor_url = $1")
-            .bind(&remote_url)
-            .execute(&pool)
-            .await;
+            .await
+            .expect("clean up the test key");
     }
 }

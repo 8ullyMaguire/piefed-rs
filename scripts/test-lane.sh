@@ -26,6 +26,10 @@ PW="$(docker exec piefed-postgres printenv POSTGRES_PASSWORD)"
 export DATABASE_URL="postgres://piefed:${PW}@localhost:5432/piefed"
 export PIEFED_TEST_URL="http://localhost:8099"
 export PORT=8099
+# The suite must not have a background ticker delivering behind it: a test that
+# asserts what a drain did cannot share the queue with a drain it did not ask for.
+# (The RSS ticker is left as it is rather than changed under this pass.)
+export SEND_QUEUE_TICK_SECONDS=0
 
 pkill -f 'target/debug/ferrisfeed-backend' 2>/dev/null
 sleep 1

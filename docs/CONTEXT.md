@@ -313,7 +313,7 @@ d64623d docs: add pyfedi→piefed-rs parity gap matrix
 
 ## Parity Port Status (from docs/PARITY_MATRIX.md)
 
-- **Tier 0** (in progress): ActivityPub federation — outbox/inbox/send queue/signatures
+- **Tier 0** (in progress): ActivityPub federation — inbound verification and outbound delivery are in place (inbox + send queue + signatures); what remains is the outbox and the activity types the dispatch does not handle yet
 - **Tier 1**: auth hardening (39 unprotected handlers), feeds, topics, domains, notifications, chat
 - **Tier 2**: /api/v3 Lemmy-compat + /api/alpha documented API
 - **Tier 3**: admin/moderation depth, wiki, flairs (schema drift fix first)

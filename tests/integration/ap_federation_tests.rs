@@ -576,15 +576,30 @@ async fn test_inbox_verifies_a_signed_follow_from_a_real_signer() {
     // The signer: a URL this server has never fetched, registered the two ways the
     // inbox looks an actor up — a row in `user`, and its public key in `ap_key`.
     let signer_name = unique("signer");
-    let signer_url = format!("{}/u/{}", base_url(), signer_name).to_lowercase();
+    // A host that is NOT this instance's own domain, even though it resolves to the
+    // same server. The point of the test is a follow arriving from *out there*; an
+    // actor whose URL sits inside our own domain makes the Accept an activity this
+    // instance would address to itself, which the queue now refuses to deliver
+    // (`send_queue::is_self_target`) — and the test then fails for a reason that is
+    // correct behaviour, not a bug.
+    let signer_url = format!("{}/u/{}", base_url().replace("localhost", "127.0.0.1"), signer_name)
+        .to_lowercase();
     let key_id = format!("{}#main-key", signer_url);
+    // …including an inbox, because a remote actor always publishes one and the Accept
+    // has nowhere to go without it. The fixture used to omit it, and this test still
+    // passed: its assertion counted Accepts anywhere in the queue
+    // (`WHERE payload::text LIKE '%Accept%' AND sent = false`), so it was reading the
+    // residue of other tests' fixtures. It stopped passing the moment those rows were
+    // delivered — i.e. it had never tested this Follow at all.
+    let signer_inbox = format!("http://127.0.0.1:9/u/{}/inbox", signer_name);
     let signer_id: i64 = sqlx::query_scalar(
-        r#"INSERT INTO "user" (user_name, ap_profile_id, public_key, ap_id)
-           VALUES ($1, $2, $3, $2) RETURNING id"#,
+        r#"INSERT INTO "user" (user_name, ap_profile_id, public_key, ap_id, ap_inbox_url)
+           VALUES ($1, $2, $3, $2, $4) RETURNING id"#,
     )
     .bind(&signer_name)
     .bind(&signer_url)
     .bind(&public_pem)
+    .bind(&signer_inbox)
     .fetch_one(&db)
     .await
     .expect("register the remote signer");
@@ -649,15 +664,20 @@ async fn test_inbox_verifies_a_signed_follow_from_a_real_signer() {
         "the inbox accepted the Follow and must have created the follow row"
     );
 
+    // Addressed to THIS follower's inbox. Counting Accepts in the whole queue would
+    // pass on any other test's row — which is exactly what this assertion did.
     let accepts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM send_queue WHERE payload::text LIKE '%Accept%' AND sent = false",
+        "SELECT COUNT(*) FROM send_queue \
+         WHERE payload::text LIKE '%Accept%' AND payload->>'url' = $1",
     )
+    .bind(&signer_inbox)
     .fetch_one(&db)
     .await
     .expect("count queued Accepts");
     assert!(
         accepts >= 1,
-        "a Follow must be answered with an Accept, enqueued for delivery"
+        "a Follow must be answered with an Accept, enqueued for delivery to the \
+         follower's inbox ({signer_inbox})"
     );
 }
 

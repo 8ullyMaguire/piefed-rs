@@ -452,6 +452,51 @@ async fn main() {
         });
     }
 
+    // ── Outbound delivery ticker ─────────────────────────────────
+    // pyfedi drains SendQueue from a cron command every five minutes
+    // (`app/cli.py:963`, `CronJobLog(frequency=timedelta(minutes=5))`) and runs
+    // its send-queue cleanup in the same maintenance pass. There is no task queue
+    // in this build, so an interval task takes its place — the same function the
+    // admin endpoint calls, exactly as the RSS ticker does.
+    //
+    // Until this existed, NOTHING called the drain: outbound federation happened
+    // only if an admin happened to request `GET /admin/drain-send-queue`, so a
+    // local post reached its community's remote followers never.
+    //
+    // `SEND_QUEUE_TICK_SECONDS=0` disables it (the endpoint still works), which is
+    // what the test suite sets so a run cannot make real HTTP requests behind it.
+    let send_tick: u64 = std::env::var("SEND_QUEUE_TICK_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    if send_tick > 0 {
+        let send_pool = pool.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(send_tick));
+            interval.tick().await; // the first tick is immediate; wait a period
+            loop {
+                interval.tick().await;
+                match send_queue::drain_send_queue(&send_pool).await {
+                    Ok(outcome) if outcome.attempted > 0 => tracing::info!(
+                        "send_queue: {} attempted, {} sent, {} retried, {} dropped, {} deferred",
+                        outcome.attempted,
+                        outcome.sent,
+                        outcome.retried,
+                        outcome.dropped,
+                        outcome.deferred
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("send_queue tick failed: {}", e),
+                }
+                match send_queue::cleanup_sent_rows(&send_pool).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!("send_queue: removed {n} delivered rows past retention"),
+                    Err(e) => tracing::warn!("send_queue cleanup failed: {}", e),
+                }
+            }
+        });
+    }
+
     axum::serve(listener, app.into_make_service())
         .await
         .unwrap();

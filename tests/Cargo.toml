@@ -118,3 +118,9 @@ path = "integration/post_read_tests.rs"
 [[test]]
 name = "g10_upstream_spec_tests"
 path = "integration/g10_upstream_spec_tests.rs"
+
+# Outbound delivery: whether anything is actually sent, whether the signature a
+# peer checks is there when it arrives, and what happens when delivery fails.
+[[test]]
+name = "t0_outbound_delivery_tests"
+path = "integration/t0_outbound_delivery_tests.rs"

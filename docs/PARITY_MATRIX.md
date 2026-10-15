@@ -63,7 +63,7 @@ Status legend: ✅ implemented · 🟡 partial (subset of upstream behavior) · 
 | 27 | Chat / private messages | `chat` | `chat.rs` | 🟡 | REST conversations + **echo-only WebSocket**; missing: message HTML/encryption/delete/report, ban-from-mod, instance block from chat, blocked/denied pages, refresh-conversation |
 | 28 | Media uploads | `api/alpha upload`, `user` files | `media.rs`, `video.rs` | 🟡 | upload/list/delete + community media + video; missing: user file manager, image delete by id, remote media handling, S3 support |
 | 29 | Events | — (community events) | `event.rs` | 🟡 | event CRUD; missing event attendance/join-mode/fees/tickets (schema drift: 14 event columns missing) |
-| 30 | ActivityPub federation | `activitypub` | `activitypub.rs` | 🟠 | **Stub**: actor + community actor + webfinger + nodeinfo + inbox (echo/limited). **No outbox, no follow/unfollow/accept, no send queue, no signature verification, no AP object rendering (posts/comments), no featured, no moderators/followers collections, no host-meta, no `/api/v3` Lemmy-compat, no bridgy-fed** |
+| 30 | ActivityPub federation | `activitypub` | `activitypub.rs` | 🟠 | Actor + community actor, webfinger, nodeinfo; inbox with **real signature verification** (date window, a floor on the signed set, digest exactly when a body exists, `(expires)` honoured) and Follow/Accept/Reject; **outbound delivery** of Create/Update/Delete/Like/Undo/Announce/Accept through a signed send queue with upstream's retry policy (429/5xx backoff, 410/418 gone-for-ever, dormant instances left waiting, a week's retention). **Still absent: no outbox endpoint, no AP object rendering (posts/comments), no featured, no moderators/followers collections, no host-meta, no `/api/v3` Lemmy-compat, no bridgy-fed, and inbound activity types beyond the dispatch's current set** |
 | 31 | API (Lemmy-compatible `/api/v3` & `/api/v1` Mastodon) | `activitypub`, `api/alpha` | — | ❌ | pyfedi exposes `/api/v1/instance`, `/api/v3/site`, `/api/v3/federated_instances`, `/api/is_ip_banned`, `/api/is_email_banned`; none in port |
 | 32 | API `/api/alpha` (flask-smorest, 131 routes) | `api/alpha` | — (partial: `/api/posts`, `/api/comments`, …) | ❌ | **No port of the documented API surface at all** — port invented its own REST layout instead |
 | 33 | NNTP bridge | `nntp` | — | ❌ | Standalone server (`run_nntp.py`), no HTTP routes |
@@ -74,7 +74,7 @@ Status legend: ✅ implemented · 🟡 partial (subset of upstream behavior) · 
 | 38 | Inoculation (anti-cult links block) | `inoculation.py` | — | ❌ | site setting exists in schema? no code |
 | 39 | Dev tools (`/dev/tools`, perf test) | `dev`, `main` (`/test_*`, `/perf_test`) | — | ❌ | |
 | 40 | Frontend / HTML UI | `templates/` (Jinja, themes) | `frontend/` Leptos CSR skeleton (67 LOC) | ❌ | SPA fallback serves `index.html`; no real UI |
-| 41 | Background jobs (Celery, cron, send queue, maintenance) | `app/shared/tasks`, `send_queue.sh`, `weekly.sh` | — | ❌ | `send_queue`/`cron_job_log` tables exist; no workers |
+| 41 | Background jobs (Celery, cron, send queue, maintenance) | `app/shared/tasks`, `send_queue.sh`, `weekly.sh` | — | 🟠 | **`send_queue` is implemented**: an interval drain signs each request at send time and applies upstream's retry policy, delivered rows are retained for a week, and `GET /admin/drain-send-queue` runs both by hand. The rest of this row has no worker: `cron_job_log` is still unused |
 | 42 | Rate limiting | `app` (flask-limiter) | — | ❌ | |
 | 43 | Caching (Redis) | `app` (redis cache) | — | ❌ | config has REDIS_URL; no usage |
 | 44 | Security (CSRF, HSTS, security.txt, robots, sitemap) | `main` | — | ❌ | |
@@ -242,7 +242,7 @@ Core tables match pyfedi column-for-column: `user` (95/95), `post` (56/56), `pos
 - `domain`: 6 missing (banned, notify_admins, notify_mods, post_count, post_warning, warning_type)
 - `topic`: 5 missing (countries, machine_name, num_communities, parent_id, show_posts_in_children)
 
-**Present-but-unused tables** (in schema, zero backend refs — 39 tables): activity_batch, activity_log, archived_post_reply, blocked_image, bot_challenge, cms_page, community_favourite, community_flair*, community_invitation, community_join_request, community_language, community_theme_allowed, community_wiki_page(+revision), cron_job_log, domain_block, feed_item, feed_join_request, filter, instance_ban, instance_chooser, interest, ip_ban, language, licence, passkey, post_boost, post_file, post_flair, read_posts, reminder, revoked_token, role_permission, send_queue, user_extra_field, user_flair, user_follow_request, user_note
+**Present-but-unused tables** (in schema, zero backend refs — the current list and count are maintained by `90-Meta/scripts/piefed_gate_audit.py` in `docs/UNUSED_TABLES.md`; `send_queue` has since been wired): activity_batch, activity_log, archived_post_reply, blocked_image, bot_challenge, cms_page, community_favourite, community_flair*, community_invitation, community_join_request, community_language, community_theme_allowed, community_wiki_page(+revision), cron_job_log, domain_block, feed_item, feed_join_request, filter, instance_ban, instance_chooser, interest, ip_ban, language, licence, passkey, post_boost, post_file, post_flair, read_posts, reminder, revoked_token, role_permission, user_extra_field, user_flair, user_follow_request, user_note
 
 ---
 
