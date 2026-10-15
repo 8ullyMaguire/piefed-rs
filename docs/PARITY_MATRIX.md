@@ -309,3 +309,52 @@ Three measurement traps, recorded because each one produced a false answer first
   migrations: parsing counted 303 of the 836 column names and reported columns the
   port has as missing. `live-schema.txt` is the `information_schema` dump.
 
+## 7. Behaviour-level verification: the four upstream tests, imported (2026-10-15)
+
+§3–§6 measure *surface* — routes, columns, tables. Behaviour needs the upstream tests,
+so four of them are now a target in this repo,
+`tests/integration/g10_upstream_spec_tests.rs`: `test_api_post_list.py`,
+`test_post_vote.py`, `test_content_filter.py`, `test_gallery_thumbnail.py`.
+**12 pass, 6 ignored, 0 failing** — each ignored case names its reason, so
+`cargo test --test g10_upstream_spec_tests -- --ignored` is the behaviour gap list.
+
+**It found a real defect on the first run, which is the argument for importing them.**
+`test_api_post_list.py` asserts a *voted* post sorts above a *newer* unvoted one in
+`hot`; this port could not do that. Its `hot` listing ordered by `post.ranking_scaled`
+— a column **nothing in this port has ever written**, so every post tied at its
+`DEFAULT 0.0` and `posted_at DESC` decided everything: "hot" was "new" under another
+name. The column the vote path did write, `post.ranking`, used a formula upstream does
+not have (`score + (up - down) * 0.1`, i.e. `1.1 * score`, since `score` already *is*
+`up - down`) and was read by nothing.
+
+Fixed to upstream's own rule, one definition for both of upstream's writers
+(`models.py:2153` insert, `models.py:2776` vote recalc) and one reader
+(`models.py:1822` the `hot` order):
+
+```
+ranking = sign(score) * log10(max(|score|, 1)) + (epoch_seconds(posted_at) - 1685766018) / 45000
+```
+
+`1685766018` is Reddit's epoch offset; `/45000` makes one day worth ~1.92 order. The
+vote recalc is `post_ranking(spicy_score() + reply_count, posted_at)`, and at the
+shipped `SPICY_*` defaults (all 1.0) `spicy_score() == score` exactly — upstream's
+`tests/test_post_vote.py` states that in words — so this is upstream's behaviour here,
+not an approximation. The spicy amplification itself is a **named gap**.
+
+**Named gap, deliberately left unwritten:** `post.ranking_scaled`
+(`ranking + community.scale_by()`, ordered on for the `scaled` sort at
+`models.py:1827`) needs a subscription-influence measure this port has no equivalent
+of. It is not approximated; the column stays at its default and the sort is not offered.
+
+Two findings about the upstream tests themselves, recorded so they are not
+re-derived: `test_content_filter_square_bracket_filter` **does not test what its name
+says** (it asserts against `self.content_filters`, not the local dict it builds), and
+**"reversal" is a real API operation** — `app/api/alpha/utils/post.py:1503` maps
+`score == 0` to it — while this port's `validate_vote_value` accepts only ±1, so the
+two reversal tests are ignored against a request the port cannot express. That is a
+narrower port, not drift.
+
+Verified by mutation (4/4 killed, 0 survived): `hot` back to the unwritten column,
+insert-time ranking dropped, the formula back to `1.1 * score`, and the vote path's
+refresh dropped — each killed by a named test.
+
