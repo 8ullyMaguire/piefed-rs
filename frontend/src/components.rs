@@ -365,6 +365,12 @@ pub fn CommentThread(
                 let id = comment.id;
                 let reply_open = RwSignal::new(false);
                 let comment_collapsed = RwSignal::new(comment.collapsed);
+                // The STORED fact, kept beside this viewer's view of it: a moderator's
+                // change is about what later readers may collapse, not about what this
+                // reader sees now, and the two must not be conflated into one signal.
+                let collapsible = RwSignal::new(comment.collapsible);
+                let comment_id = comment.id;
+                let can_moderate = comment.can_moderate;
                 let expanded = RwSignal::new(false);
                 let draft = RwSignal::new(String::new());
                 let score = comment.score;
@@ -380,6 +386,31 @@ pub fn CommentThread(
                             })}
                             {(comment.child_count > 0).then(|| view! {
                                 <span>{format!("{} replies", comment.child_count)}</span>
+                            })}
+                            // Offered only where the endpoint would accept it: the flag is
+                            // the server's own moderator check, so the control and the rule
+                            // cannot drift apart.
+                            {(can_moderate).then(|| view! {
+                                <button
+                                    class="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:border-slate-500 hover:text-white"
+                                    on:click=move |_| {
+                                        let next = !collapsible.get();
+                                        spawn_local(async move {
+                                            if api::set_comment_collapsible(comment_id, next)
+                                                .await
+                                                .is_ok()
+                                            {
+                                                collapsible.set(next);
+                                            }
+                                        });
+                                    }
+                                >
+                                    {move || if collapsible.get() {
+                                        "make non-collapsible"
+                                    } else {
+                                        "make collapsible"
+                                    }}
+                                </button>
                             })}
                         </div>
                         // pyfedi renders a collapsed reply as the same block with

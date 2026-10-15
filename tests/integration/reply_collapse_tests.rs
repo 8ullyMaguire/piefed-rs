@@ -392,3 +392,71 @@ async fn a_deleted_reply_is_collapsed_for_a_signed_in_reader_and_open_for_nobody
         "and, as upstream writes it, not for a reader who is not signed in: {anon}"
     );
 }
+
+/// A moderator is offered the collapse control exactly where the endpoint would accept it.
+///
+/// The flag the client renders it from is the same server-side check the endpoint enforces, so
+/// "offered" and "accepted" cannot diverge — the failure mode being avoided is a control that
+/// appears for a reader whose request is then refused, or a moderator who is never offered one.
+#[tokio::test]
+async fn the_moderation_flag_matches_what_the_endpoint_accepts() {
+    let client = reqwest::Client::new();
+    // `register` returns (username, token) -- destructuring it the other way hands the
+    // request a username as a bearer token and the first call fails with "Invalid or
+    // expired token", which reads like an auth bug rather than a fixture mistake.
+    let (_author, author_token) = register(&client, "flag-mod").await;
+    let (_other, other_token) = register(&client, "flag-other").await;
+    let community_id = create_community(&client, &author_token).await;
+    let post_id = create_post(&client, &author_token, community_id).await;
+    let reply_id = reply(&client, &author_token, post_id, "a reply by the author").await;
+
+    // The community's creator moderates it; a reader with no standing does not; and an
+    // anonymous read has none to report rather than a default that merely happens to be safe.
+    let as_mod = core_comments(&client, post_id, Some(&author_token)).await;
+    let as_other = core_comments(&client, post_id, Some(&other_token)).await;
+    let anon = core_comments(&client, post_id, None).await;
+    assert_eq!(
+        core_of(&as_mod, reply_id)["can_moderate"],
+        json!(true),
+        "the community's moderator must be offered the control: {as_mod}"
+    );
+    assert_eq!(
+        core_of(&as_other, reply_id)["can_moderate"],
+        json!(false),
+        "a reader with no standing must not be: {as_other}"
+    );
+    assert_eq!(
+        core_of(&anon, reply_id)["can_moderate"],
+        json!(false),
+        "an anonymous read reports no standing: {anon}"
+    );
+
+    // And the flag is not decoration: the same request the control makes is accepted from the
+    // moderator and refused from the other reader.
+    let ok = client
+        .post(format!("{}/api/alpha/comment/collapsible", base_url()))
+        .bearer_auth(&author_token)
+        .json(&json!({"comment_id": reply_id, "collapsible": false}))
+        .send()
+        .await
+        .expect("toggle request failed");
+    assert!(ok.status().is_success(), "the moderator's toggle was refused: {}", ok.status());
+
+    let refused = client
+        .post(format!("{}/api/alpha/comment/collapsible", base_url()))
+        .bearer_auth(&other_token)
+        .json(&json!({"comment_id": reply_id, "collapsible": false}))
+        .send()
+        .await
+        .expect("toggle request failed");
+    assert!(
+        !refused.status().is_success(),
+        "a reader with no standing toggled a reply: {}",
+        refused.status()
+    );
+
+    // The stored fact moved, which is what later readers are served from.
+    let after = core_comments(&client, post_id, Some(&author_token)).await;
+    assert_eq!(core_of(&after, reply_id)["collapsible"], json!(false),
+        "the moderator's change must be the stored fact: {after}");
+}

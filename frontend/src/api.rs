@@ -248,6 +248,10 @@ pub struct Comment {
     /// threshold this module would have to fetch.
     #[serde(default)]
     pub collapsed: bool,
+    /// This viewer moderates this reply's community, so the collapse control is
+    /// theirs to use. Server-resolved from the crate's one moderator check.
+    #[serde(default)]
+    pub can_moderate: bool,
     pub edited_at: Option<String>,
     pub created_at: String,
 }
@@ -530,6 +534,22 @@ pub async fn vote_comment(comment_id: i64, value: i32) -> Result<VoteResult, Api
     post_json(
         "/api/votes/comment",
         &serde_json::json!({ "comment_id": comment_id, "value": value }),
+    )
+    .await
+}
+
+/// A moderator marks a reply collapsible or not (`app/templates/post_reply_options.html`).
+/// The stored fact, not this viewer's view: it decides what every later reader may collapse.
+pub async fn set_comment_collapsible(
+    comment_id: i64,
+    collapsible: bool,
+) -> Result<serde_json::Value, ApiError> {
+    post_json(
+        "/api/alpha/comment/collapsible",
+        // `comment_id`, not `id`: the endpoint deserialises `CollapsibleBody { comment_id,
+        // collapsible }`, and serde ignores an unknown key, so a wrong name here is not a
+        // compile error and not a 400 either -- it is a 422 "comment_id required".
+        &serde_json::json!({ "comment_id": comment_id, "collapsible": collapsible }),
     )
     .await
 }

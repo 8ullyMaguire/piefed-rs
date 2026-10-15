@@ -68,6 +68,12 @@ pub struct CommentResponse {
     /// — the client that renders it is a wasm module that cannot see the other
     /// viewer's settings, and a second copy of the rule is a second answer.
     pub collapsed: bool,
+    /// Whether *this* viewer moderates the community this reply is in — the same
+    /// single check the moderation endpoints use, resolved for the thread being
+    /// read. It is what lets the client offer the collapse control exactly where
+    /// `POST /comment/collapsible` would accept it, instead of offering it to
+    /// every reader and letting the request fail.
+    pub can_moderate: bool,
     pub edited_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -194,6 +200,9 @@ fn row_to_response(row: &CommentRow, username: &str, view: Option<&crate::post::
         collapsed: view
             .map(|v| v.collapsed(row.score, row.collapsible, row.deleted))
             .unwrap_or(false),
+        // An anonymous read has no moderation standing, so `false` is the honest
+        // answer rather than a default that happens to be safe.
+        can_moderate: view.map(|v| v.moderator).unwrap_or(false),
         edited_at: row.edited_at,
         created_at: row.created_at,
     }
@@ -1151,7 +1160,8 @@ mod tests {
             replies_enabled: true,
             from_bot: false,
             collapsible: true,
-            collapsed: true,
+            can_moderate: false,
+        collapsed: true,
             edited_at: None,
             created_at: Utc::now(),
         };
