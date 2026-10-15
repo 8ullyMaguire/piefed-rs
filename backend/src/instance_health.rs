@@ -101,6 +101,24 @@ const NODEINFO_RELS: [&str; 4] = [
 /// The software families whose `/api/v3/site` upstream reads (`maintenance.py:636`).
 const SITE_VIEW_SOFTWARE: [&str; 3] = ["lemmy", "piefed", "pylova"];
 
+/// Is this row *this* server?
+///
+/// Upstream excludes its own instance with `Instance.id != 1` (`maintenance.py:537`): pyfedi
+/// creates its local row first, so it is always id 1. This port's local row comes from
+/// `ensure_local_instance` and takes whatever the sequence gives it — measured on the
+/// deployed instance, where three seeded remotes produced `4 considered`: the fourth was the
+/// instance itself. Fetching yourself is usually harmless (it succeeds, refreshing your own
+/// software/version) but it is not harmless when you cannot reach yourself, because the
+/// failure would escalate to dormant and then gone-forever **for the local row** on the
+/// strength of a request the selection was supposed to exclude. So: id 1, or our own domain.
+///
+/// A pure function rather than a SQL clause because the clause could not be tested — the
+/// lane's local row *is* id 1, so no test there can tell the two rules apart (the mutation
+/// gate said so: removing the domain clause left every test passing).
+pub fn is_this_instance(id: i64, domain: &str, local_domain: &str) -> bool {
+    id == 1 || domain.eq_ignore_ascii_case(local_domain)
+}
+
 #[derive(Debug, Default, serde::Serialize)]
 pub struct InstanceHealth {
     /// Rows the sweep considered (online, remote).
@@ -115,6 +133,8 @@ pub struct InstanceHealth {
     pub liability: i64,
     /// Rows skipped because this site bans that domain.
     pub banned: i64,
+    /// Rows skipped because they are this server's own row.
+    pub skipped_self: i64,
 }
 
 /// A candidate row, as selected.
@@ -247,7 +267,14 @@ async fn record_success(pool: &PgPool, id: i64) -> AppResult<()> {
 pub async fn monitor_healthy_instances(pool: &PgPool, scheme: &str) -> AppResult<InstanceHealth> {
     let mut outcome = InstanceHealth::default();
 
-    // upstream's selection (`maintenance.py:537-540`)
+    // upstream's selection (`maintenance.py:537-540`), with one addition.
+    //
+    // Upstream excludes `Instance.id != 1`, which is how it knows its own row: pyfedi
+    // creates the local instance first, so it is always id 1. This port's local row comes
+    // from `ensure_local_instance` and takes whatever the sequence gives it, so id 1 alone
+    // is not a reliable way to recognise ourselves. The SQL keeps upstream's `id <> 1` and
+    // the loop asks `is_this_instance` for the rest (see its docs for the measurement).
+    let local_domain = crate::config::stored_domain();
     let candidates = sqlx::query_as::<_, Candidate>(
         r#"
         SELECT i.id, i.domain,
@@ -265,6 +292,10 @@ pub async fn monitor_healthy_instances(pool: &PgPool, scheme: &str) -> AppResult
     let client = client();
 
     for candidate in candidates {
+        if is_this_instance(candidate.id, &candidate.domain, &local_domain) {
+            outcome.skipped_self += 1;
+            continue;
+        }
         // `instance_banned(domain)`, and flipboard.com, are skipped before anything
         // else (`maintenance.py:542-545`).
         let banned: bool = sqlx::query_scalar(
@@ -363,6 +394,22 @@ pub async fn monitor_healthy_instances(pool: &PgPool, scheme: &str) -> AppResult
 mod tests {
     use super::*;
     use serde_json::json;
+
+#[test]
+    fn our_own_row_is_recognised_by_id_or_by_domain() {
+        // upstream's rule: the local row is id 1 (`maintenance.py:537`)
+        assert!(is_this_instance(1, "anything.example", "localhost"));
+        // and this port's, where the local row is whatever the sequence gave it
+        assert!(is_this_instance(42, "localhost", "localhost"));
+        assert!(
+            is_this_instance(42, "LOCALHOST", "localhost"),
+            "the comparison is case-insensitive: domains are, and the deployed config is lowercase"
+        );
+        // a remote instance that merely shares a prefix or a suffix is not us
+        assert!(!is_this_instance(42, "localhost.evil.example", "localhost"));
+        assert!(!is_this_instance(42, "notlocalhost", "localhost"));
+        assert!(!is_this_instance(42, "lemmy.world", "localhost"));
+    }
 
     #[test]
     fn the_first_accepted_nodeinfo_rel_wins_and_others_are_ignored() {

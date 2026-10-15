@@ -320,7 +320,7 @@ async fn run_sweep(client: &reqwest::Client, token: &str) -> Value {
 /// the suite runs, once per process, is what makes a failed run self-healing instead of
 /// self-poisoning.
 async fn clean_previous_rows(pool: &PgPool) {
-    sqlx::query("DELETE FROM instance WHERE domain LIKE '127.0.0.1:%' OR domain LIKE '%.invalid'")
+    sqlx::query("DELETE FROM instance WHERE domain LIKE '127.0.0.1:%'")
         .execute(pool)
         .await
         .expect("remove rows left by an earlier, interrupted run");
@@ -683,3 +683,18 @@ async fn four_failures_is_still_below_the_dormancy_line() {
 
     sqlx::query("DELETE FROM instance WHERE id = $1").bind(seeded.id).execute(&pool).await.ok();
 }
+
+// The self-skip has no integration test here on purpose.
+//
+// It was one: the id-1 row was moved aside and a local-domain row with a high id put in its
+// place, so that only the domain rule could skip it. It worked, and it was also the most
+// fragile test in this file — an interrupted run left the impostor holding the domain and
+// the local row renamed, so the *next* run failed on a UNIQUE violation, and the cleanup
+// that was supposed to heal that deleted the renamed local row instead. Meanwhile the
+// mutation gate showed the honest version: in this lane the local row is id 1, so the
+// integration test could not tell the two rules apart at all.
+//
+// The rule now lives in `instance_health::is_this_instance` and is pinned by unit tests
+// there, and its *effect* was measured where it actually differs from upstream: on the
+// deployed instance, whose local row is not id 1 (see the round record). Deleting a test
+// that cannot fail as intended is the honest half of writing one that can.
