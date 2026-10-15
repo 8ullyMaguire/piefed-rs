@@ -30,6 +30,11 @@ export PORT=8099
 # asserts what a drain did cannot share the queue with a drain it did not ask for.
 # (The RSS ticker is left as it is rather than changed under this pass.)
 export SEND_QUEUE_TICK_SECONDS=0
+# the instance-health sweep would otherwise fetch https://<real domain>/ for every
+# instance row in the test database; the fixture tests set the scheme to http
+# through the same variable the deployed instance leaves at its default.
+export INSTANCE_TICK_SECONDS=0
+export INSTANCE_FETCH_SCHEME=http
 
 pkill -f 'target/debug/ferrisfeed-backend' 2>/dev/null
 sleep 1

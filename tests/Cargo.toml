@@ -88,6 +88,10 @@ name = "site_counts_tests"
 path = "integration/site_counts_tests.rs"
 
 [[test]]
+name = "instance_health_tests"
+path = "integration/instance_health_tests.rs"
+
+[[test]]
 name = "instance_row_tests"
 path = "integration/instance_row_tests.rs"
 

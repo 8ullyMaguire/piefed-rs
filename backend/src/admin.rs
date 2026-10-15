@@ -5,6 +5,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::instance_health;
 use crate::auth_middleware::AuthUser;
 use crate::error::{AppError, AppResult};
 
@@ -864,6 +865,9 @@ pub struct InstanceListParams {
     pub page: Option<i64>,
     pub per_page: Option<i64>,
     pub software: Option<String>,
+    /// `?liability=true` — upstream's `filter=liability` on the admin instance list
+    /// (`app/admin/routes.py:2123`: `instances.filter(Instance.liability == True)`).
+    pub liability: Option<bool>,
 }
 
 impl InstanceListParams {
@@ -886,6 +890,9 @@ pub struct AdminInstanceRow {
     pub gone_forever: bool,
     pub trusted: bool,
     pub silenced: bool,
+    /// Set by `instance_health::monitor_healthy_instances` from the remote's own
+    /// `/api/v3/site` policy (`maintenance.py:675`); false until that sweep decides.
+    pub liability: bool,
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -914,12 +921,20 @@ pub async fn list_instances(
         where_clauses.push(format!("AND i.software ILIKE '%' || ${} || '%'", param_idx));
     }
 
+    if params.liability.is_some() {
+        param_idx += 1;
+        where_clauses.push(format!("AND i.liability = ${}", param_idx));
+    }
+
     let where_sql = where_clauses.join(" ");
 
     let count_sql = format!("SELECT COUNT(*) FROM instance i WHERE 1=1 {}", where_sql);
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
     if let Some(ref software) = params.software {
         count_query = count_query.bind(software);
+    }
+    if let Some(liability) = params.liability {
+        count_query = count_query.bind(liability);
     }
     let total: i64 = count_query.fetch_one(&pool).await?;
 
@@ -930,8 +945,16 @@ pub async fn list_instances(
 
     let data_sql = format!(
         r#"
-        SELECT i.id, i.domain, i.software, i.version, i.last_seen,
-               i.failures, i.dormant, i.gone_forever, i.trusted, i.silenced,
+        SELECT i.id, i.domain,
+               COALESCE(i.software, '') AS software,
+               COALESCE(i.version, '') AS version,
+               i.last_seen,
+               COALESCE(i.failures, 0) AS failures,
+               COALESCE(i.dormant, FALSE) AS dormant,
+               COALESCE(i.gone_forever, FALSE) AS gone_forever,
+               COALESCE(i.trusted, FALSE) AS trusted,
+               COALESCE(i.silenced, FALSE) AS silenced,
+               COALESCE(i.liability, FALSE) AS liability,
                i.created_at
         FROM instance i
         WHERE 1=1 {}
@@ -945,6 +968,9 @@ pub async fn list_instances(
     if let Some(ref software) = params.software {
         data_query = data_query.bind(software);
     }
+    if let Some(liability) = params.liability {
+        data_query = data_query.bind(liability);
+    }
 
     let instances = data_query.bind(limit).bind(offset).fetch_all(&pool).await?;
 
@@ -954,6 +980,21 @@ pub async fn list_instances(
         page: params.page.unwrap_or(1).max(1),
         per_page: limit,
     }))
+}
+
+/// POST /api/admin/instances/health — run the instance-health sweep now.
+///
+/// The ticker in `main.rs` runs the same function on an interval; this exists so an
+/// admin (and a test) can run it without waiting for one, exactly as
+/// `GET /admin/drain-send-queue` does for outbound delivery.
+pub async fn monitor_instances(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+) -> AppResult<Json<instance_health::InstanceHealth>> {
+    require_admin(&pool, auth.user_id).await?;
+    let scheme = std::env::var("INSTANCE_FETCH_SCHEME").unwrap_or_else(|_| "https".to_string());
+    let outcome = instance_health::monitor_healthy_instances(&pool, &scheme).await?;
+    Ok(Json(outcome))
 }
 
 // ===========================================================================

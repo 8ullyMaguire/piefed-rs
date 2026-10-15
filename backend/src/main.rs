@@ -31,6 +31,7 @@ mod favorite;
 mod feed;
 mod hashtag;
 mod http_signature;
+mod instance_health;
 mod instance;
 mod lemmy_compat;
 mod markdown;
@@ -292,6 +293,10 @@ async fn main() {
             axum::routing::delete(admin::delete_community),
         )
         .route("/instances", get(admin::list_instances))
+        .route(
+            "/instances/health",
+            axum_post(admin::monitor_instances),
+        )
         .route("/instances/{id}/trust", axum_post(admin::trust_instance))
         .route(
             "/registration/approve/{id}",
@@ -447,6 +452,52 @@ async fn main() {
                     ),
                     Ok(_) => {}
                     Err(e) => tracing::warn!("rss tick failed: {}", e),
+                }
+            }
+        });
+    }
+
+    // ── Instance health ticker ───────────────────────────────────
+    // pyfedi refreshes every remote instance from celery beat's maintenance batch
+    // (`app/cli.py` → `monitor_healthy_instances`,
+    // `app/shared/tasks/maintenance.py:530`): nodeinfo discovery, then nodeinfo,
+    // then the site's own registration policy into `liability`. There is no task
+    // queue in this build, so an interval task takes its place — the same function
+    // the admin endpoint calls, exactly as the RSS and send-queue tickers do.
+    //
+    // Until this existed, `instance.failures`, `.dormant`, `.gone_forever` and
+    // `.liability` had READERS and NO WRITER anywhere in the port: the send queue's
+    // dormant/410 handling and two admin listings all consulted fields nothing could
+    // set, so a remote instance could never become dormant and `liability` could only
+    // ever be whatever a hand-written SQL statement left behind.
+    //
+    // `INSTANCE_TICK_SECONDS=0` disables it (the endpoint still works), which is what
+    // the test suite sets so a run cannot make real HTTP requests to real domains
+    // behind it. The scheme override exists for the same reason (see the module docs).
+    let instance_tick: u64 = std::env::var("INSTANCE_TICK_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3600);
+    if instance_tick > 0 {
+        let instance_pool = pool.clone();
+        let scheme = std::env::var("INSTANCE_FETCH_SCHEME").unwrap_or_else(|_| "https".to_string());
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(instance_tick));
+            interval.tick().await; // the first tick is immediate; wait a period
+            loop {
+                interval.tick().await;
+                match instance_health::monitor_healthy_instances(&instance_pool, &scheme).await {
+                    Ok(outcome) if outcome.considered > 0 => tracing::info!(
+                        "instance_health: {} considered, {} discovered, {} refreshed, {} failed, {} liability, {} banned",
+                        outcome.considered,
+                        outcome.discovered,
+                        outcome.refreshed,
+                        outcome.failed,
+                        outcome.liability,
+                        outcome.banned
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("instance_health tick failed: {}", e),
                 }
             }
         });
