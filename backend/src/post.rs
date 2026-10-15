@@ -247,19 +247,14 @@ async fn require_community_mod_or_author(
 }
 
 async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    // Check if user has admin role on any instance (role = 'admin' in instance_role)
-    let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM instance_role WHERE user_id = $1 AND role = 'admin'",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-
-    if count > 0 {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden("Forbidden".to_string()))
+    // One definition, in the lib: is_admin_or_staff holds upstream's rule (`id == 1` OR the
+    // `Admin` role). Nine copies of this question lived in this crate with two
+    // different rules, and two of them compared `r.name = 'admin'` case-sensitively
+    // while upstream's role is `'Admin'` -- so they could never have matched it.
+    if is_admin_or_staff(pool, user_id).await? {
+        return Ok(());
     }
+    Err(AppError::Forbidden("Forbidden".to_string()))
 }
 
 async fn require_community_exists(pool: &PgPool, community_id: i64) -> AppResult<()> {
@@ -436,14 +431,24 @@ impl ViewerVisibility {
     /// That is what protects the post's own author's replies, which are stamped
     /// non-collapsible at insert.
     ///
-    /// The moderator exemption is the community moderator's. Upstream also
-    /// exempts instance admins and staff, which this port cannot express: it has
-    /// no instance-role table, so on a single instance there is no such user to
-    /// exempt. Named rather than silently narrowed.
-    pub fn reply_predicates(&self, alias: &str, moderator: bool) -> Vec<String> {
+    /// A viewer is exempt if they **moderate the community *or* are an instance
+    /// admin/staff** — upstream's `is_admin_or_staff()` exactly. An earlier version of
+    /// this comment claimed the port could not express the second half ("it has no
+    /// instance-role table, so on a single instance there is no such user to exempt");
+    /// both halves of that were wrong. On a single instance the operator *is* the admin,
+    /// and `is_admin_user` already identifies them, so the exemption is expressed here.
+    ///
+    /// `ThreadView::moderator` remains the *moderation authority* question (locking,
+    /// distinguishing, the moderator control on a reply) and is deliberately NOT the same
+    /// answer: upstream does not make an instance admin a moderator of every community.
+    ///
+    /// The narrowing that IS real: upstream exempts staff as well as admins, and this port
+    /// has no staff role, so only the admin half is expressed -- said out loud, unlike the
+    /// version of this comment it replaces.
+    pub fn reply_predicates(&self, alias: &str, exempt: bool) -> Vec<String> {
         let mut predicates = self.comment_predicates(alias);
         if let Some(threshold) = self.reply_hide_threshold {
-            if !moderator {
+            if !exempt {
                 predicates.push(format!(
                     "AND ({alias}.score > {threshold} OR {alias}.collapsible = FALSE)"
                 ));
@@ -470,9 +475,9 @@ impl ViewerVisibility {
         score: i32,
         collapsible: bool,
         deleted: bool,
-        moderator: bool,
+        exempt: bool,
     ) -> bool {
-        if moderator {
+        if exempt {
             return false;
         }
         let low = score <= self.reply_collapse_threshold && collapsible;
@@ -505,18 +510,31 @@ impl ViewerVisibility {
     }
 }
 
-/// A viewer's view of one thread: their settings, and whether they moderate the
-/// community it lives in.
+/// A viewer's view of one thread: their settings, whether they moderate the community
+/// it lives in, and whether they are an instance admin/staff.
 ///
-/// Both halves of pyfedi's collapse behaviour exempt a moderator, so the answer
-/// belongs with the settings rather than being re-derived per reply — a listing
-/// resolves it once and every reply in it agrees.
+/// Both halves of pyfedi's collapse behaviour exempt a viewer who is *either* a community
+/// moderator *or* an instance admin/staff (`is_admin_or_staff()`, `app/post/util.py:162`),
+/// so the answer belongs with the settings rather than being re-derived per reply — a
+/// listing resolves it once and every reply in it agrees.
+///
+/// The two fields are deliberately separate. `moderator` also answers the *authority*
+/// question (`CommentResponse::can_moderate`, locking, distinguishing); `is_admin_or_staff`
+/// answers only the *visibility* question. Folding them together would hand an instance
+/// admin a moderator's powers in every community, which is not what upstream does.
 pub struct ThreadView {
     pub visibility: ViewerVisibility,
     pub moderator: bool,
+    pub is_admin_or_staff: bool,
 }
 
 impl ThreadView {
+    /// Whether this viewer is exempt from both reply visibility rules — the one place
+    /// that question is answered, so the hide rule and the collapse rule cannot disagree.
+    pub fn reply_filter_exempt(&self) -> bool {
+        self.moderator || self.is_admin_or_staff
+    }
+
     pub async fn for_community(
         pool: &PgPool,
         viewer: Option<i64>,
@@ -524,9 +542,15 @@ impl ThreadView {
     ) -> AppResult<Self> {
         let visibility = viewer_visibility(pool, viewer).await?;
         let moderator = ViewerVisibility::moderates(pool, viewer, community_id).await?;
+        // An anonymous viewer is not an admin -- false, not a default that merely looks safe.
+        let is_admin_or_staff = match viewer {
+            Some(v) => is_admin_or_staff(pool, v).await?,
+            None => false,
+        };
         Ok(Self {
             visibility,
             moderator,
+            is_admin_or_staff,
         })
     }
 
@@ -543,8 +567,77 @@ impl ThreadView {
 
     pub fn collapsed(&self, score: i32, collapsible: bool, deleted: bool) -> bool {
         self.visibility
-            .reply_is_collapsed(score, collapsible, deleted, self.moderator)
+            .reply_is_collapsed(score, collapsible, deleted, self.reply_filter_exempt())
     }
+}
+
+/// Whether this user is an instance admin.
+///
+/// This lives in the **lib** because `ThreadView` does: the identical queries in
+/// `domain::require_admin` and `alpha_user_reply::is_admin_user` sit in the binary's module
+/// tree (`src/main.rs`), which a lib module cannot reach. Three copies of one question is two
+/// too many; folding them together is a small follow-up, named here rather than pretended away.
+///
+/// Upstream's rule, taken from `User.is_admin()` (`app/models.py:1255`): **the first user is
+/// an admin unconditionally**, and otherwise a user holding the `Admin` role is one. The id-1
+/// half is what makes a fresh instance administrable at all -- the operator's own account needs
+/// no role row, which is exactly how upstream bootstraps. Without it the only endpoint that
+/// grants a role (`POST /api/admin/users/{id}/role`, gated by `domain::require_admin`) cannot
+/// be called by anyone on a new deployment.
+///
+/// Upstream's `is_admin_or_staff()` also accepts the `Staff` role, which upstream's setup
+/// command creates (`app/cli.py:210`, weight 2, with its own permissions) and this port does
+/// not create at all -- a real narrowing, stated instead of the false one this replaces (which
+/// claimed no such user could exist on a single instance). Note `is_instance_admin()` in
+/// upstream is a *different* concept (a remote instance's admin, `InstanceRole`), which is the
+/// table the old comment was groping for.
+/// Returns the concrete `sqlx::Error` rather than this crate's `AppError` on purpose: the
+/// binary re-declares these modules (`mod error;` in `main.rs` alongside `pub mod error;` in
+/// `lib.rs`), so there are two distinct `AppError` types in the graph and a lib-typed error
+/// cannot be `?`-converted in bin code. Every caller converts `sqlx::Error` already.
+pub async fn is_admin_or_staff(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    if user_id == 1 {
+        return Ok(true); // upstream: `if self.id == 1: return True`
+    }
+    let is_admin: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM user_role ur
+            JOIN role r ON r.id = ur.role_id
+            WHERE ur.user_id = $1
+              AND LOWER(r.name) = 'admin'
+        )
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(is_admin)
+}
+
+/// Every admin's id -- upstream's `Site.admins()` (`app/models.py:3919`): the `Admin` role,
+/// **or the first user**, excluding deleted and banned accounts.
+///
+/// Upstream's version joins `user_role` *inner*, so a first user holding no role row drops out
+/// of the notification list -- contradicting upstream's own `is_admin()`, which answers `True`
+/// before it looks at any role. A `LEFT JOIN` is the faithful reading of that predicate, and it
+/// is the difference between a fresh instance's operator being told a conversation was reported
+/// and never hearing about it.
+pub async fn admin_ids(pool: &PgPool) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT u.id
+        FROM "user" u
+        LEFT JOIN user_role ur ON ur.user_id = u.id
+        LEFT JOIN role r ON r.id = ur.role_id
+        WHERE u.deleted = false AND u.banned = false
+          AND (u.id = 1 OR LOWER(r.name) = 'admin')
+        ORDER BY u.id
+        "#,
+    )
+    .fetch_all(pool)
+    .await
 }
 
 /// The bot / reposter provenance to stamp on a post, taken from the author at
@@ -598,11 +691,13 @@ async fn attach_tags(pool: &PgPool, post_id: i64, tags: &[String]) -> AppResult<
         .bind(name)
         .fetch_one(pool)
         .await?;
-        sqlx::query("INSERT INTO post_tag (post_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(post_id)
-            .bind(tag_id)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO post_tag (post_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(post_id)
+        .bind(tag_id)
+        .execute(pool)
+        .await?;
     }
     Ok(())
 }
@@ -610,12 +705,11 @@ async fn attach_tags(pool: &PgPool, post_id: i64, tags: &[String]) -> AppResult<
 /// The community's default hashtag, if it has one. `NULLIF(TRIM(...), '')` because
 /// the column is `NOT NULL DEFAULT ''`, and an empty hashtag is not a hashtag.
 async fn community_default_hashtag(pool: &PgPool, community_id: i64) -> AppResult<Option<String>> {
-    let found: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT NULLIF(TRIM(default_hashtag), '') FROM community WHERE id = $1",
-    )
-    .bind(community_id)
-    .fetch_optional(pool)
-    .await?;
+    let found: Option<Option<String>> =
+        sqlx::query_scalar("SELECT NULLIF(TRIM(default_hashtag), '') FROM community WHERE id = $1")
+            .bind(community_id)
+            .fetch_optional(pool)
+            .await?;
     Ok(found.flatten())
 }
 
