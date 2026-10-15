@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# CANONICAL COPY: this file also lives in the repo at
+#   <repo>/deploy/deploy-piefed.sh
+# and the two must stay byte-identical. They drifted once: the fix for the two
+# gaps below (build the backend; restart the unit) was made in the vault's copy
+# only, so a later pass reading the repo concluded the deploy could not have
+# been fixed at all. If you change one, copy it to the other in the same commit.
+#
 # Deploy piefed-rs (FerrisFeed) on thinkcentre behind nginx.
 #
 #   cloudflared (remotely managed, dashboard) -> nginx :8020 -> app 127.0.0.1:8021 -> postgres 127.0.0.1:5432/piefed
@@ -68,6 +75,17 @@ echo "wasm-bindgen $CLI_WB matches Cargo.lock"
 # cannot keep serving the previous build.
 sh "$REPO/frontend/stamp-shell.sh"
 ls -l "$REPO/frontend/dist/pkg"
+
+# ------------------------------------------------- 0b. backend release binary
+# This step used to be manual, and the failure mode is silent: the service keeps
+# serving the previous binary, so a deploy "succeeds" while nothing changed.
+# CARGO_TARGET_DIR is the same one BIN is read from, so the two cannot drift.
+say "backend release binary"
+(
+  cd "$REPO"
+  CARGO_TARGET_DIR=$H/.cargo-target/piefed-rs cargo build --release --bin ferrisfeed-backend
+)
+ls -l "$BIN"
 
 # ---------------------------------------------------------------- 1. database
 say "database"
@@ -196,6 +214,29 @@ sudo systemctl reload nginx
 say "enable the unit (Linger is set on this account, but an unenabled unit does not come back after a reboot)"
 systemctl --user enable piefed.service
 systemctl --user is-enabled piefed.service
+
+# --------------------------------------------------- 5b. restart + health check
+# Without this the unit keeps the binary it started with, so a rebuild is
+# invisible from the public URL — the deploy reads as successful and changes
+# nothing. Restart, then assert the app answers, so a bad binary fails here
+# rather than at the next visitor.
+say "restart onto the new binary"
+systemctl --user restart piefed.service
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if curl -sf -m 3 "http://127.0.0.1:$APP_PORT/api/health" >/dev/null; then
+    break
+  fi
+  sleep 1
+done
+printf 'active: %s\n' "$(systemctl --user is-active piefed.service)"
+HEALTH=$(curl -s -m 5 "http://127.0.0.1:$APP_PORT/api/health" || true)
+if printf '%s' "$HEALTH" | grep -q '"status":"ok"'; then
+  echo "health: ok"
+else
+  echo "health: FAILED — $HEALTH"
+  journalctl --user -u piefed.service -n 20 --no-pager || true
+  exit 1
+fi
 
 # --------------------------------------------------------- 6. summary / checks
 say "state"
