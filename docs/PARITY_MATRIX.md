@@ -277,3 +277,35 @@ Core tables match pyfedi column-for-column: `user` (95/95), `post` (56/56), `pos
 
 **Tier 5 — Frontend**
 18. Real Leptos CSR UI (or integrate Photon SvelteKit) covering the API surface; themes; i18n UI.
+
+---
+
+## 6.1 Route/column-level verification against each upstream release tag (2026-10-15)
+
+§3 lists routes and §5 lists columns, but neither is attributed to the release that
+added it, so "is this tag's surface complete?" had no mechanical answer. It does now:
+`python3 ~/secondbrain/90-Meta/scripts/piefed_gate_audit.py` (re-runnable; writes
+`gate-audit.json` beside it). Every route and column added by each upstream tag from
+`v1.0.0` to `v1.7.8` is diffed against what this port serves and has.
+
+Result: **27 API routes and 38 columns short across the nine gates.** 25 of the 27
+routes are in the v1.0.0 baseline and form one coherent cluster — account management
+and 2FA (`change_password`, `delete_account`, `export_settings`/`import_settings`,
+`list_logins`, `totp/generate`, `totp/update`, `verify_email`, …) plus community
+moderation (`ban_user`, `hide`, `remove`, `transfer`) and admin
+(`purge/comment`). The other two are `/upload/community_image` (v1.2.0) and
+`/community/rate` (v1.4.0) — and community rates is missing in all three parts it
+needs, the route plus `community.total_ratings` and `community.average_rating`.
+
+Three measurement traps, recorded because each one produced a false answer first:
+
+- Upstream's API is ONE Flask-Smorest blueprint tree (`app/api/alpha/`), so grep the
+  whole tag tree, and match paths by **suffix** — this port registers some routes
+  blueprint-relative (`/upload/community_image`), so a literal `/api` + path match
+  reports existing features as missing.
+- Alembic here uses **batch mode**: `with op.batch_alter_table('t') as batch_op:` then
+  `batch_op.add_column(sa.Column(...))`. The table name is context, not an argument.
+- This port's own schema must be read from the **live database**, not parsed from the
+  migrations: parsing counted 303 of the 836 column names and reported columns the
+  port has as missing. `live-schema.txt` is the `information_schema` dump.
+
