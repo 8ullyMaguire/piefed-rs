@@ -118,6 +118,7 @@ async fn main() {
         .route("/{id}/feature/{mode}", axum_post(post::feature_post))
         .route("/{id}/pin/{mode}", axum_post(post::pin_post))
         .route("/{id}/hide/{mode}", axum_post(post::hide_post))
+        .route("/{id}/read/{mode}", axum_post(post::mark_read))
         .route("/{id}/bookmark", axum_post(post::toggle_bookmark))
         .route("/{id}/translate", axum_post(post::translate_post))
         .route("/{id}/cross-posts", get(post::cross_posts))

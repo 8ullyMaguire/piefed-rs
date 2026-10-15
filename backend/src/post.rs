@@ -377,6 +377,14 @@ async fn require_not_banned(pool: &PgPool, user_id: i64, community_id: i64) -> A
 pub struct ViewerVisibility {
     pub hide_bots: bool,
     pub hide_reposters: bool,
+    /// The signed-in viewer, when there is one. Needed by any viewer-dependent
+    /// filter that has to name the viewer inside SQL (see `hide_read_posts`).
+    pub viewer_id: Option<i64>,
+    /// pyfedi's `user.hide_read_posts`: when set, listings drop the posts this
+    /// viewer has already read (app/api/alpha/utils/post.py:391). The setting was
+    /// stored and exposed on two surfaces here and read by nothing, because
+    /// nothing ever wrote `read_posts` — there was no read state to filter on.
+    pub hide_read_posts: bool,
     /// The score at or below which this viewer's reply listings *hide* a reply
     /// (pyfedi's `reply_hide_threshold`). `None` when the viewer has no such
     /// setting, which upstream treats as "no filtering" — the filter is applied
@@ -407,27 +415,33 @@ pub async fn viewer_visibility(pool: &PgPool, viewer: Option<i64>) -> AppResult<
         return Ok(ViewerVisibility {
             hide_bots: false,
             hide_reposters: false,
+            viewer_id: None,
+            hide_read_posts: false,
             reply_hide_threshold: ANON_REPLY_HIDE_THRESHOLD,
             reply_collapse_threshold: ANON_REPLY_COLLAPSE_THRESHOLD,
             authenticated: false,
         });
     };
 
-    let row: Option<(Option<i32>, Option<i32>, Option<i32>, Option<i32>)> = sqlx::query_as(
-        r#"
-        SELECT ignore_bots, ignore_reposters, reply_hide_threshold, reply_collapse_threshold
+    let row: Option<(Option<i32>, Option<i32>, Option<i32>, Option<i32>, Option<bool>)> =
+        sqlx::query_as(
+            r#"
+        SELECT ignore_bots, ignore_reposters, reply_hide_threshold, reply_collapse_threshold,
+               hide_read_posts
         FROM "user" WHERE id = $1
         "#,
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
+        )
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
 
-    let (ignore_bots, ignore_reposters, reply_hide_threshold, reply_collapse_threshold) =
-        row.unwrap_or((None, None, None, None));
+    let (ignore_bots, ignore_reposters, reply_hide_threshold, reply_collapse_threshold, hide_read_posts) =
+        row.unwrap_or((None, None, None, None, None));
     Ok(ViewerVisibility {
         hide_bots: ignore_bots == Some(1),
         hide_reposters: ignore_reposters == Some(1),
+        viewer_id: Some(user_id),
+        hide_read_posts: hide_read_posts.unwrap_or(false),
         reply_hide_threshold: reply_hide_threshold.filter(|t| *t != 0),
         reply_collapse_threshold: reply_collapse_threshold
             .filter(|t| *t != 0)
@@ -452,6 +466,22 @@ impl ViewerVisibility {
         }
         if self.hide_reposters {
             out.push(format!("AND {}.from_reposter = FALSE", alias));
+        }
+        // `hide_read_posts`, matching pyfedi's filter (app/api/alpha/utils/post.py:391).
+        //
+        // The viewer id is formatted into the fragment rather than bound, because this
+        // function's contract is literal SQL that a caller can append to a query whose
+        // positional parameters are already in use (see the note above). That is only
+        // safe because the value is an i64 straight from the session — no text ever
+        // reaches it, so there is nothing to inject.
+        if self.hide_read_posts {
+            if let Some(uid) = self.viewer_id {
+                out.push(format!(
+                    "AND NOT EXISTS (SELECT 1 FROM read_posts rp \
+                     WHERE rp.read_post_id = {}.id AND rp.user_id = {})",
+                    alias, uid
+                ));
+            }
         }
         out
     }
@@ -1293,9 +1323,9 @@ pub async fn hide_post(
         "hide" => {
             sqlx::query(
                 r#"
-                INSERT INTO hidden_posts (user_id, post_id, interacted_at)
+                INSERT INTO hidden_posts (user_id, hidden_post_id, interacted_at)
                 VALUES ($1, $2, NOW())
-                ON CONFLICT (user_id, post_id) DO NOTHING
+                ON CONFLICT (user_id, hidden_post_id) DO NOTHING
                 "#,
             )
             .bind(auth.user_id)
@@ -1304,7 +1334,7 @@ pub async fn hide_post(
             .await?;
         }
         "unhide" => {
-            sqlx::query("DELETE FROM hidden_posts WHERE user_id = $1 AND post_id = $2")
+            sqlx::query("DELETE FROM hidden_posts WHERE user_id = $1 AND hidden_post_id = $2")
                 .bind(auth.user_id)
                 .bind(post_id)
                 .execute(&pool)
@@ -1322,6 +1352,73 @@ pub async fn hide_post(
             "Post {}",
             if mode == "hide" { "hidden" } else { "unhidden" }
         ),
+    }))
+}
+
+// 9b. POST /api/posts/:id/read/:mode — mark read/unread
+// ---------------------------------------------------------------------------
+
+/// Record (or clear) that this reader has read a post.
+///
+/// pyfedi keeps this in `read_posts` and calls it `mark_post_read`
+/// (`app/shared/post.py:1306`), appending only when the reader has not already
+/// read the post — hence the `ON CONFLICT DO NOTHING` rather than an update.
+/// `read = false` is upstream's own "unread" direction (`data['read']` can be
+/// False, `app/api/alpha/utils/post.py:1877`).
+///
+/// The row is what makes a stored setting real: this port has been saving and
+/// serving `user.hide_read_posts` on two surfaces while nothing ever wrote the
+/// read state the setting filters on, so turning it on changed nothing and
+/// looked exactly like a filter that was off.
+pub async fn mark_post_read(
+    pool: &PgPool,
+    user_id: i64,
+    post_id: i64,
+    read: bool,
+) -> AppResult<()> {
+    if read {
+        sqlx::query(
+            r#"
+            INSERT INTO read_posts (user_id, read_post_id, interacted_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (user_id, read_post_id) DO NOTHING
+            "#,
+        )
+        .bind(user_id)
+        .bind(post_id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM read_posts WHERE user_id = $1 AND read_post_id = $2")
+            .bind(user_id)
+            .bind(post_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn mark_read(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path((post_id, mode)): Path<(i64, String)>,
+) -> AppResult<Json<MessageResponse>> {
+    fetch_post(&pool, post_id).await?;
+
+    let read = match mode.as_str() {
+        "read" => true,
+        "unread" => false,
+        _ => {
+            return Err(AppError::BadRequest(
+                "Mode must be 'read' or 'unread'".into(),
+            ))
+        }
+    };
+
+    mark_post_read(&pool, auth.user_id, post_id, read).await?;
+
+    Ok(Json(MessageResponse {
+        message: format!("Post marked {}", if read { "read" } else { "unread" }),
     }))
 }
 

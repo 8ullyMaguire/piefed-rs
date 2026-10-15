@@ -130,12 +130,26 @@ pub async fn create(
 }
 
 /// POST /api/polls/vote — Vote on a poll.
-pub async fn vote(
-    State(pool): State<PgPool>,
-    auth: AuthUser,
-    Json(req): Json<VoteRequest>,
-) -> AppResult<Json<PollResponse>> {
-    if req.poll_choice_ids.is_empty() {
+/// Cast one or more votes, and return the `post_id` of the poll they belong to.
+///
+/// Extracted from the handler below so the alpha API route can share it: that
+/// route was written against `poll_option` and `poll_vote`, tables this schema
+/// has never had (pyfedi calls them `poll_choice` and `poll_choice_vote`), so
+/// every call to it failed against the real database while the port's own
+/// `/api/polls` voting worked. Two implementations of one rule is how they
+/// drift; there is now one.
+///
+/// `replace = false` appends to the reader's existing choices, which is what an
+/// upstream single-choice-per-call request means for a `multiple` poll
+/// (`app/api/alpha/utils/post.py:1949`). A `single` poll always replaces: it
+/// cannot hold two votes from one reader.
+pub async fn cast_votes(
+    pool: &PgPool,
+    user_id: i64,
+    choice_ids: &[i64],
+    replace: bool,
+) -> AppResult<i64> {
+    if choice_ids.is_empty() {
         return Err(AppError::Validation(
             "At least one choice must be selected".into(),
         ));
@@ -143,16 +157,16 @@ pub async fn vote(
 
     // Look up which poll these choices belong to
     let post_id: i64 = sqlx::query_scalar("SELECT post_id FROM poll_choice WHERE id = $1")
-        .bind(req.poll_choice_ids[0])
-        .fetch_optional(&pool)
+        .bind(choice_ids[0])
+        .fetch_optional(pool)
         .await?
         .ok_or_else(|| AppError::NotFound("Poll choice not found".into()))?;
 
     // Verify all choices belong to the same poll
-    for &choice_id in &req.poll_choice_ids[1..] {
+    for &choice_id in &choice_ids[1..] {
         let cid: Option<i64> = sqlx::query_scalar("SELECT post_id FROM poll_choice WHERE id = $1")
             .bind(choice_id)
-            .fetch_optional(&pool)
+            .fetch_optional(pool)
             .await?;
         if cid != Some(post_id) {
             return Err(AppError::Validation(
@@ -165,7 +179,7 @@ pub async fn vote(
     let poll_info: (Option<DateTime<Utc>>, String) =
         sqlx::query_as("SELECT end_poll, mode FROM poll WHERE post_id = $1")
             .bind(post_id)
-            .fetch_optional(&pool)
+            .fetch_optional(pool)
             .await?
             .ok_or_else(|| AppError::NotFound("Poll not found".into()))?;
 
@@ -179,28 +193,35 @@ pub async fn vote(
     }
 
     // Validate mode
-    if mode == "single" && req.poll_choice_ids.len() > 1 {
+    if mode == "single" && choice_ids.len() > 1 {
         return Err(AppError::Validation(
             "This poll only allows a single choice".into(),
         ));
     }
 
-    // Remove existing votes for this user on this poll
-    sqlx::query(
-        "DELETE FROM poll_choice_vote WHERE user_id = $1 AND poll_choice_id IN (SELECT id FROM poll_choice WHERE post_id = $2)",
-    )
-    .bind(auth.user_id)
-    .bind(post_id)
-    .execute(&pool)
-    .await?;
+    // Replace rather than append when asked to, and always for a single-choice
+    // poll, which cannot hold two votes from one reader.
+    let replace = replace || mode == "single";
+    if replace {
+        sqlx::query(
+            "DELETE FROM poll_choice_vote WHERE user_id = $1 AND poll_choice_id IN (SELECT id FROM poll_choice WHERE post_id = $2)",
+        )
+        .bind(user_id)
+        .bind(post_id)
+        .execute(pool)
+        .await?;
+    }
 
     // Insert new votes
-    for &choice_id in &req.poll_choice_ids {
-        sqlx::query("INSERT INTO poll_choice_vote (poll_choice_id, user_id) VALUES ($1, $2)")
-            .bind(choice_id)
-            .bind(auth.user_id)
-            .execute(&pool)
-            .await?;
+    for &choice_id in choice_ids {
+        sqlx::query(
+            "INSERT INTO poll_choice_vote (poll_choice_id, user_id) VALUES ($1, $2)
+             ON CONFLICT (poll_choice_id, user_id) DO NOTHING",
+        )
+        .bind(choice_id)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
     }
 
     // Update vote counts on poll_choice
@@ -208,16 +229,25 @@ pub async fn vote(
         "UPDATE poll_choice SET vote_count = (SELECT COUNT(*) FROM poll_choice_vote WHERE poll_choice_id = poll_choice.id) WHERE post_id = $1",
     )
     .bind(post_id)
-    .execute(&pool)
+    .execute(pool)
     .await?;
 
     // Update latest_vote timestamp on poll
     sqlx::query("UPDATE poll SET latest_vote = NOW() WHERE post_id = $1")
         .bind(post_id)
-        .execute(&pool)
+        .execute(pool)
         .await?;
 
-    // Return updated poll
+    Ok(post_id)
+}
+
+pub async fn vote(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(req): Json<VoteRequest>,
+) -> AppResult<Json<PollResponse>> {
+    // The batch endpoint replaces: it carries the reader's whole selection.
+    let post_id = cast_votes(&pool, auth.user_id, &req.poll_choice_ids, true).await?;
     get_poll_results_inner(&pool, post_id).await
 }
 

@@ -84,8 +84,14 @@ fn extract_id(body: &Value, field: &str) -> i64 {
 }
 
 /// Follow `target_username` from the auth'd client, which creates a
-/// notification (notif_type 7 = NOTIF_FOLLOW in this codebase) on the target
-/// user. (pyfedi uses 6 = NOTIF_FOLLOW; the Rust port's profile.rs uses 7.)
+/// notification on the target user.
+///
+/// The type is 13. This file asserted 7 for months, on the stated grounds that
+/// "pyfedi uses 6 = NOTIF_FOLLOW" — and both halves of that were wrong. pyfedi's
+/// `app/constants.py` has `NOTIF_MENTION = 6` and `NOTIF_FOLLOW = 13`, and
+/// migration 012 repaired the rows a follow had stamped as 7 (NOTIF_MESSAGE,
+/// "I have a new chat message"). The data was corrected and the assertions were
+/// not, so the suite kept failing on the value it had made up.
 async fn follow_user(client: &reqwest::Client, token: &str, target_username: &str) {
     let resp = client
         .post(&format!(
@@ -255,7 +261,7 @@ async fn test_notification_goto() {
         "goto should return a url: {:?}",
         gbody
     );
-    assert_eq!(gbody["notif_type"], 7);
+    assert_eq!(gbody["notif_type"], 13, "a follow is NOTIF_FOLLOW = 13 (app/constants.py:69)");
 
     // Verify it's now read
     let resp = client
@@ -324,7 +330,7 @@ async fn test_notification_preferences_roundtrip() {
     );
     let follow_state = types
         .iter()
-        .find(|t| t["notif_type"] == 7)
+        .find(|t| t["notif_type"] == 13)
         .expect("follow type should be listed");
     assert_eq!(follow_state["enabled"], false);
 
@@ -333,7 +339,7 @@ async fn test_notification_preferences_roundtrip() {
         .put(&format!("{}/api/notifications/preferences", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
-            "types": [{"notif_type": 7, "enabled": true}],
+            "types": [{"notif_type": 13, "enabled": true}],
             "email_notifications": true
         }))
         .send()
@@ -345,7 +351,7 @@ async fn test_notification_preferences_roundtrip() {
     let types = body["types"].as_array().unwrap();
     let follow_state = types
         .iter()
-        .find(|t| t["notif_type"] == 7)
+        .find(|t| t["notif_type"] == 13)
         .expect("follow type");
     assert_eq!(follow_state["enabled"], true);
 
@@ -354,7 +360,7 @@ async fn test_notification_preferences_roundtrip() {
         .put(&format!("{}/api/notifications/preferences", base_url()))
         .header("Authorization", format!("Bearer {}", token))
         .json(&json!({
-            "types": [{"notif_type": 7, "enabled": false}],
+            "types": [{"notif_type": 13, "enabled": false}],
             "email_notifications": false
         }))
         .send()
@@ -367,7 +373,7 @@ async fn test_notification_preferences_roundtrip() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["notif_type"] == 7)
+        .find(|t| t["notif_type"] == 13)
         .unwrap();
     assert_eq!(follow_state["enabled"], false);
 }
@@ -412,8 +418,8 @@ async fn test_notification_unread_by_type() {
     let unread = body["unread"].as_array().unwrap();
     let follow = unread
         .iter()
-        .find(|u| u["notif_type"] == 7)
-        .expect("type 7 (follow) should be in unread-by-type");
+        .find(|u| u["notif_type"] == 13)
+        .expect("type 13 (NOTIF_FOLLOW) should be in unread-by-type");
     assert_eq!(follow["count"], 2);
 
     // After marking all read, unread-by-type is empty

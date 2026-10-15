@@ -133,7 +133,12 @@ struct PostIdRequest {
 
 #[derive(Debug, Deserialize)]
 struct MarkAsReadRequest {
-    post_id: i64,
+    post_id: Option<i64>,
+    post_ids: Option<Vec<i64>>,
+    /// pyfedi takes the direction from the caller (`mark_post_read(post_ids, read, user_id)`,
+    /// app/api/alpha/utils/post.py:1877). Absent means "mark read", which is what a client
+    /// that has never sent the field expects.
+    read: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,7 +149,9 @@ struct AssignFlairRequest {
 
 #[derive(Debug, Deserialize)]
 struct PollVoteRequest {
-    option_id: i64,
+    post_id: i64,
+    /// Upstream's alpha field name (`data['choice_id']`, app/api/alpha/utils/post.py:1950).
+    choice_id: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -588,8 +595,13 @@ async fn post_subscribe(
 ) -> AppResult<Json<serde_json::Value>> {
     let post_id = body.post_id;
     fetch_post_row(&pool, post_id).await?;
+    // The subscription row lives in `notification_subscription` with `notif_type = 3`
+    // (NOTIF_POST: "new top-level comments on a post I am subscribed to",
+    // app/constants.py:57). `post_notification_subscription` was never a table here, so
+    // this endpoint failed against the real database on every call.
     let exists: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM post_notification_subscription WHERE user_id = $1 AND post_id = $2",
+        "SELECT id FROM notification_subscription
+          WHERE user_id = $1 AND post_id = $2 AND notif_type = 3",
     )
     .bind(auth.user_id)
     .bind(post_id)
@@ -597,7 +609,8 @@ async fn post_subscribe(
     .await?;
     if exists.is_some() {
         sqlx::query(
-            "DELETE FROM post_notification_subscription WHERE user_id = $1 AND post_id = $2",
+            "DELETE FROM notification_subscription
+              WHERE user_id = $1 AND post_id = $2 AND notif_type = 3",
         )
         .bind(auth.user_id)
         .bind(post_id)
@@ -605,7 +618,8 @@ async fn post_subscribe(
         .await?;
     } else {
         sqlx::query(
-            "INSERT INTO post_notification_subscription (user_id, post_id) VALUES ($1, $2)",
+            "INSERT INTO notification_subscription (user_id, post_id, notif_type)
+             VALUES ($1, $2, 3)",
         )
         .bind(auth.user_id)
         .bind(post_id)
@@ -852,8 +866,13 @@ async fn hide_post(
 ) -> AppResult<Json<serde_json::Value>> {
     let post_id = body.post_id;
     fetch_post_row(&pool, post_id).await?;
-    // personal hide: upsert into post_hide (user-level)
-    sqlx::query("INSERT INTO post_hide (user_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+    // Personal hide. The row belongs in `hidden_posts` — this schema's name for it,
+    // and the one pyfedi uses; `post_hide` was never a table here, so this endpoint
+    // failed against the real database while the port's own hide route worked.
+    sqlx::query(
+        "INSERT INTO hidden_posts (user_id, hidden_post_id) VALUES ($1, $2)
+         ON CONFLICT (user_id, hidden_post_id) DO NOTHING",
+    )
         .bind(auth.user_id)
         .bind(post_id)
         .execute(&pool)
@@ -914,13 +933,23 @@ async fn post_mark_as_read(
     auth: AuthUser,
     Json(body): Json<MarkAsReadRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let post_id = body.post_id;
-    fetch_post_row(&pool, post_id).await?;
-    sqlx::query("INSERT INTO post_read (user_id, post_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-        .bind(auth.user_id)
-        .bind(post_id)
-        .execute(&pool)
-        .await?;
+    // Upstream accepts either a single id or a list, and a direction. `post_read` was
+    // never a table here; the read state lives in `read_posts`, and until something
+    // wrote it the stored `user.hide_read_posts` setting had nothing to filter on.
+    let ids: Vec<i64> = match (body.post_id, body.post_ids) {
+        (Some(id), _) => vec![id],
+        (None, Some(ids)) => ids,
+        (None, None) => {
+            return Err(AppError::Validation(
+                "post_id or post_ids is required".into(),
+            ))
+        }
+    };
+    let read = body.read.unwrap_or(true);
+    for post_id in ids {
+        fetch_post_row(&pool, post_id).await?;
+        crate::post::mark_post_read(&pool, auth.user_id, post_id, read).await?;
+    }
     Ok(Json(json!({ "ok": "ok" })))
 }
 
@@ -992,39 +1021,19 @@ async fn poll_vote(
     auth: AuthUser,
     Json(body): Json<PollVoteRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    use sqlx::Row;
-    // Verify option exists
-    let opt: Option<(i64, i64)> =
-        sqlx::query_as("SELECT id, poll_id FROM poll_option WHERE id = $1")
-            .bind(body.option_id)
-            .fetch_optional(&pool)
-            .await?;
-    if opt.is_none() {
-        return Err(AppError::NotFound("Poll option not found".into()));
+    // One choice per call, appended for a multiple-choice poll (upstream's shape,
+    // app/api/alpha/utils/post.py:1949). This route read and wrote `poll_option` and
+    // `poll_vote`; neither is a table in this schema, so every call failed against the
+    // real database while the port's own `/api/polls` voting used `poll_choice` and
+    // `poll_choice_vote` correctly. It shares that code now.
+    let post_id = crate::poll::cast_votes(&pool, auth.user_id, &[body.choice_id], false).await?;
+    if post_id != body.post_id {
+        return Err(AppError::Validation(
+            "That choice belongs to a different post".into(),
+        ));
     }
-    let (oid, poll_id) = opt.unwrap();
-    let existing: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM poll_vote WHERE user_id = $1 AND poll_id = $2")
-            .bind(auth.user_id)
-            .bind(poll_id)
-            .fetch_optional(&pool)
-            .await?;
-    if existing.is_some() {
-        sqlx::query("UPDATE poll_vote SET option_id = $1 WHERE user_id = $2 AND poll_id = $3")
-            .bind(oid)
-            .bind(auth.user_id)
-            .bind(poll_id)
-            .execute(&pool)
-            .await?;
-    } else {
-        sqlx::query("INSERT INTO poll_vote (user_id, poll_id, option_id) VALUES ($1, $2, $3)")
-            .bind(auth.user_id)
-            .bind(poll_id)
-            .bind(oid)
-            .execute(&pool)
-            .await?;
-    }
-    Ok(Json(json!({ "ok": "ok" })))
+    let row = fetch_post_row(&pool, post_id).await?;
+    Ok(Json(json!({ "post_view": post_json(&row) })))
 }
 
 // ---------------------------------------------------------------------------
