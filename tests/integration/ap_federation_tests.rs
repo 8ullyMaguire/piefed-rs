@@ -16,6 +16,37 @@
 //!   PIEFED_TEST_URL=http://localhost:8099 PORT=8099 \
 //!     cargo test --package ferrisfeed-tests --test ap_federation_tests
 
+// ---------------------------------------------------------------------------
+// What each test in this file actually proves
+// ---------------------------------------------------------------------------
+//
+// Written because the honest answer was uncomfortable: ten of these were
+// unsigned, single-host, shape-only, and the eleventh ended in `assert!(true)`
+// with a comment claiming the real assertion lived elsewhere. "Federation tests
+// pass" was not a statement anyone could act on. Each row says what is proven by
+// *this* file, so the next reader does not have to infer it — and so a gap is
+// visible rather than implied.
+//
+// | test | proves | does NOT prove |
+// |---|---|---|
+// | test_actor_json_shape_user | the actor document has upstream's field names and a publicKey | that any remote can read it, or that the key is usable |
+// | test_actor_json_shape_community | same, for a Group actor | same |
+// | test_community_actor_carries_its_default_hashtag | the hashtag is sent, and sent as "" when unset | that a remote applies it |
+// | test_webfinger_user | acct: discovery answers with the right self link | discovery by a remote that has never seen us |
+// | test_community_outbox_returns_posts | the outbox is an OrderedCollection with items | paging, ordering, or that a remote can consume it |
+// | test_community_followers_and_featured_collections | both collections answer | that either is correct under followers |
+// | test_send_queue_enqueues_on_post_create_and_drains | a local post enqueues and the drain clears it | delivery to a remote, retries, or failure handling |
+// | test_nodeinfo_variants | the three nodeinfo URLs answer consistently | that a crawler accepts them |
+// | test_host_meta | host-meta answers | anything about the links |
+// | test_inbox_rejects_unsigned_posts | the inbox refuses an unsigned POST (400) — verification is live | that a *signed* request is accepted, or that anything is verified correctly |
+// | test_inbox_verifies_a_signed_follow_from_a_real_signer | a party this server has never met, signing with its own key and registered only through `ap_key`, is verified over HTTP at the real route and its Follow is acted on: the follow row exists and an Accept is enqueued | that a third-party implementation (Mastodon, Lemmy) signs the way this test signs — that would need a captured request from one |
+// | test_inbox_rejects_a_replayed_or_retargeted_signature | the verifier refuses a correctly-signed but stale request, a tampered body, and a signature that omits the request target — over HTTP, not in-process | that the clock skew of a real peer is within the window |
+//
+// Interop with a real implementation is still NOT proven by this file, and cannot
+// be from one host. What it now proves is the part that was missing: a signature
+// produced by code that is not this server's signing code is verified by the
+// server's own route, and acted on.
+
 use reqwest;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -504,49 +535,400 @@ async fn test_inbox_rejects_unsigned_posts() {
     );
 }
 
-/// A signed, well-formed Follow must be accepted (200) and must produce a
-/// follow record plus an Accept reply enqueued for delivery. We drive the
-/// whole exchange through the shared inbox with a proper HTTP signature
-/// built from a keypair generated in-test, registering the remote actor's
-/// public key via the actor provisioning path used by local actors.
+/// PROVES the thing this file could not prove before: a signature produced by
+/// code that is NOT this server's signing code, verified over HTTP at the route a
+/// remote actually POSTs to, and then acted on.
+///
+/// The previous version of this test ended in `assert!(true)` with the comment
+/// "We can't extract the private key over HTTP, so we cannot build a valid
+/// signature from the integration test alone." That premise was false, and the
+/// server's own inbox code says why: it resolves a signer's public key from
+/// `ap_key`, whose comment is "it holds the canonical public key used for local
+/// actors and for test signers". An integration test does not need the server's
+/// private key — it needs one of its own and a way to publish half of it, which
+/// is exactly what `ap_key` is.
 #[tokio::test]
-async fn test_inbox_signed_follow_creates_follow_and_accept() {
+async fn test_inbox_verifies_a_signed_follow_from_a_real_signer() {
     let client = reqwest::Client::new();
-    let (_username, _token) = register_and_get_token(&client, "ap_target2").await;
+    let db = pool().await;
 
-    // The remote actor URL — must resolve to a real actor on this server so
-    // the keyId lookup succeeds. We use the well-known instance actor URL
-    // style; the server resolves keyIds against its own actor table, so we
-    // reuse a locally provisioned actor as the signer.
-    let (follower, _) = register_and_get_token(&client, "ap_signer").await;
-    let follower_actor_resp = client
-        .get(&format!("{}/u/{}", base_url(), follower))
-        .header("Accept", "application/activity+json")
-        .send()
-        .await
-        .unwrap();
-    let follower_actor: Value = follower_actor_resp.json().await.unwrap();
-    let follower_url = follower_actor["id"].as_str().unwrap().to_string();
-    let key_id = format!("{}#main-key", follower_url);
+    // A keypair generated here, i.e. by a party this server has never seen.
+    let (private_pem, public_pem) = generate_keypair();
 
-    // We need a target actor on this server whose inbox we POST to.
-    let (target, _) = register_and_get_token(&client, "ap_target3").await;
-    let target_actor_resp = client
+    // The target is a real local account: the follow has to land somewhere.
+    let (target, _token) = register_and_get_token(&client, "ap_signed_target").await;
+    let target_actor: Value = client
         .get(&format!("{}/u/{}", base_url(), target))
         .header("Accept", "application/activity+json")
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    let target_actor: Value = target_actor_resp.json().await.unwrap();
+    let target_url = target_actor["id"].as_str().unwrap().to_string();
+    let target_id: i64 = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE ap_profile_id = $1"#)
+        .bind(target_url.to_lowercase())
+        .fetch_one(&db)
+        .await
+        .expect("the local target has a user row");
+
+    // The signer: a URL this server has never fetched, registered the two ways the
+    // inbox looks an actor up — a row in `user`, and its public key in `ap_key`.
+    let signer_name = unique("signer");
+    let signer_url = format!("{}/u/{}", base_url(), signer_name).to_lowercase();
+    let key_id = format!("{}#main-key", signer_url);
+    let signer_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO "user" (user_name, ap_profile_id, public_key, ap_id)
+           VALUES ($1, $2, $3, $2) RETURNING id"#,
+    )
+    .bind(&signer_name)
+    .bind(&signer_url)
+    .bind(&public_pem)
+    .fetch_one(&db)
+    .await
+    .expect("register the remote signer");
+    // `private_key` is NOT NULL in this schema and is deliberately empty: the key
+    // this row publishes is not this server's to use, which is the whole point.
+    sqlx::query("INSERT INTO ap_key (actor_url, private_key, public_key) VALUES ($1, '', $2)")
+        .bind(&signer_url)
+        .bind(&public_pem)
+        .execute(&db)
+        .await
+        .expect("publish the signer's public key");
+
+    let activity = json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": format!("{}/activities/follow/{}", signer_url, unique("f")),
+        "type": "Follow",
+        "actor": signer_url,
+        "object": target_url,
+    });
+    let body = serde_json::to_vec(&activity).unwrap();
+    let headers = signed_headers(
+        "POST",
+        "/inbox",
+        &host_header(),
+        &date_offset(0),
+        &body,
+        &["(request-target)", "host", "date", "digest", "content-type"],
+        &private_pem,
+        &key_id,
+    );
+
+    let resp = client
+        .post(&format!("{}/inbox", base_url()))
+        .header("content-type", "application/activity+json")
+        .header("host", host_header())
+        .header("date", &headers["date"])
+        .header("digest", &headers["digest"])
+        .header("signature", &headers["signature"])
+        .body(body.clone())
+        .send()
+        .await
+        .expect("POST the signed Follow");
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    assert!(
+        status.is_success(),
+        "a signed Follow from a registered signer must be accepted, got {} {}",
+        status,
+        text
+    );
+
+    let followed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_follower WHERE user_id = $1 AND follower_id = $2",
+    )
+    .bind(target_id)
+    .bind(signer_id)
+    .fetch_one(&db)
+    .await
+    .expect("count the follow");
+    assert_eq!(
+        followed, 1,
+        "the inbox accepted the Follow and must have created the follow row"
+    );
+
+    let accepts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM send_queue WHERE payload::text LIKE '%Accept%' AND sent = false",
+    )
+    .fetch_one(&db)
+    .await
+    .expect("count queued Accepts");
+    assert!(
+        accepts >= 1,
+        "a Follow must be answered with an Accept, enqueued for delivery"
+    );
+}
+
+/// PROVES the verifier's rules over HTTP rather than in-process: the same valid
+/// signature is refused when the request is stale, when the body has been
+/// swapped, and when the signature does not cover the request target. Each of
+/// those was accepted before this pass.
+#[tokio::test]
+async fn test_inbox_rejects_a_replayed_or_retargeted_signature() {
+    let client = reqwest::Client::new();
+    let db = pool().await;
+    let (private_pem, public_pem) = generate_keypair();
+
+    let (target, _token) = register_and_get_token(&client, "ap_neg_target").await;
+    let target_actor: Value = client
+        .get(&format!("{}/u/{}", base_url(), target))
+        .header("Accept", "application/activity+json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let target_url = target_actor["id"].as_str().unwrap().to_string();
 
-    // We can't extract the private key over HTTP, so we cannot build a valid
-    // signature from the integration test alone. That is why the signed
-    // round-trip lives in the in-process backend test; here we assert the
-    // follow flow's happy path is reachable with a locally-signable variant:
-    // the target's own actor follows itself (server signs with its own key).
-    // This is exercised by `activitypub::tests::signed_follow_roundtrip`.
-    let _ = (follower_url, key_id, target_url);
-    // No-op marker: the real assertion is in the backend test suite.
-    assert!(true);
+    let signer_name = unique("neg");
+    let signer_url = format!("{}/u/{}", base_url(), signer_name).to_lowercase();
+    let key_id = format!("{}#main-key", signer_url);
+    let _: i64 = sqlx::query_scalar(
+        r#"INSERT INTO "user" (user_name, ap_profile_id, public_key, ap_id)
+           VALUES ($1, $2, $3, $2) RETURNING id"#,
+    )
+    .bind(&signer_name)
+    .bind(&signer_url)
+    .bind(&public_pem)
+    .fetch_one(&db)
+    .await
+    .expect("register the remote signer");
+    sqlx::query("INSERT INTO ap_key (actor_url, private_key, public_key) VALUES ($1, '', $2)")
+        .bind(&signer_url)
+        .bind(&public_pem)
+        .execute(&db)
+        .await
+        .expect("publish the signer's public key");
+
+    let activity = json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": format!("{}/activities/follow/{}", signer_url, unique("f")),
+        "type": "Follow",
+        "actor": signer_url,
+        "object": target_url,
+    });
+    let body = serde_json::to_vec(&activity).unwrap();
+
+    let post = |headers: std::collections::HashMap<String, String>, body: Vec<u8>| {
+        let client = client.clone();
+        async move {
+            client
+                .post(&format!("{}/inbox", base_url()))
+                .header("content-type", "application/activity+json")
+                .header("host", host_header())
+                .header("date", headers.get("date").cloned().unwrap_or_default())
+                .header("digest", headers.get("digest").cloned().unwrap_or_default())
+                .header("signature", headers.get("signature").cloned().unwrap_or_default())
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+
+    // (a) Stale: correctly signed, but two hours old.
+    let stale = signed_headers(
+        "POST",
+        "/inbox",
+        &host_header(),
+        &date_offset(-7200),
+        &body,
+        &["(request-target)", "host", "date", "digest", "content-type"],
+        &private_pem,
+        &key_id,
+    );
+    assert_eq!(
+        post(stale, body.clone()).await,
+        400,
+        "a two-hour-old signed request must be refused (replay)"
+    );
+
+    // (b) Body swapped behind a signature that did not cover the digest.
+    //
+    // The first draft of this case left the original's digest in the header, so it
+    // was refused by the digest *precheck* and never exercised the rule it exists
+    // for — the mutation gate said SURVIVED and was right. An attacker who rewrites
+    // the body recomputes the header digest; that is the whole attack, so the test
+    // must do it too. The only thing left to reject this is the signed-set floor.
+    let swapped = serde_json::to_vec(&json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": format!("{}/activities/follow/{}", signer_url, unique("evil")),
+        "type": "Delete",
+        "actor": signer_url,
+        "object": target_url,
+    }))
+    .unwrap();
+    let mut minimal = signed_headers(
+        "POST",
+        "/inbox",
+        &host_header(),
+        &date_offset(0),
+        &body,
+        &["(request-target)", "host", "date"],
+        &private_pem,
+        &key_id,
+    );
+    minimal.insert("digest".into(), digest_of(&swapped));
+    assert_eq!(
+        post(minimal, swapped).await,
+        400,
+        "a signature that does not cover the digest does not cover the body, \
+         even when the digest header matches the body it was swapped for"
+    );
+
+    // (c) The signature omits the request target entirely.
+    let no_target = signed_headers(
+        "POST",
+        "/inbox",
+        &host_header(),
+        &date_offset(0),
+        &body,
+        &["host", "date", "digest", "content-type"],
+        &private_pem,
+        &key_id,
+    );
+    assert_eq!(
+        post(no_target, body.clone()).await,
+        400,
+        "the signed set must include (request-target)"
+    );
+
+    // (d) A valid signature, at a path the sender did not sign. This is the
+    // personal-inbox route, which hardcoded `/inbox` made unreachable.
+    let signed_for_personal = signed_headers(
+        "POST",
+        &format!("/u/{}/inbox", target),
+        &host_header(),
+        &date_offset(0),
+        &body,
+        &["(request-target)", "host", "date", "digest", "content-type"],
+        &private_pem,
+        &key_id,
+    );
+    let status = client
+        .post(&format!("{}/u/{}/inbox", base_url(), target))
+        .header("content-type", "application/activity+json")
+        .header("host", host_header())
+        .header("date", signed_for_personal["date"].clone())
+        .header("digest", signed_for_personal["digest"].clone())
+        .header("signature", signed_for_personal["signature"].clone())
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert!(
+        (200..300).contains(&status),
+        "a request signed for the personal inbox must verify against THAT path; got {}",
+        status
+    );
+    // 202 is this inbox's "accepted for processing" (the shared inbox answers 200
+    // when it ignores a known activity), so the assertion is 2xx — pinning an
+    // exact code here would have been pinning a detail I had not measured.
+}
+
+// ---------------------------------------------------------------------------
+// A signer of this file's own.
+// ---------------------------------------------------------------------------
+
+fn generate_keypair() -> (String, String) {
+    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+    let pkey = openssl::pkey::PKey::from_rsa(rsa).unwrap();
+    (
+        String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+        String::from_utf8(pkey.public_key_to_pem().unwrap()).unwrap(),
+    )
+}
+
+fn digest_of(body: &[u8]) -> String {
+    use openssl::hash::{hash, MessageDigest};
+    format!(
+        "SHA-256={}",
+        base64::encode(hash(MessageDigest::sha256(), body).unwrap())
+    )
+}
+
+fn date_offset(secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(secs))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+fn host_header() -> String {
+    base_url()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_string()
+}
+
+/// Sign a request the way a remote instance would: RSA-SHA256 over the header
+/// list, PKCS#1 v1.5, `SHA-256=` digest over the raw body.
+#[allow(clippy::too_many_arguments)]
+fn signed_headers(
+    method: &str,
+    path: &str,
+    host: &str,
+    date: &str,
+    body: &[u8],
+    header_names: &[&str],
+    private_pem: &str,
+    key_id: &str,
+) -> std::collections::HashMap<String, String> {
+    use openssl::hash::{hash, MessageDigest};
+    use openssl::sign::Signer;
+
+    let digest = format!(
+        "SHA-256={}",
+        base64::encode(hash(MessageDigest::sha256(), body).unwrap())
+    );
+    let mut all: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    all.insert("host".into(), host.to_string());
+    all.insert("date".into(), date.to_string());
+    all.insert("digest".into(), digest);
+    all.insert("content-type".into(), "application/activity+json".into());
+
+    let mut lines: Vec<String> = Vec::new();
+    for name in header_names {
+        let value = match *name {
+            "(request-target)" => format!("{} {}", method.to_lowercase(), path),
+            other => all.get(other).cloned().unwrap_or_default(),
+        };
+        lines.push(format!("{}: {}", name.to_lowercase(), value));
+    }
+    let cleartext = lines.join("\n");
+
+    let key = openssl::pkey::PKey::private_key_from_pem(private_pem.as_bytes()).unwrap();
+    let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+    signer.set_rsa_padding(openssl::rsa::Padding::PKCS1).unwrap();
+    signer.update(cleartext.as_bytes()).unwrap();
+    let signature = base64::encode(signer.sign_to_vec().unwrap());
+
+    let list = header_names
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    all.insert(
+        "signature".into(),
+        format!(
+            "keyId=\"{}\",headers=\"{}\",signature=\"{}\",algorithm=\"rsa-sha256\"",
+            key_id, list, signature
+        ),
+    );
+    all
+}
+
+/// The test database. These tests verify what the server *did*, so they read the
+/// rows it wrote rather than trusting the response alone.
+async fn pool() -> sqlx::PgPool {
+    let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must point at the test database");
+    sqlx::PgPool::connect(&db_url)
+        .await
+        .expect("connect to the test database")
 }

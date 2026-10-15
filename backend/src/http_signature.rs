@@ -181,24 +181,85 @@ pub fn verify_request(
     public_key_pem: &str,
     body: &[u8],
 ) -> Result<(), AppError> {
-    // 1. Precheck: digest must be present and match the body
-    let expected_digest = calculate_digest(body);
-    let header_digest = headers
-        .get("digest")
-        .ok_or_else(|| AppError::BadRequest("No digest header present".into()))?;
-    if header_digest != &expected_digest {
-        return Err(AppError::BadRequest("Digest is incorrect".into()));
+    // 1. The digest binds the body, so it is required exactly when there is a
+    //    body. It used to be required unconditionally, which refused every
+    //    signed GET — and a signed GET is how authorized-fetch works, so the
+    //    port could not authenticate the requests it most needs to.
+    if !body.is_empty() {
+        let expected_digest = calculate_digest(body);
+        let header_digest = headers
+            .get("digest")
+            .ok_or_else(|| AppError::BadRequest("No digest header present".into()))?;
+        if header_digest != &expected_digest {
+            return Err(AppError::BadRequest("Digest is incorrect".into()));
+        }
     }
 
     // 2. Parse the signature
     let details = parse_signature(signature_header)?;
 
-    // 3. Reject unknown algorithms (hs2019 is accepted per draft-cavage-12)
+    // 3. Reject unknown algorithms (hs2019 is accepted per draft-cavage-12, and
+    //    means "the algorithm the key implies" — RSA-SHA256 here)
     if details.algorithm != "rsa-sha256" && details.algorithm != "hs2019" {
         return Err(AppError::BadRequest("Unknown signature algorithm".into()));
     }
 
-    // 4. Build the signed string from the listed headers
+    // 4. The signed set must be enough to mean something. The `headers`
+    //    parameter is chosen by the sender, so without a floor a signature that
+    //    covers nothing but `date` verifies happily — and then an on-path
+    //    attacker can replace the body (recomputing the digest the sender did
+    //    not sign) or replay the signature at another endpoint.
+    //
+    //    This is a deliberate divergence from pyfedi, which reads the sender's
+    //    list the same way and enforces nothing: every real implementation
+    //    (Mastodon, Takahe, Misskey, Lemmy) signs `(request-target)`, and with a
+    //    body every one of them signs `digest`, so the floor costs no interop.
+    let signed_names: Vec<String> = details.headers.iter().map(|h| h.to_lowercase()).collect();
+    if !signed_names.iter().any(|h| h == "(request-target)") {
+        return Err(AppError::BadRequest(
+            "The signature does not cover (request-target)".into(),
+        ));
+    }
+    if !body.is_empty() && !signed_names.iter().any(|h| h == "digest") {
+        return Err(AppError::BadRequest(
+            "The signature does not cover the digest, so it does not cover the body".into(),
+        ));
+    }
+
+    // 5. A correctly-signed old request is still a valid request, forever, to a
+    //    verifier that never looks at the clock — because the signature is over
+    //    the old Date too. Upstream refuses a Date more than an hour away
+    //    ("Date is too far away", app/activitypub/signature.py:392) and so must
+    //    this; `(expires)`, when the sender gives one, is the sender's own
+    //    deadline and is honoured.
+    let date = headers
+        .get("date")
+        .ok_or_else(|| AppError::BadRequest("No date header present".into()))?;
+    let skew = parse_http_date_utc(date)
+        .map(|d| (chrono::Utc::now() - d).num_seconds())
+        .ok_or_else(|| AppError::BadRequest("Date header is not a valid HTTP date".into()))?;
+    if skew.abs() > SIGNATURE_MAX_DATE_SKEW_SECS {
+        return Err(AppError::BadRequest(format!(
+            "Date is too far from now ({}s, limit {}s)",
+            skew, SIGNATURE_MAX_DATE_SKEW_SECS
+        )));
+    }
+    if signed_names.iter().any(|h| h == "(expires)") {
+        // draft-cavage-12 §2.1.3: `(created)` and `(expires)` are **integer unix
+        // seconds**, carried as parameters of the Signature header — not an HTTP
+        // date, and not a header line of their own. (A header literally named
+        // `(expires)` could not exist on the wire: `(` is not a token character.)
+        let expires = signature_part(signature_header, "expires");
+        let expires_at: i64 = expires
+            .trim()
+            .parse()
+            .map_err(|_| AppError::BadRequest("(expires) is not a unix timestamp".into()))?;
+        if chrono::Utc::now().timestamp() > expires_at {
+            return Err(AppError::BadRequest("The request has expired".into()));
+        }
+    }
+
+    // 6. Build the signed string from the listed headers
     let mut signed: Vec<(String, String)> = Vec::new();
     for name in &details.headers {
         let value = match name.as_str() {
@@ -221,7 +282,7 @@ pub fn verify_request(
         cleartext, details.algorithm, details.headers
     );
 
-    // 5. Verify RSA-SHA256 PKCS1v15
+    // 7. Verify RSA-SHA256 PKCS1v15
     let public_key = load_public_key(public_key_pem)?;
     let mut verifier = Verifier::new(MessageDigest::sha256(), &public_key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Verifier init failed: {}", e)))?;
@@ -239,6 +300,30 @@ pub fn verify_request(
     } else {
         Err(AppError::BadRequest("Signature mismatch".into()))
     }
+}
+
+/// How far a request's `Date` may be from now. Upstream's `precheck` uses one
+/// hour (`app/activitypub/signature.py:392`); a request outside the window is
+/// refused whether it is old (replay) or from the future (a sender whose clock
+/// is wrong, or a forged Date).
+pub const SIGNATURE_MAX_DATE_SKEW_SECS: i64 = 3600;
+
+/// Parse an IMF-fixdate (`Fri, 14 Aug 2026 12:00:00 GMT`) as UTC.
+fn parse_http_date_utc(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let v = value.trim();
+    // The form every fediverse implementation sends (`formatdate(usegmt=True)`).
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(v, "%a, %d %b %Y %H:%M:%S GMT") {
+        return Some(chrono::DateTime::from_naive_utc_and_offset(
+            naive,
+            chrono::Utc,
+        ));
+    }
+    // A numeric zone ("Fri, 14 Aug 2026 12:00:00 +0000") — RFC 2822 is what
+    // Python's `parsedate_to_datetime` (upstream's parser) accepts beyond IMF-fixdate.
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(v) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    None
 }
 
 /// Sign a request (outbound) and return the headers to attach.
@@ -411,4 +496,271 @@ mod tests {
         );
         assert_eq!(signature_part(sig, "algorithm"), "rsa-sha256");
     }
+    // ---------------------------------------------------------------------
+    // A verifier cannot assume the sender used OUR signer. These helpers sign
+    // like a hostile-but-well-formed sender: an explicit `Date`, an explicit
+    // header list, and whatever the test wants covered.
+    // ---------------------------------------------------------------------
+
+    fn date_offset(secs: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::seconds(secs))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string()
+    }
+
+    struct SignedRequest {
+        signature_header: String,
+        headers: HashMap<String, String>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_with(
+        method: &str,
+        path: &str,
+        host: &str,
+        date: &str,
+        body: Option<&[u8]>,
+        header_names: &[&str],
+        private_key_pem: &str,
+        key_id: &str,
+        expires: Option<&str>,
+    ) -> SignedRequest {
+        let mut headers: HashMap<String, String> = HashMap::new();
+        headers.insert("host".into(), host.to_string());
+        headers.insert("date".into(), date.to_string());
+        if let Some(b) = body {
+            headers.insert("digest".into(), calculate_digest(b));
+            headers.insert("content-type".into(), "application/activity+json".into());
+        }
+        if let Some(e) = expires {
+            // A draft-cavage sender puts these on the wire as ordinary headers and
+            // lists their names in `headers=` — the parser only learns they are
+            // pseudo-headers from the list.
+            headers.insert("(expires)".into(), e.to_string());
+        }
+        let mut signed: Vec<(String, String)> = Vec::new();
+        for name in header_names {
+            let value = match *name {
+                "(request-target)" => format!("{} {}", method.to_lowercase(), path),
+                "(created)" => date.to_string(),
+                "(expires)" => expires.unwrap_or_default().to_string(),
+                other => headers.get(other).cloned().unwrap_or_default(),
+            };
+            signed.push(((*name).to_string(), value));
+        }
+        let cleartext = signing_string(&signed);
+        let key = load_private_key(private_key_pem).unwrap();
+        let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+        signer.set_rsa_padding(Padding::PKCS1).unwrap();
+        signer.update(cleartext.as_bytes()).unwrap();
+        let signature = signer.sign_to_vec().unwrap();
+        let list = header_names
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut signature_header = format!(
+            "keyId=\"{}\",headers=\"{}\",signature=\"{}\",algorithm=\"rsa-sha256\"",
+            key_id,
+            list,
+            b64_encode(&signature)
+        );
+        if let Some(e) = expires {
+            signature_header.push_str(&format!(",expires=\"{}\"", e));
+        }
+        SignedRequest {
+            signature_header,
+            headers,
+        }
+    }
+
+    const TEST_KEY_ID: &str = "https://example.com/u/alice#main-key";
+
+    // --------------------------- the positive control ---------------------------
+    // Without this, every rejection below could be "it rejects everything".
+
+    #[test]
+    fn test_a_fresh_fully_signed_request_is_accepted() {
+        let (private_key, public_key) = generate_keypair().unwrap();
+        let body = br#"{"type":"Follow"}"#;
+        let req = sign_with(
+            "POST",
+            "/inbox",
+            "example.com",
+            &date_offset(0),
+            Some(body),
+            &["(request-target)", "host", "date", "digest", "content-type"],
+            &private_key,
+            TEST_KEY_ID,
+            None,
+        );
+        let result = verify_request(
+            "POST",
+            "/inbox",
+            &req.headers,
+            &req.signature_header,
+            &public_key,
+            body,
+        );
+        assert!(result.is_ok(), "a fresh, fully signed request must verify: {:?}", result);
+    }
+
+    #[test]
+    fn test_a_signed_get_with_no_body_needs_no_digest() {
+        let (private_key, public_key) = generate_keypair().unwrap();
+        let req = sign_with(
+            "GET",
+            "/u/alice",
+            "example.com",
+            &date_offset(0),
+            None,
+            &["(request-target)", "host", "date"],
+            &private_key,
+            TEST_KEY_ID,
+            None,
+        );
+        let result = verify_request(
+            "GET",
+            "/u/alice",
+            &req.headers,
+            &req.signature_header,
+            &public_key,
+            b"",
+        );
+        assert!(result.is_ok(), "a bodyless GET must verify without a digest: {:?}", result);
+    }
+
+    // --------------------------- the holes ---------------------------
+
+    /// Upstream's `precheck` rejects a `Date` more than an hour from now
+    /// ("Date is too far away", `app/activitypub/signature.py:392`). Without it a
+    /// captured request is valid forever: the signature is over the old date, so
+    /// nothing about it is stale to a verifier that never looks.
+    #[test]
+    fn test_a_replayed_old_request_is_rejected() {
+        let (private_key, public_key) = generate_keypair().unwrap();
+        let body = br#"{"type":"Follow"}"#;
+        let req = sign_with(
+            "POST",
+            "/inbox",
+            "example.com",
+            &date_offset(-7200), // two hours old, correctly signed
+            Some(body),
+            &["(request-target)", "host", "date", "digest", "content-type"],
+            &private_key,
+            TEST_KEY_ID,
+            None,
+        );
+        let result = verify_request(
+            "POST",
+            "/inbox",
+            &req.headers,
+            &req.signature_header,
+            &public_key,
+            body,
+        );
+        assert!(
+            result.is_err(),
+            "a two-hour-old request must be refused; the signature over an old Date \
+             is not evidence that the request is current"
+        );
+    }
+
+    /// The signature must cover the request target. Otherwise it is a signature
+    /// over a payload, usable at any endpoint.
+    #[test]
+    fn test_a_signature_that_omits_the_request_target_is_rejected() {
+        let (private_key, public_key) = generate_keypair().unwrap();
+        let body = br#"{"type":"Follow"}"#;
+        let req = sign_with(
+            "POST",
+            "/inbox",
+            "example.com",
+            &date_offset(0),
+            Some(body),
+            &["host", "date", "digest", "content-type"],
+            &private_key,
+            TEST_KEY_ID,
+            None,
+        );
+        let result = verify_request(
+            "POST",
+            "/inbox",
+            &req.headers,
+            &req.signature_header,
+            &public_key,
+            body,
+        );
+        assert!(result.is_err(), "the signed set must include (request-target)");
+    }
+
+    /// The digest is what binds the body; a signature that does not cover the
+    /// digest lets an on-path attacker swap the body and recompute the digest.
+    #[test]
+    fn test_a_body_swap_behind_a_minimal_signature_is_rejected() {
+        let (private_key, public_key) = generate_keypair().unwrap();
+        let original = br#"{"type":"Follow"}"#;
+        // Signed over just the target, host and date — everything a sender needs
+        // to make the request *look* signed.
+        let req = sign_with(
+            "POST",
+            "/inbox",
+            "example.com",
+            &date_offset(0),
+            Some(original),
+            &["(request-target)", "host", "date"],
+            &private_key,
+            TEST_KEY_ID,
+            None,
+        );
+        // The attacker keeps the signature and sends a different body, with the
+        // digest header recomputed to match — which the plain digest precheck
+        // accepts.
+        let swapped = br#"{"type":"Delete","object":"https://example.com/u/bob"}"#;
+        let mut headers = req.headers.clone();
+        headers.insert("digest".into(), calculate_digest(swapped));
+        let result = verify_request(
+            "POST",
+            "/inbox",
+            &headers,
+            &req.signature_header,
+            &public_key,
+            swapped,
+        );
+        assert!(
+            result.is_err(),
+            "with a body present the signature must cover `digest`, or the body is \
+             bound to nothing"
+        );
+    }
+
+    /// `(expires)` is in the draft and upstream reads it; honouring it is the
+    /// sender's way to say "this is dead after now".
+    #[test]
+    fn test_a_request_past_its_own_expiry_is_rejected() {
+        let (private_key, public_key) = generate_keypair().unwrap();
+        let body = br#"{"type":"Follow"}"#;
+        let req = sign_with(
+            "POST",
+            "/inbox",
+            "example.com",
+            &date_offset(0),
+            Some(body),
+            &["(request-target)", "host", "date", "(expires)", "digest", "content-type"],
+            &private_key,
+            TEST_KEY_ID,
+            // unix seconds, expired a minute ago (draft-cavage-12 §2.1.3)
+            Some(&(chrono::Utc::now().timestamp() - 60).to_string()),
+        );
+        let result = verify_request(
+            "POST",
+            "/inbox",
+            &req.headers,
+            &req.signature_header,
+            &public_key,
+            body,
+        );
+        assert!(result.is_err(), "a request that has expired must be refused");
+    }
 }
+

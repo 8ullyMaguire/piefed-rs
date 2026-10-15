@@ -2999,6 +2999,7 @@ async fn handle_announce(
 /// POST /inbox — main inbox with HTTP-signature verification and dispatch.
 pub async fn inbox(
     State(pool): State<PgPool>,
+    parts: axum::http::request::Parts,
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
@@ -3152,12 +3153,18 @@ pub async fn inbox(
         }
     }
 
-    // We don't have the raw path in axum easily here; parse from the
-    // (request-target) convention used by senders — they sign the path of
-    // the URL they POST to. Use the canonical /inbox path (the inbox is a
-    // shared inbox so senders sign POST /inbox).
-    let path = "/inbox".to_string();
-    let method = "post";
+    // Verify the request that actually arrived. This used to hardcode
+    // `POST /inbox`, which is wrong for two of this handler's three routes
+    // (`/u/{username}/inbox` and `/c/{name}/inbox`): a POST to a personal inbox,
+    // signed over the path it was sent to — as every sender does — was verified
+    // against a different target and refused, so personal-inbox delivery could
+    // not work at all. It is worse in the other direction: the verifier checked
+    // a string the sender never chose, so a signature made for any path was
+    // accepted here.
+    // `parts.uri` is the request as it arrived — the same string the sender put
+    // in `(request-target)` — rather than the route pattern or a stripped path.
+    let path = parts.uri.path().to_string();
+    let method = "post"; // the three inbox routes are POST-only
 
     if let Err(e) = http_signature::verify_request(
         method,

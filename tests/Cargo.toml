@@ -9,6 +9,11 @@ reqwest = { version = "0.12", features = ["json", "multipart"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "macros"] }
+# The interop test signs with its own implementation on purpose: a verifier
+# proved only against the same code that produced the signature is not interop.
+openssl = "0.10"
+chrono = "0.4"
+base64 = "0.13"
 
 [[test]]
 name = "integration_tests"
