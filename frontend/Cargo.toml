@@ -22,7 +22,7 @@ serde_json = "1"
 gloo-net = { version = "0.6", features = ["http", "json"] }
 js-sys = "0.3"
 # `local_storage()` is behind a web-sys feature; leptos enables Window only.
-web-sys = { version = "0.3", features = ["Window", "Storage"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "Storage"] }
 
 [features]
 default = ["csr"]
