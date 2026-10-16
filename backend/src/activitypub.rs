@@ -2760,7 +2760,7 @@ async fn handle_follow(
     Ok(())
 }
 
-/// Handle Undo (Follow → remove membership; Like → remove vote).
+/// Handle Undo (Follow → remove membership; Like → remove vote; Lock → reopen what was closed).
 async fn handle_undo(
     pool: &PgPool,
     activity: &Value,
@@ -2811,6 +2811,8 @@ async fn handle_undo(
                 _ => {}
             }
         }
+    } else if inner_type == "Lock" {
+        handle_undo_lock(pool, activity, inner.unwrap_or(&Value::Null), remote_actor).await?;
     } else if matches!(inner_type, "Like" | "Dislike" | "EmojiReact") {
         // The vote row is only half of a vote: `score`, `up_votes`, `down_votes` and (for a
         // post) the ranking are derived from the rows, and every one of them is read by the
@@ -3175,24 +3177,110 @@ async fn handle_flag(
     Ok(())
 }
 
-/// Handle a Lock activity: a moderator of the community closes a post's comments, or a reply
-/// and everything beneath it.
+/// The post or reply a `Lock`/`Undo(Lock)` names, with what the permission check and the log need.
+struct LockTarget {
+    is_post: bool,
+    id: i64,
+    community_id: i64,
+    author_id: i64,
+}
+
+/// Resolve a lockable target from the id the activity carries.
 ///
-/// Upstream's arm is `app/activitypub/routes.py:1334`: resolve the object, require the sender to
-/// be a moderator of the object's community (or an instance admin — which this port cannot
-/// express, having no instance-role table), set `comments_enabled = false` for a post or
-/// `replies_enabled = false` for a reply **and its whole subtree** (`path @> ARRAY[parent_id]`),
-/// and record it in the moderators' log. All three parts are here, and the permission test is
-/// the crate's one moderator check (`community::is_community_mod`), so a peer is held to no
-/// weaker standard than a local account.
+/// One resolver for both directions: upstream decides by looking for `/post/` or `/comment/` in
+/// the id and falling back to trying a post and then a reply (`app/activitypub/routes.py:1740`),
+/// which is what `local_id_from` does here — so a peer's `Lock` and the same peer's `Undo(Lock)`
+/// cannot disagree about *what* they aimed at. (Upstream's own `/post/ in core_activity['object']`
+/// test is a key-membership check on a dict and never matches; its fallback covers it.)
+async fn resolve_lock_target(pool: &PgPool, ap_id: &str) -> AppResult<Option<LockTarget>> {
+    if ap_id.contains("/post/") {
+        let row: Option<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT id, community_id, user_id FROM post WHERE ap_id = $1 OR id = $2",
+        )
+        .bind(ap_id)
+        .bind(local_id_from(ap_id, "/post/"))
+        .fetch_optional(pool)
+        .await?;
+        return Ok(row.map(|(id, community_id, author_id)| LockTarget {
+            is_post: true,
+            id,
+            community_id,
+            author_id,
+        }));
+    }
+    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT pr.id, p.community_id, pr.user_id FROM post_reply pr JOIN post p ON p.id = pr.post_id \
+         WHERE pr.ap_id = $1 OR pr.id = $2",
+    )
+    .bind(ap_id)
+    .bind(local_id_from(ap_id, "/comment/"))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id, community_id, author_id)| LockTarget {
+        is_post: false,
+        id,
+        community_id,
+        author_id,
+    }))
+}
+
+/// Close or open a target's replies and record it in the moderators' log.
 ///
-/// Two named differences from upstream: this reads the reason from `summary` and stores it in
-/// the log, where upstream passes it through `shorten_string`; and upstream's reply branch
-/// records the *post's* author as the target (which the moderator did not act on), whereas this
-/// records the reply's author.
-///
-/// An unpermitted Lock is ignored and logged rather than refused: the sender is a stranger and
-/// the activity is theirs — upstream's shape too (`APLOG_FAILURE`, 'Does not have permission').
+/// The effect is one function because the two inbox directions are one rule with a sign: a `Lock`
+/// and an `Undo(Lock)` differ only in the state they set and the two log kinds the moderators'
+/// log already uses for the local doors (`lock_post`/`unlock_post`,
+/// `lock_post_reply`/`unlock_post_reply`). `crate::post::lock_reply_subtree` carries the
+/// whole-branch rule for both, so "locked" means the same thing whichever door it came through.
+async fn set_lock_state(
+    pool: &PgPool,
+    target: &LockTarget,
+    locked: bool,
+    actor_id: i64,
+    reason: Option<&str>,
+) -> AppResult<()> {
+    if target.is_post {
+        sqlx::query("UPDATE post SET comments_enabled = $1 WHERE id = $2")
+            .bind(!locked)
+            .bind(target.id)
+            .execute(pool)
+            .await?;
+    } else {
+        crate::post::lock_reply_subtree(pool, target.id, !locked).await?;
+    }
+
+    crate::modlog::add_modlog_entry(
+        pool,
+        match (target.is_post, locked) {
+            (true, true) => "lock_post",
+            (true, false) => "unlock_post",
+            (false, true) => "lock_post_reply",
+            (false, false) => "unlock_post_reply",
+        },
+        if target.is_post { Some(target.id) } else { None },
+        if target.is_post { None } else { Some(target.id) },
+        Some(target.community_id),
+        Some(actor_id),
+        Some(target.author_id),
+        reason,
+        true,
+    )
+    .await
+    .map_err(AppError::Database)?;
+    Ok(())
+}
+
+/// The `summary` a Lock or its Undo carries: upstream reads it from the outer activity it is
+/// handling and passes it to the log, and this reads the outer one first and the wrapped one
+/// second (a superset: a peer that put the reason on the `Lock` alone still gets it recorded).
+fn activity_reason<'a>(activity: &'a Value, inner: Option<&'a Value>) -> Option<String> {
+    [Some(activity), inner]
+        .into_iter()
+        .flatten()
+        .find_map(|value| value.get("summary").and_then(|v| v.as_str()))
+        .map(|s| s.trim().chars().take(255).collect::<String>())
+        .filter(|s| !s.is_empty())
+}
+
 async fn handle_lock(
     pool: &PgPool,
     activity: &Value,
@@ -3204,39 +3292,15 @@ async fn handle_lock(
         .unwrap_or("")
         .to_string();
     let ap_id = object_ap_id(activity);
-    let reason: Option<String> = activity
-        .get("summary")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().chars().take(255).collect::<String>())
-        .filter(|s| !s.is_empty());
+    let reason = activity_reason(activity, None);
 
-    let is_post = ap_id.contains("/post/");
-    let community_id: Option<i64> = if is_post {
-        sqlx::query_scalar("SELECT community_id FROM post WHERE ap_id = $1 OR id = $2")
-            .bind(&ap_id)
-            .bind(local_id_from(&ap_id, "/post/"))
-            .fetch_optional(pool)
-            .await?
-            .flatten()
-    } else {
-        sqlx::query_scalar(
-            "SELECT p.community_id FROM post_reply pr JOIN post p ON p.id = pr.post_id \
-             WHERE pr.ap_id = $1 OR pr.id = $2",
-        )
-        .bind(&ap_id)
-        .bind(local_id_from(&ap_id, "/comment/"))
-        .fetch_optional(pool)
-        .await?
-        .flatten()
-    };
-
-    let Some(community_id) = community_id else {
+    let Some(target) = resolve_lock_target(pool, &ap_id).await? else {
         log_activity(pool, &activity_id, "Lock", remote_actor.instance_id, false,
                      Some(activity), "ignored").await?;
         return Ok(());
     };
 
-    let permitted = crate::community::is_community_mod(pool, remote_actor.id, community_id)
+    let permitted = crate::community::is_community_mod(pool, remote_actor.id, target.community_id)
         .await
         .unwrap_or(false);
     if !permitted {
@@ -3246,61 +3310,59 @@ async fn handle_lock(
         return Ok(());
     }
 
-    let local = if is_post {
-        local_id_from(&ap_id, "/post/")
-    } else {
-        local_id_from(&ap_id, "/comment/")
-    };
-    let target = if is_post {
-        sqlx::query_as::<_, (i64, i64)>(
-            "SELECT id, user_id FROM post WHERE ap_id = $1 OR id = $2",
-        )
-        .bind(&ap_id)
-        .bind(local)
-        .fetch_optional(pool)
-        .await?
-    } else {
-        sqlx::query_as::<_, (i64, i64)>(
-            "SELECT pr.id, pr.user_id FROM post_reply pr JOIN post p ON p.id = pr.post_id \
-             WHERE pr.ap_id = $1 OR pr.id = $2",
-        )
-        .bind(&ap_id)
-        .bind(local)
-        .fetch_optional(pool)
-        .await?
-    };
-
-    let Some((id, author_id)) = target else {
-        log_activity(pool, &activity_id, "Lock", remote_actor.instance_id, false,
-                     Some(activity), "ignored").await?;
-        return Ok(());
-    };
-
-    if is_post {
-        sqlx::query("UPDATE post SET comments_enabled = FALSE WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await?;
-    } else {
-        crate::post::lock_reply_subtree(pool, id, false).await?;
-    }
-
-    crate::modlog::add_modlog_entry(
-        pool,
-        if is_post { "lock_post" } else { "lock_post_reply" },
-        if is_post { Some(id) } else { None },
-        if is_post { None } else { Some(id) },
-        Some(community_id),
-        Some(remote_actor.id),
-        Some(author_id),
-        reason.as_deref(),
-        true,
-    )
-    .await
-    .map_err(AppError::Database)?;
+    set_lock_state(pool, &target, true, remote_actor.id, reason.as_deref()).await?;
 
     log_activity(pool, &activity_id, "Lock", remote_actor.instance_id, false,
                  Some(activity), "processed").await?;
+    Ok(())
+}
+
+/// Handle `Undo` of a `Lock`: a moderator reopens what they closed.
+///
+/// ActivityPub has no `Unlock` activity — upstream reaches this through the outer `Undo`
+/// (`app/activitypub/routes.py:1736-1780`) — so a peer that lifts a lock sends `Undo{Lock{object}}`
+/// and this instance has to understand it. Nothing here did: the *state the network agreed on* and
+/// the state this instance served could not be made to agree again, and a post closed by a peer's
+/// moderator stayed closed here for good. The same resolver and the same effect as `handle_lock`,
+/// with the sign flipped, so the two directions cannot drift; upstream's permission rule and this
+/// port's single moderator check (`community::is_community_mod`) apply to both.
+///
+/// An unpermitted unlock is ignored and logged, exactly as an unpermitted Lock is — the sender is
+/// a stranger and the activity is theirs.
+async fn handle_undo_lock(
+    pool: &PgPool,
+    undo: &Value,
+    inner: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let activity_id = undo
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ap_id = object_ap_id(inner);
+    let reason = activity_reason(undo, Some(inner));
+
+    let Some(target) = resolve_lock_target(pool, &ap_id).await? else {
+        log_activity(pool, &activity_id, "Undo", remote_actor.instance_id, false,
+                     Some(undo), "ignored").await?;
+        return Ok(());
+    };
+
+    let permitted = crate::community::is_community_mod(pool, remote_actor.id, target.community_id)
+        .await
+        .unwrap_or(false);
+    if !permitted {
+        tracing::debug!(ap_id = %ap_id, "inbound Undo(Lock) ignored: sender is not a moderator here");
+        log_activity(pool, &activity_id, "Undo", remote_actor.instance_id, false,
+                     Some(undo), "ignored").await?;
+        return Ok(());
+    }
+
+    set_lock_state(pool, &target, false, remote_actor.id, reason.as_deref()).await?;
+
+    log_activity(pool, &activity_id, "Undo", remote_actor.instance_id, false,
+                 Some(undo), "processed").await?;
     Ok(())
 }
 

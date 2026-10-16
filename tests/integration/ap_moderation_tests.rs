@@ -35,6 +35,10 @@
 //! | test_a_remote_lock_without_the_role_changes_nothing | a stranger's Lock closes nothing and records nothing | how the peer came to send it |
 //! | test_the_local_lock_records_itself_too | the local endpoint writes the same modlog entry and the API serves it | any UI for it |
 //! | test_a_remote_lock_on_a_post_closes_its_comments | a post Lock sets `comments_enabled` and logs `lock_post` | that the queue is closed for replies to replies |
+//! | test_a_remote_undo_lock_reopens_the_whole_branch_and_is_logged | an `Undo{Lock}` reopens the reply AND its child, and logs `unlock_post_reply` with `via_ap` | that a peer's UI shows it reopened |
+//! | test_a_remote_undo_lock_reopens_a_post | the same for a post's `comments_enabled` | anything about a lock this instance itself applied |
+//! | test_a_stranger_cannot_unlock | a sender without the role reopens nothing and logs nothing | how the peer came to send it |
+//! | test_an_undo_lock_for_an_unknown_target_is_ignored | an id this instance never had is accepted and changes nothing | interop with a peer that names it differently |
 
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -877,4 +881,246 @@ async fn test_a_local_report_reaches_the_queue() {
         rows.iter().any(|r| r["suspect_post_id"].as_i64() == Some(post_id)),
         "the queue does not list a report made here: {body}"
     );
+}
+
+
+// ---------------------------------------------------------------------------
+// Unlock: the same rule with the sign flipped, arriving as `Undo{Lock}`
+//
+// ActivityPub has no `Unlock` activity. A peer reopens what it closed by sending the outer
+// `Undo` wrapping the original `Lock` (upstream: `app/activitypub/routes.py:1736`). Until this
+// was handled, that activity was dropped: the state the network agreed on and the state this
+// instance served could not be made to agree again, so a post closed by a peer's moderator
+// stayed closed here for good.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_a_remote_undo_lock_reopens_the_whole_branch_and_is_logged() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "unlockowner").await;
+    let community_id = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let parent = create_reply(&client, &token, post_id, None).await;
+    let child = create_reply(&client, &token, post_id, Some(parent)).await;
+    let base = self_base(&client, &username).await;
+    let remote = register_remote(&db, "remoteunlocker").await;
+    grant_mod(&db, remote.user_id, community_id).await;
+
+    // Close it first, through the wire, so the reopen is of something a peer really locked.
+    let status = deliver(
+        &client,
+        &remote,
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{}/activities/lock/unlock-1", remote.url),
+            "type": "Lock",
+            "actor": remote.url,
+            "object": comment_url(&base, parent),
+            "summary": "cool it"
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "the inbox refused the Lock: {status}");
+    assert!(!replies_enabled(&db, child).await, "fixture: the branch is closed");
+
+    let status = deliver(
+        &client,
+        &remote,
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{}/activities/undo-lock/unlock-1", remote.url),
+            "type": "Undo",
+            "actor": remote.url,
+            "object": {
+                "id": format!("{}/activities/lock/unlock-1", remote.url),
+                "type": "Lock",
+                "actor": remote.url,
+                "object": comment_url(&base, parent),
+                "summary": "cool it"
+            },
+            "summary": "ok now"
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "the inbox refused the Undo(Lock): {status}");
+
+    assert!(
+        replies_enabled(&db, parent).await,
+        "the reply is still closed after the remote moderator reopened it"
+    );
+    assert!(
+        replies_enabled(&db, child).await,
+        "the child of a reopened reply is still closed — the subtree is the rule in both directions"
+    );
+
+    let rows = modlog_rows(&db, parent).await;
+    let entry = rows
+        .iter()
+        .find(|(action, _, _)| action == "unlock_post_reply")
+        .unwrap_or_else(|| panic!("no unlock_post_reply entry in the mod log: {rows:?}"));
+    assert!(entry.1, "an inbound unlock must be marked `via_ap`");
+    assert_eq!(entry.2, Some(remote.user_id), "the log names who did it");
+}
+
+#[tokio::test]
+async fn test_a_remote_undo_lock_reopens_a_post() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "unlockpost").await;
+    let community_id = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let base = self_base(&client, &username).await;
+    let remote = register_remote(&db, "remoteunlocker2").await;
+    grant_mod(&db, remote.user_id, community_id).await;
+
+    // The Lock this peer sends, and then the Undo that wraps that same Lock.
+    let lock = json!({
+        "id": format!("{}/activities/lock/unlock-2", remote.url),
+        "type": "Lock",
+        "actor": remote.url,
+        "object": post_url(&base, post_id),
+        "summary": "cool it"
+    });
+    let payloads = [
+        ("Lock", json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{}/activities/lock/unlock-2", remote.url),
+            "type": "Lock",
+            "actor": remote.url,
+            "object": post_url(&base, post_id),
+            "summary": "cool it"
+        })),
+        ("Undo", json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{}/activities/undo-lock/unlock-2", remote.url),
+            "type": "Undo",
+            "actor": remote.url,
+            "object": lock,
+            "summary": "ok now"
+        })),
+    ];
+
+    for (kind, payload) in payloads {
+        let status = deliver(&client, &remote, payload).await;
+        assert!(status.is_success(), "the inbox refused {kind}: {status}");
+        let enabled: bool = sqlx::query_scalar("SELECT comments_enabled FROM post WHERE id = $1")
+            .bind(post_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let expected = kind == "Undo";
+        assert_eq!(
+            enabled, expected,
+            "after {kind}: comments_enabled should be {expected}"
+        );
+    }
+
+    let actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM mod_log WHERE post_id = $1 ORDER BY id")
+            .bind(post_id)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert!(
+        actions.iter().any(|a| a == "lock_post") && actions.iter().any(|a| a == "unlock_post"),
+        "both directions must reach the moderators' log: {actions:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_stranger_cannot_unlock() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "unlockguard").await;
+    let community_id = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let parent = create_reply(&client, &token, post_id, None).await;
+    let base = self_base(&client, &username).await;
+    let moderator = register_remote(&db, "remoteunlocker3").await;
+    grant_mod(&db, moderator.user_id, community_id).await;
+    let stranger = register_remote(&db, "remotestranger").await;
+
+    deliver(
+        &client,
+        &moderator,
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{}/activities/lock/unlock-3", moderator.url),
+            "type": "Lock",
+            "actor": moderator.url,
+            "object": comment_url(&base, parent),
+            "summary": "cool it"
+        }),
+    )
+    .await;
+
+    let status = deliver(
+        &client,
+        &stranger,
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{}/activities/undo-lock/unlock-3", stranger.url),
+            "type": "Undo",
+            "actor": stranger.url,
+            "object": {
+                "id": format!("{}/activities/lock/unlock-3", moderator.url),
+                "type": "Lock",
+                "actor": moderator.url,
+                "object": comment_url(&base, parent)
+            }
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "the inbox refused the activity: {status}");
+
+    assert!(
+        !replies_enabled(&db, parent).await,
+        "a stranger reopened a reply they do not moderate"
+    );
+    let rows = modlog_rows(&db, parent).await;
+    assert!(
+        !rows.iter().any(|(action, _, _)| action == "unlock_post_reply"),
+        "a refused unlock was recorded as if it had happened: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_an_undo_lock_for_an_unknown_target_is_ignored() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "unlockghost").await;
+    let community_id = create_community(&client, &token).await;
+    let _ = create_post(&client, &token, community_id).await;
+    let base = self_base(&client, &username).await;
+    let remote = register_remote(&db, "remoteunlocker4").await;
+    grant_mod(&db, remote.user_id, community_id).await;
+
+    let status = deliver(
+        &client,
+        &remote,
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{}/activities/undo-lock/ghost", remote.url),
+            "type": "Undo",
+            "actor": remote.url,
+            "object": {
+                "id": format!("{}/activities/lock/ghost", remote.url),
+                "type": "Lock",
+                "actor": remote.url,
+                "object": comment_url(&base, 99999999)
+            }
+        }),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "an unlock naming an id this instance never had must not be an error: {status}"
+    );
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT action FROM mod_log WHERE post_reply_id = 99999999")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert!(rows.is_empty(), "a ghost unlock wrote a log entry: {rows:?}");
 }
