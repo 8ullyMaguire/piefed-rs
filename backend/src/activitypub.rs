@@ -4431,6 +4431,7 @@ mod tests {
             ap_create_id: None,
             ap_announce_id: None,
             tags: vec!["photography".into()],
+            user_id: Some(1), // the author's local id
         };
         let page = post_to_page(
             &post,
@@ -4481,6 +4482,7 @@ mod tests {
             ap_create_id: None,
             ap_announce_id: None,
             tags: vec![],
+            user_id: Some(1), // the author's local id
         };
         let activity = post_to_activity(
             &post,
@@ -4518,6 +4520,7 @@ mod tests {
             ap_id: Some("https://localhost/comment/5".into()),
             ap_create_id: None,
             ap_announce_id: None,
+            author_id: Some(1), // the author's local id
         };
         let note = reply_to_note(&reply, &[]);
         assert_eq!(note["type"], "Note");
@@ -4567,6 +4570,7 @@ mod tests {
             ap_id: Some("https://localhost/comment/5".into()),
             ap_create_id: None,
             ap_announce_id: None,
+            author_id: Some(1), // the author's local id
         };
         let carol = MentionRecipient {
             user_id: 3,
