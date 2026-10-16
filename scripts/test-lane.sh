@@ -90,6 +90,22 @@ TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then
   TARGETS=(t2_alpha_post_pm_tests t2_alpha_user_reply_tests)
 fi
+
+# A single argument carrying whitespace is a shell-splitting mistake, not a target name. `zsh` does
+# not word-split an unquoted `$LIST`, so a sweep invoked from a zsh shell as
+# `bash scripts/test-lane.sh $TARGETS` arrives here as ONE target named the whole list: the lane
+# then pays the build and the readiness wait, and reports every target as "no test result", which
+# reads as a diagnosis of the tests rather than of the invocation. Named at the door instead.
+for t in "${TARGETS[@]}"; do
+  case "$t" in
+    *[[:space:]]*)
+      echo "!! one of the targets contains whitespace: '${t:0:60}...'"
+      echo "!! that is a shell-splitting mistake, not a target name. From zsh, pass a list through"
+      echo "!! bash -c "bash scripts/test-lane.sh \$TARGETS" -- zsh does not word-split an unquoted var."
+      exit 2
+      ;;
+  esac
+done
 FAILED=0
 for t in "${TARGETS[@]}"; do
   echo "== $t =="
