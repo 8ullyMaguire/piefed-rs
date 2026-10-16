@@ -101,7 +101,8 @@ for t in "${TARGETS[@]}"; do
     *[[:space:]]*)
       echo "!! one of the targets contains whitespace: '${t:0:60}...'"
       echo "!! that is a shell-splitting mistake, not a target name. From zsh, pass a list through"
-      echo "!! bash -c "bash scripts/test-lane.sh \$TARGETS" -- zsh does not word-split an unquoted var."
+      echo '!! invoke it as  bash -c "bash scripts/test-lane.sh $TARGETS"  -- zsh does not word-split'
+      echo '!! an unquoted var. (The quotes around the inner command are the point, not decoration.)'
       exit 2
       ;;
   esac
