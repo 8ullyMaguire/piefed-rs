@@ -440,7 +440,7 @@ pub fn post_to_page(post: &OutboxPostRow, author_ap_url: &str, community_ap_url:
     let content = post.body_html.clone().unwrap_or_default();
     let mut page = json!({
         "type": "Page",
-        "id": post.ap_id.clone().unwrap_or_else(|| format!("{}/post/{}", base, post.id)),
+        "id": document_id(post.ap_id.as_deref(), post.id, "post", &base),
         "context": format!("{}/post/{}/context", base, post.id),
         "attributedTo": author_ap_url,
         "to": [
@@ -563,7 +563,7 @@ pub fn reply_to_note(reply: &OutboxReplyRow, mentions: &[MentionRecipient]) -> V
             "https://w3id.org/security/v1"
         ],
         "type": "Note",
-        "id": reply.ap_id.clone().unwrap_or_else(|| format!("{}/comment/{}", base, reply.id)),
+        "id": document_id(reply.ap_id.as_deref(), reply.id, "comment", &base),
         "context": format!("{}/post/{}/context", base, reply.post_id),
         "attributedTo": reply.author_ap_public_url.clone().unwrap_or_default(),
         "inReplyTo": in_reply_to,
@@ -690,9 +690,24 @@ pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) ->
 
 /// Enqueue a Create activity for a newly-created comment to the author's
 /// followers.
-pub async fn reply_row_by_id(pool: &PgPool, reply_id: i64) -> AppResult<Option<OutboxReplyRow>> {
-    Ok(sqlx::query_as::<_, OutboxReplyRow>(
-        r#"
+/// The id an object is published and served under: its own `ap_id` when it has one, else
+/// `{base}/{kind}/{id}`.
+///
+/// One definition, because three callers must agree on it: the document builders write it into
+/// the object (`post_to_page` `:434`, `reply_to_note` `:566`), the routes serve it
+/// (`GET /post/{id}`, `GET /comment/{id}`) and the `/context` collection lists it. When the
+/// fragments disagreed, the instance published ids it could not serve — which is exactly the
+/// defect Round 55 closed, in one line.
+pub fn document_id(ap_id: Option<&str>, local_id: i64, kind: &str, base: &str) -> String {
+    match ap_id {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => format!("{}/{}/{}", base, kind, local_id),
+    }
+}
+
+/// The reply row both loaders decode: one column list, so a `/replies` item and the document at
+/// `/comment/{id}` cannot be built from different projections.
+const REPLY_ROW_SELECT: &str = r#"
         SELECT
             pr.id, pr.post_id, pr.body, pr.body_html, pr.parent_id,
             p.ap_id AS post_ap_id,
@@ -713,12 +728,27 @@ pub async fn reply_row_by_id(pool: &PgPool, reply_id: i64) -> AppResult<Option<O
         LEFT JOIN "user" u ON u.id = pr.user_id
         LEFT JOIN post_reply parent ON parent.id = pr.parent_id
         LEFT JOIN "user" pu ON pu.id = parent.user_id
-        WHERE pr.id = $1 AND pr.deleted = FALSE
-        "#,
-    )
-    .bind(reply_id)
-    .fetch_optional(pool)
-    .await?)
+"#;
+
+pub async fn reply_row_by_id(pool: &PgPool, reply_id: i64) -> AppResult<Option<OutboxReplyRow>> {
+    let sql = format!("{} WHERE pr.id = $1 AND pr.deleted = FALSE", REPLY_ROW_SELECT);
+    Ok(sqlx::query_as::<_, OutboxReplyRow>(&sql)
+        .bind(reply_id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// A post's live replies, oldest first, capped the way upstream caps them
+/// (`app/activitypub/util.py:227`: `.limit(2000)`).
+pub async fn reply_rows_for_post(pool: &PgPool, post_id: i64) -> AppResult<Vec<OutboxReplyRow>> {
+    let sql = format!(
+        "{} WHERE pr.post_id = $1 AND pr.deleted = FALSE ORDER BY pr.created_at LIMIT 2000",
+        REPLY_ROW_SELECT
+    );
+    Ok(sqlx::query_as::<_, OutboxReplyRow>(&sql)
+        .bind(post_id)
+        .fetch_all(pool)
+        .await?)
 }
 
 /// The recipients of a reply, resolved once: the parent's author plus every handle the body
@@ -1323,17 +1353,33 @@ pub async fn community_actor(
 // 3b. GET /post/:id and GET /comment/:id — the documents this instance publishes
 // ---------------------------------------------------------------------------
 
-/// The Note this instance publishes for a reply, with its recipients resolved.
+/// The Notes for a page of replies, with every recipient resolved in one pass.
 ///
-/// `reply_to_note` is pure and takes the mention list as an argument because resolving it
-/// needs the database (`:515-520`); this is the one place a caller gets both.
-pub async fn reply_note_for(
-    pool: &PgPool,
-    reply: &OutboxReplyRow,
-    fallback_author_id: i64,
-) -> AppResult<Value> {
-    let mentions = resolve_reply_mentions(pool, reply, fallback_author_id).await?;
-    Ok(reply_to_note(reply, &mentions))
+/// `reply_to_note` is pure and takes the mention list as an argument because resolving it needs
+/// the database (`:515-520`); this is the one place a caller gets both, for one reply or for a
+/// thread — so the document at `/comment/{id}` and the same reply inside `/replies` cannot be
+/// rendered differently.
+pub async fn reply_notes_for(pool: &PgPool, replies: &[OutboxReplyRow]) -> AppResult<Vec<Value>> {
+    let queries: Vec<crate::mentions::MentionQuery> = replies
+        .iter()
+        .map(|reply| crate::mentions::MentionQuery {
+            body: reply.body.as_deref().unwrap_or(""),
+            author_id: reply.author_id.unwrap_or_default(),
+            parent_author_id: reply.parent_author_id,
+        })
+        .collect();
+    let mentions = crate::mentions::resolve_many(pool, &queries).await?;
+    Ok(replies
+        .iter()
+        .zip(mentions.iter())
+        .map(|(reply, mentions)| reply_to_note(reply, mentions))
+        .collect())
+}
+
+/// The Note this instance publishes for one reply: the one-element case of `reply_notes_for`.
+pub async fn reply_note_for(pool: &PgPool, reply: &OutboxReplyRow) -> AppResult<Value> {
+    let mut notes = reply_notes_for(pool, std::slice::from_ref(reply)).await?;
+    Ok(notes.pop().expect("reply_notes_for returns one note per row"))
 }
 
 /// The object a peer finds when it dereferences the id this instance published for a post.
@@ -1367,13 +1413,141 @@ pub async fn comment_document(
     let Some(reply) = reply_row_by_id(&pool, id).await? else {
         return Err(AppError::NotFound(format!("Comment {} not found", id)));
     };
-    let note = reply_note_for(&pool, &reply, reply.author_id.unwrap_or_default()).await?;
+    let note = reply_note_for(&pool, &reply).await?;
     Ok((
         StatusCode::OK,
         [("content-type", "application/activity+json; charset=utf-8")],
         Json(note),
     ))
 }
+
+// ---------------------------------------------------------------------------
+// 3c. GET /post/:id/replies and GET /post/:id/context — a thread, for a peer
+// ---------------------------------------------------------------------------
+
+/// A post with its live replies, for the two thread collections.
+///
+/// `ap_id` is the id the post is published and served under (`document_id`), which is what the
+/// `/context` collection lists first; `community_ap_url` is the community's actor URL, the
+/// collection's `attributedTo`/`audience`.
+pub struct PostThread {
+    pub post_id: i64,
+    pub ap_id: String,
+    pub title: String,
+    pub community_ap_url: String,
+    pub replies: Vec<OutboxReplyRow>,
+}
+
+/// Load a post and its live replies for the collection routes, applying the two guards they
+/// share: 404 for an unknown or deleted post, 403 for a community that is not federated.
+///
+/// Upstream checks `post.deleted` in `/context` (`app/activitypub/routes.py:2177`) and not in
+/// `/replies`; both routes here answer 404 for a deleted post — upstream's own rule, applied to
+/// both halves, because a thread collection nobody can dereference is not a document. The 403
+/// carries the wording the community routes already use (`:1226`).
+pub async fn post_thread(pool: &PgPool, post_id: i64) -> AppResult<PostThread> {
+    let row: Option<(
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+        bool,
+        bool,
+    )> = sqlx::query_as(
+        r#"
+        SELECT p.ap_id, p.title, c.ap_profile_id, c.name,
+               COALESCE(c.local_only, FALSE), COALESCE(c.private, FALSE)
+        FROM post p
+        JOIN community c ON c.id = p.community_id
+        WHERE p.id = $1 AND p.deleted = FALSE
+        "#,
+    )
+    .bind(post_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((ap_id, title, community_ap_profile_id, community_name, local_only, private)) = row
+    else {
+        return Err(AppError::NotFound(format!("Post {} not found", post_id)));
+    };
+    if local_only || private {
+        return Err(AppError::Forbidden("Community is not federated".into()));
+    }
+
+    let base = base_url();
+    Ok(PostThread {
+        post_id,
+        ap_id: document_id(ap_id.as_deref(), post_id, "post", &base),
+        title,
+        community_ap_url: community_ap_profile_id
+            .unwrap_or_else(|| format!("{}/c/{}", base, community_name)),
+        replies: reply_rows_for_post(pool, post_id).await?,
+    })
+}
+
+/// `GET /post/{id}/replies` — the URL `post_to_page` advertises for a post's replies (`:464`),
+/// as upstream serves it (`routes.py:2151`): an `OrderedCollection` whose items are the full
+/// `Note` documents, so a peer that does not want to walk the thread one fetch at a time does
+/// not have to.
+pub async fn post_replies_document(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> AppResult<impl IntoResponse> {
+    let thread = post_thread(&pool, id).await?;
+    let items = reply_notes_for(&pool, &thread.replies).await?;
+    let body = json!({
+        "@context": activitystreams_context(),
+        "id": format!("{}/post/{}/replies", base_url(), id),
+        "type": "OrderedCollection",
+        "totalItems": items.len(),
+        "orderedItems": items,
+    });
+    Ok((
+        StatusCode::OK,
+        AP_COLLECTION_HEADERS,
+        Json(body),
+    ))
+}
+
+/// `GET /post/{id}/context` — the ids in a thread, the post's first (`routes.py:2170`).
+///
+/// The items are URL strings rather than documents, and every one of them is an id this instance
+/// serves (Round 55's document routes), which is what makes the collection walkable: a peer reads
+/// the list and dereferences each entry.
+pub async fn post_context_document(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> AppResult<impl IntoResponse> {
+    let thread = post_thread(&pool, id).await?;
+    let base = base_url();
+    let mut items = vec![thread.ap_id.clone()];
+    items.extend(thread.replies.iter().map(|reply| {
+        document_id(reply.ap_id.as_deref(), reply.id, "comment", &base)
+    }));
+    let body = json!({
+        "@context": activitystreams_context(),
+        "id": format!("{}/post/{}/context", base, id),
+        "name": thread.title,
+        "type": "OrderedCollection",
+        "totalItems": items.len(),
+        "orderedItems": items,
+        "attributedTo": thread.community_ap_url,
+        "audience": thread.community_ap_url,
+    });
+    Ok((
+        StatusCode::OK,
+        AP_COLLECTION_HEADERS,
+        Json(body),
+    ))
+}
+
+/// Upstream sets both on these collections (`routes.py:2164-2167`): `Vary` because the answer to
+/// an ActivityPub client differs from the answer to a browser, and a short public lifetime
+/// because a thread changes.
+const AP_COLLECTION_HEADERS: [(&str, &str); 3] = [
+    ("content-type", "application/activity+json; charset=utf-8"),
+    ("vary", "Accept"),
+    ("cache-control", "public, max-age=15"),
+];
 
 pub async fn user_outbox(
     State(pool): State<PgPool>,
@@ -4122,6 +4296,10 @@ pub fn router() -> axum::Router<PgPool> {
         // `{base}/comment/{id}` for a reply. A peer dereferences what it was given.
         .route("/post/{id}", get(post_document))
         .route("/comment/{id}", get(comment_document))
+        // The two collections `post_to_page` advertises on every post: the thread's notes and
+        // the thread's ids.
+        .route("/post/{id}/replies", get(post_replies_document))
+        .route("/post/{id}/context", get(post_context_document))
         .route("/admin/drain-send-queue", get(send_queue::drain_route))
         .route("/admin/send-queue", get(send_queue::queue_status_route))
 }

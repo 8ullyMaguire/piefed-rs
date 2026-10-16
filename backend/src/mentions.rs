@@ -25,7 +25,7 @@
 //!   (pyfedi raises for `BannedInstances`, `search_for_user`). Defederation in
 //!   this port lives elsewhere and is not wired here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::json;
 use sqlx::PgPool;
@@ -101,44 +101,224 @@ pub async fn resolve(
     author_id: i64,
     parent_author_id: Option<i64>,
 ) -> AppResult<Vec<MentionRecipient>> {
+    let mut lists = resolve_many(
+        pool,
+        &[MentionQuery {
+            body,
+            author_id,
+            parent_author_id,
+        }],
+    )
+    .await?;
+    Ok(lists.pop().unwrap_or_default())
+}
+
+/// One reply's worth of resolution work.
+pub struct MentionQuery<'a> {
+    pub body: &'a str,
+    pub author_id: i64,
+    pub parent_author_id: Option<i64>,
+}
+
+/// `resolve` for a whole page of replies, in a bounded number of queries.
+///
+/// A thread's collection renders every reply through the same Note builder the single-document
+/// route uses (`activitypub::reply_note_for`) — that shared renderer is what makes the two paths
+/// agree, and it is the reason this function exists. Resolving one reply at a time costs two
+/// queries plus one per handle, and a thread can hold two thousand of them: an N+1 on an
+/// unauthenticated GET. So the lookups are hoisted — each distinct id, local name and remote
+/// address is fetched once for the whole page — while **the algorithm is not restated**: this is
+/// the same loop `resolve` runs, over a slice instead of one reply.
+pub async fn resolve_many(
+    pool: &PgPool,
+    queries: &[MentionQuery<'_>],
+) -> AppResult<Vec<Vec<MentionRecipient>>> {
+    let mut out: Vec<Vec<MentionRecipient>> = vec![Vec::new(); queries.len()];
+    if queries.is_empty() {
+        return Ok(out);
+    }
+
     let base = base_url();
     let server = domain();
-    let mut recipients: Vec<MentionRecipient> = Vec::new();
-    let mut seen: HashSet<i64> = HashSet::new();
 
-    if let Some(parent_id) = parent_author_id {
-        if let Some(recipient) = fetch_by_user_id(pool, parent_id, &base, &server).await? {
-            seen.insert(recipient.user_id);
-            recipients.push(recipient);
+    let mut parent_ids: Vec<i64> = Vec::new();
+    let mut author_ids: Vec<i64> = Vec::new();
+    let mut local_names: Vec<String> = Vec::new();
+    let mut remote_ap_ids: Vec<String> = Vec::new();
+    let mut seen_parents: HashSet<i64> = HashSet::new();
+    let mut seen_authors: HashSet<i64> = HashSet::new();
+    let mut seen_locals: HashSet<String> = HashSet::new();
+    let mut seen_remotes: HashSet<String> = HashSet::new();
+    for query in queries {
+        if let Some(parent_id) = query.parent_author_id {
+            if seen_parents.insert(parent_id) {
+                parent_ids.push(parent_id);
+            }
+        }
+        if seen_authors.insert(query.author_id) {
+            author_ids.push(query.author_id);
+        }
+        for (name, host) in parse_handles(query.body) {
+            if host == server {
+                if seen_locals.insert(name.clone()) {
+                    local_names.push(name);
+                }
+            } else {
+                let ap_id = format!("{name}@{host}");
+                if seen_remotes.insert(ap_id.clone()) {
+                    remote_ap_ids.push(ap_id);
+                }
+            }
         }
     }
 
-    let author_user_name: Option<String> =
-        sqlx::query_scalar("SELECT LOWER(user_name) FROM \"user\" WHERE id = $1")
-            .bind(author_id)
-            .fetch_optional(pool)
+    let parents = fetch_by_user_ids(pool, &parent_ids, &base, &server).await?;
+    let authors = author_user_names(pool, &author_ids).await?;
+    let locals = fetch_by_local_names(pool, &local_names, &base, &server).await?;
+    let remotes = fetch_by_ap_ids(pool, &remote_ap_ids, &base, &server).await?;
+
+    for (index, query) in queries.iter().enumerate() {
+        let mut seen: HashSet<i64> = HashSet::new();
+        if let Some(parent_id) = query.parent_author_id {
+            if let Some(recipient) = parents.get(&parent_id) {
+                seen.insert(recipient.user_id);
+                out[index].push(recipient.clone());
+            }
+        }
+        let author_user_name = authors.get(&query.author_id).cloned().unwrap_or_default();
+        for (name, host) in parse_handles(query.body) {
+            let found = if host == server {
+                // pyfedi excludes the author here and only here (`:96`) — a local
+                // author cannot name themselves remotely, so this is the whole rule.
+                if name == author_user_name {
+                    continue;
+                }
+                locals.get(&name)
+            } else {
+                remotes.get(&format!("{name}@{host}"))
+            };
+            if let Some(recipient) = found {
+                if seen.insert(recipient.user_id) {
+                    out[index].push(recipient.clone());
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// The lookups `resolve_many` batches, one query per kind of key.
+async fn fetch_by_user_ids(
+    pool: &PgPool,
+    ids: &[i64],
+    base: &str,
+    server: &str,
+) -> AppResult<HashMap<i64, MentionRecipient>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!("SELECT {} WHERE u.id = ANY($1)", RECIPIENT_COLUMNS);
+    let rows: Vec<RecipientRow> = sqlx::query_as(&sql)
+        .bind(ids)
+        .bind(base)
+        .bind(server)
+        .bind(base)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.0, into_recipient(row)))
+        .collect())
+}
+
+async fn author_user_names(pool: &PgPool, ids: &[i64]) -> AppResult<HashMap<i64, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, LOWER(user_name) FROM \"user\" WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool)
             .await?;
-    let author_user_name = author_user_name.unwrap_or_default();
+    Ok(rows.into_iter().collect())
+}
 
-    for (name, host) in parse_handles(body) {
-        let found = if host == server {
-            // pyfedi excludes the author here and only here (`:96`) — a local
-            // author cannot name themselves remotely, so this is the whole rule.
-            if name == author_user_name {
-                continue;
-            }
-            fetch_by_local_name(pool, &name, &base, &server).await?
-        } else {
-            fetch_by_ap_id(pool, &format!("{name}@{host}"), &base, &server).await?
-        };
-        if let Some(recipient) = found {
-            if seen.insert(recipient.user_id) {
-                recipients.push(recipient);
-            }
-        }
+async fn fetch_by_local_names(
+    pool: &PgPool,
+    names: &[String],
+    base: &str,
+    server: &str,
+) -> AppResult<HashMap<String, MentionRecipient>> {
+    if names.is_empty() {
+        return Ok(HashMap::new());
     }
+    let sql = format!(
+        "SELECT key, id, href, name, is_local, inbox_url FROM \
+         (SELECT LOWER(u.user_name) AS key, {} WHERE u.ap_id IS NULL \
+          AND LOWER(u.user_name) = ANY($1)) AS keyed",
+        RECIPIENT_COLUMNS
+    );
+    let rows: Vec<(String, i64, String, String, bool, Option<String>)> = sqlx::query_as(&sql)
+        .bind(names)
+        .bind(base)
+        .bind(server)
+        .bind(base)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(key, id, href, name, is_local, inbox_url)| {
+            (
+                key,
+                MentionRecipient {
+                    user_id: id,
+                    href,
+                    name,
+                    is_local,
+                    inbox_url: inbox_url.filter(|inbox| !inbox.is_empty()),
+                },
+            )
+        })
+        .collect())
+}
 
-    Ok(recipients)
+async fn fetch_by_ap_ids(
+    pool: &PgPool,
+    ap_ids: &[String],
+    base: &str,
+    server: &str,
+) -> AppResult<HashMap<String, MentionRecipient>> {
+    if ap_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!(
+        "SELECT key, id, href, name, is_local, inbox_url FROM \
+         (SELECT u.ap_id AS key, {} WHERE u.ap_id = ANY($1)) AS keyed",
+        RECIPIENT_COLUMNS
+    );
+    let rows: Vec<(String, i64, String, String, bool, Option<String>)> = sqlx::query_as(&sql)
+        .bind(ap_ids)
+        .bind(base)
+        .bind(server)
+        .bind(base)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(key, id, href, name, is_local, inbox_url)| {
+            (
+                key,
+                MentionRecipient {
+                    user_id: id,
+                    href,
+                    name,
+                    is_local,
+                    inbox_url: inbox_url.filter(|inbox| !inbox.is_empty()),
+                },
+            )
+        })
+        .collect())
 }
 
 /// The author of what a reply replies to: the parent reply's author when there
@@ -236,12 +416,13 @@ pub async fn notify_locals(
     Ok(notified)
 }
 
-/// The column list every recipient lookup shares. `$2` is this instance's base
-/// URL, `$3` its domain — both are only fallbacks for the two fields pyfedi's
-/// `public_url()` / `mention_tag()` compute when the actor has no ActivityPub
-/// address of its own.
-const RECIPIENT_SELECT: &str = r#"
-SELECT u.id,
+/// The select list and `FROM` every recipient lookup shares — with no `WHERE`, so
+/// a caller adds its own predicate, or wraps the whole thing to put a key column
+/// beside the row. `$2` is this instance's base URL, `$3` its domain: both are only
+/// fallbacks for the two fields pyfedi's `public_url()` / `mention_tag()` compute
+/// when the actor has no ActivityPub address of its own.
+const RECIPIENT_COLUMNS: &str = r#"
+       u.id,
        COALESCE(NULLIF(u.ap_public_url, ''), $2 || '/u/' || u.user_name) AS href,
        '@' || u.user_name || '@' || COALESCE(NULLIF(u.ap_domain, ''), $3) AS name,
        (u.ap_id IS NULL
@@ -264,8 +445,8 @@ async fn fetch_by_local_name(
     server: &str,
 ) -> AppResult<Option<MentionRecipient>> {
     let sql = format!(
-        "{} WHERE u.ap_id IS NULL AND LOWER(u.user_name) = $1 LIMIT 1",
-        RECIPIENT_SELECT
+        "SELECT {} WHERE u.ap_id IS NULL AND LOWER(u.user_name) = $1 LIMIT 1",
+        RECIPIENT_COLUMNS
     );
     let row: Option<RecipientRow> = sqlx::query_as(&sql)
         .bind(name)
@@ -284,7 +465,7 @@ async fn fetch_by_ap_id(
     base: &str,
     server: &str,
 ) -> AppResult<Option<MentionRecipient>> {
-    let sql = format!("{} WHERE u.ap_id = $1 LIMIT 1", RECIPIENT_SELECT);
+    let sql = format!("SELECT {} WHERE u.ap_id = $1 LIMIT 1", RECIPIENT_COLUMNS);
     let row: Option<RecipientRow> = sqlx::query_as(&sql)
         .bind(ap_id)
         .bind(base)
@@ -302,7 +483,7 @@ async fn fetch_by_user_id(
     base: &str,
     server: &str,
 ) -> AppResult<Option<MentionRecipient>> {
-    let sql = format!("{} WHERE u.id = $1", RECIPIENT_SELECT);
+    let sql = format!("SELECT {} WHERE u.id = $1", RECIPIENT_COLUMNS);
     let row: Option<RecipientRow> = sqlx::query_as(&sql)
         .bind(user_id)
         .bind(base)

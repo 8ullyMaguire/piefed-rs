@@ -121,10 +121,19 @@ async fn create_post(client: &reqwest::Client, token: &str, community_id: i64) -
 }
 
 async fn create_reply(client: &reqwest::Client, token: &str, post_id: i64) -> i64 {
+    create_reply_with_body(client, token, post_id, &unique("doc-reply")).await
+}
+
+async fn create_reply_with_body(
+    client: &reqwest::Client,
+    token: &str,
+    post_id: i64,
+    body: &str,
+) -> i64 {
     let resp = client
         .post(format!("{}/api/comments", base_url()))
         .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({"post_id": post_id, "body": unique("doc-reply")}))
+        .json(&json!({"post_id": post_id, "body": body}))
         .send()
         .await
         .expect("reply failed");
@@ -357,6 +366,190 @@ async fn test_an_unknown_id_is_a_404() {
         assert!(
             !content_type.unwrap_or_default().contains("text/html"),
             "{url} fell through to the app shell instead of 404ing"
+        );
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// The two collections a Page advertises
+// ---------------------------------------------------------------------------
+
+/// Round 55 left this finding behind: the Page a peer can now fetch advertised
+/// `{base}/post/{id}/replies` and `{base}/post/{id}/context`, and **neither was served**. This
+/// test reads the two URLs out of the document and dereferences exactly what it finds.
+#[tokio::test]
+async fn test_the_page_advertises_the_two_collections_it_serves() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "thread1").await;
+    let (community_id, _) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let base = self_base(&client, &username).await;
+
+    let (status, _, page) = fetch_document(&client, &format!("/post/{post_id}")).await;
+    assert!(status.is_success(), "the post document: {status}");
+
+    for field in ["replies", "context"] {
+        let url = page[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("the Page advertises no {field}: {page}"));
+        assert_eq!(
+            url,
+            format!("{base}/post/{post_id}/{field}"),
+            "the advertised {field} URL"
+        );
+        let path = url.trim_start_matches(&base).to_string();
+        let (status, content_type, doc) = fetch_document(&client, &path).await;
+        assert!(
+            status.is_success(),
+            "the Page advertises {url} and it answers {status}: {doc}"
+        );
+        assert_eq!(
+            content_type.as_deref(),
+            Some("application/activity+json; charset=utf-8"),
+            "{url} must be an ActivityPub document"
+        );
+        assert_eq!(doc["type"], "OrderedCollection", "{url}");
+        assert_eq!(doc["id"].as_str(), Some(url), "{url} must name itself");
+    }
+}
+
+/// The collection is walkable only if every id in it can be fetched — the `/context` list is
+/// nothing but ids, and a peer's next move is to dereference each one.
+#[tokio::test]
+async fn test_the_context_lists_the_post_then_its_replies_and_every_id_resolves() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "thread2").await;
+    let (community_id, _) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let first = create_reply(&client, &token, post_id).await;
+    let second = create_reply(&client, &token, post_id).await;
+    let base = self_base(&client, &username).await;
+
+    let (status, _, doc) = fetch_document(&client, &format!("/post/{post_id}/context")).await;
+    assert!(status.is_success(), "the context collection: {status}");
+    let items: Vec<String> = doc["orderedItems"]
+        .as_array()
+        .expect("orderedItems")
+        .iter()
+        .map(|v| v.as_str().expect("every context item is an id").to_string())
+        .collect();
+    assert_eq!(
+        items.first().map(String::as_str),
+        Some(format!("{base}/post/{post_id}").as_str()),
+        "the post itself comes first"
+    );
+    assert_eq!(doc["totalItems"].as_u64(), Some(items.len() as u64));
+    // Upstream orders them by `posted_at` (`app/activitypub/util.py:227`), so the collection is
+    // the thread in reading order, not a set.
+    assert_eq!(
+        items,
+        vec![
+            format!("{base}/post/{post_id}"),
+            format!("{base}/comment/{first}"),
+            format!("{base}/comment/{second}"),
+        ],
+        "the context collection is the thread in order"
+    );
+
+    for id in &items {
+        let path = id.trim_start_matches(&base);
+        let (status, _, _) = fetch_document(&client, path).await;
+        assert!(status.is_success(), "{id} is listed in /context but not fetchable");
+    }
+}
+
+/// The headline invariant of this pass: the reply a peer gets inside the collection is the
+/// document it gets at the reply's own id — one renderer, so the two cannot drift.
+#[tokio::test]
+async fn test_a_note_in_the_collection_is_the_document_at_its_own_id() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "thread3").await;
+    let (community_id, _) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    // The body names a local user, so both documents also have to carry the resolved mention.
+    let mentioned = format!("@{}@localhost", username);
+    let reply_id = create_reply_with_body(&client, &token, post_id, &mentioned).await;
+    let base = self_base(&client, &username).await;
+
+    let (status, _, single) = fetch_document(&client, &format!("/comment/{reply_id}")).await;
+    assert!(status.is_success(), "the reply document: {status}");
+    let (status, _, collection) = fetch_document(&client, &format!("/post/{post_id}/replies")).await;
+    assert!(status.is_success(), "the replies collection: {status}");
+    assert_eq!(collection["totalItems"].as_u64(), Some(1));
+
+    let item = &collection["orderedItems"][0];
+    assert_eq!(
+        item["id"].as_str(),
+        Some(format!("{base}/comment/{reply_id}").as_str())
+    );
+    assert_eq!(
+        item, &single,
+        "the Note in /replies differs from the document at /comment/{{id}}"
+    );
+
+    // And the mention really is resolved, in both: the batched path and the single one agree.
+    let tags = single["tag"].as_array().cloned().unwrap_or_default();
+    assert!(
+        tags.iter().any(|tag| tag["type"] == "Mention"),
+        "the resolved mention is missing from the Note: {single}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_thread_collection_is_not_served_for_a_deleted_post() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "thread4").await;
+    let (community_id, _) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let _ = create_reply(&client, &token, post_id).await;
+
+    let resp = client
+        .delete(format!("{}/api/posts/{}", base_url(), post_id))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("delete the post");
+    assert!(resp.status().is_success(), "delete: {}", resp.status());
+
+    // Upstream checks `post.deleted` in /context and not in /replies; here both answer 404,
+    // because a thread collection nobody can dereference is not a document.
+    for path in [
+        format!("/post/{post_id}/replies"),
+        format!("/post/{post_id}/context"),
+    ] {
+        let (status, _, _) = fetch_document(&client, &path).await;
+        assert_eq!(status.as_u16(), 404, "{path} served a deleted post's thread");
+    }
+    let _ = (username, community_id);
+}
+
+#[tokio::test]
+async fn test_a_non_federated_community_has_no_thread_collection() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (_username, token) = register(&client, "thread5").await;
+    let (community_id, _) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let _ = create_reply(&client, &token, post_id).await;
+
+    // The flag the rule reads. The API does not expose it, so it is set where it lives.
+    sqlx::query("UPDATE community SET local_only = TRUE WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .expect("mark the community local-only");
+
+    // Same answer the community routes give (`activitypub.rs:1226`).
+    for path in [
+        format!("/post/{post_id}/replies"),
+        format!("/post/{post_id}/context"),
+    ] {
+        let (status, _, body) = fetch_document(&client, &path).await;
+        assert_eq!(
+            status.as_u16(),
+            403,
+            "{path} served a collection for a community that is not federated: {body}"
         );
     }
 }
