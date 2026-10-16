@@ -3235,6 +3235,15 @@ async fn handle_flag(
         }
     }
 
+    // Upstream implements two kinds here besides a post and a reply: `User`
+    // (`util.py:3288`), and `Community`/`Conversation` as literal `...` no-ops (`:3435-3438`).
+    // The user arm runs when the id named no post or reply.
+    if target.is_none()
+        && handle_flag_user(pool, activity, &activity_id, &ap_id, remote_actor, &reasons).await?
+    {
+        return Ok(());
+    }
+
     let Some((report_type, suspect_id, community_id, author_id, is_post)) = target else {
         log_activity(pool, &activity_id, "Flag", remote_actor.instance_id, false,
                      Some(activity), "ignored").await?;
@@ -3278,13 +3287,14 @@ async fn handle_flag(
         "description": "",
     });
 
-    sqlx::query(
+    let report_id: i64 = sqlx::query_scalar(
         r#"
         INSERT INTO report (reasons, description, type, reporter_id,
                             suspect_post_id, suspect_post_reply_id,
                             suspect_user_id, suspect_community_id, in_community_id,
                             source_instance_id, targets, created_at, updated)
         VALUES ($1, '', $2, $3, $4, $5, $6, $7, $7, $8, $9, NOW(), NOW())
+        RETURNING id
         "#,
     )
     .bind(&reasons)
@@ -3296,8 +3306,14 @@ async fn handle_flag(
     .bind(community_id)
     .bind(remote_actor.instance_id)
     .bind(sqlx::types::Json(&targets))
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
+
+    // A report from a peer reached nobody in this port before: route it exactly as a
+    // local one, so one rule decides who hears about a report.
+    if let Err(e) = crate::community::notify_report(pool, report_id).await {
+        tracing::warn!(report_id, error = %e, "inbound report stored, but notifying its readers failed");
+    }
 
     // The counter the community's own report badge reads, exactly as the local path bumps it.
     if is_post {
@@ -3315,6 +3331,88 @@ async fn handle_flag(
     log_activity(pool, &activity_id, "Flag", remote_actor.instance_id, false,
                  Some(activity), "processed").await?;
     Ok(())
+}
+
+
+/// The `User` arm of a `Flag`: a peer reporting a person rather than a post or a comment
+/// (upstream `app/activitypub/util.py:3288-3323`).
+///
+/// A report about a user names no community, which is the difference that matters here: the
+/// community moderators have nothing to do with it, so it goes to the instance's admins alone.
+/// Returns whether the activity named a user this instance knows — `false` leaves the caller's
+/// own "ignored" arm to log it, so an unknown id is still recorded rather than dropped silently.
+async fn handle_flag_user(
+    pool: &PgPool,
+    activity: &Value,
+    activity_id: &str,
+    ap_id: &str,
+    remote_actor: &RemoteActorRow,
+    reasons: &str,
+) -> AppResult<bool> {
+    let Some((suspect_id, suspect_name)) = sqlx::query_as::<_, (i64, String)>(
+        r#"SELECT id, COALESCE(ap_profile_id, user_name) FROM "user"
+           WHERE (ap_profile_id = $1 OR ap_profile_id = LOWER($1)) AND deleted = FALSE"#,
+    )
+    .bind(ap_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(false);
+    };
+
+    // Upstream's `targets` blob for this kind (`util.py:3293-3302`), which is what the admin
+    // queue's row reads to describe a remote report.
+    let targets = json!({
+        "gen": "0",
+        "suspect_user_id": suspect_id,
+        "suspect_user_user_name": suspect_name,
+        "reporter_id": remote_actor.id,
+        "reporter_user_name": remote_actor
+            .ap_profile_id
+            .clone()
+            .unwrap_or_else(|| remote_actor.user_name.clone()),
+        "source_instance_id": remote_actor.instance_id,
+        "reasons": reasons,
+        "description": "",
+    });
+
+    let report_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO report (reasons, description, type, reporter_id, suspect_user_id,
+                            source_instance_id, targets, created_at, updated)
+        VALUES ($1, '', 0, $2, $3, $4, $5, NOW(), NOW())
+        RETURNING id
+        "#,
+    )
+    .bind(reasons)
+    .bind(remote_actor.id)
+    .bind(suspect_id)
+    .bind(remote_actor.instance_id)
+    .bind(sqlx::types::Json(&targets))
+    .fetch_one(pool)
+    .await?;
+
+    // The counter upstream bumps on the reported object (`util.py:3323`).
+    sqlx::query("UPDATE \"user\" SET reports = COALESCE(reports, 0) + 1 WHERE id = $1")
+        .bind(suspect_id)
+        .execute(pool)
+        .await?;
+
+    if let Err(e) = crate::community::notify_report(pool, report_id).await {
+        tracing::warn!(report_id, error = %e, "inbound report stored, but notifying its readers failed");
+    }
+
+    log_activity(
+        pool,
+        activity_id,
+        "Flag",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
+    Ok(true)
 }
 
 /// The post or reply a `Lock`/`Undo(Lock)` names, with what the permission check and the log need.

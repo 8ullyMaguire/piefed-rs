@@ -1412,10 +1412,11 @@ async fn comment_report(
     let original: Option<String> = row.get("body");
     let community_id: Option<i64> = row.get("community_id");
     let comment_creator: Option<i64> = row.get("user_id");
-    sqlx::query(
+    let report_id: i64 = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO report (type, reporter_id, suspect_post_reply_id, suspect_user_id, in_community_id, reasons, description, status, created_at)
         VALUES (2, $1, $2, $3, $4, $5, $6, 0, NOW())
+        RETURNING id
         "#,
     )
     .bind(auth.user_id)
@@ -1424,8 +1425,15 @@ async fn comment_report(
     .bind(community_id)
     .bind(&reason)
     .bind(original)
-    .execute(&pool)
+    .fetch_one(&pool)
     .await?;
+    // A report reached nobody before this: route it to the community's moderators.
+    // The report is already stored: a notification that fails must not turn a
+    // recorded report into an error for the person who filed it.
+    if let Err(e) = crate::community::notify_report(&pool, report_id).await {
+        tracing::warn!(report_id, error = %e, "report stored, but notifying its readers failed");
+    }
+
     Ok(Json(json!({"ok": "ok"})))
 }
 

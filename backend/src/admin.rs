@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::instance_health;
+use crate::community::ReportRow;
 use crate::auth_middleware::AuthUser;
 use crate::error::{AppError, AppResult};
 
@@ -483,30 +484,6 @@ impl ReportListParams {
     }
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
-pub struct ReportRow {
-    pub id: i64,
-    pub reasons: Option<String>,
-    pub description: Option<String>,
-    pub status: i32,
-    // `report.type` is nullable in the schema, and two of the crate's own writers left it
-    // NULL. This decoded as `i32`, so the moderators' queue answered 500 to the one account
-    // allowed to open it — the report list had never been readable at all. The writers are
-    // fixed; this tolerates the rows already written that way.
-    #[sqlx(rename = "type")]
-    pub report_type: Option<i32>,
-    pub reporter_id: Option<i64>,
-    pub reporter_name: Option<String>,
-    pub suspect_user_id: Option<i64>,
-    pub suspect_user_name: Option<String>,
-    pub suspect_post_id: Option<i64>,
-    pub suspect_post_title: Option<String>,
-    pub suspect_post_reply_id: Option<i64>,
-    pub in_community_id: Option<i64>,
-    pub in_community_name: Option<String>,
-    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct ReportListResponse {
     pub reports: Vec<ReportRow>,
@@ -619,29 +596,12 @@ pub async fn list_reports(
     param_idx += 1;
     let offset_idx = param_idx;
 
+    // The row and its SELECT are one definition, shared with a community's own report tab
+    // (`crate::community::REPORT_ROW_SELECT`): the admin queue and a moderator's queue must
+    // not describe the same report differently.
     let query_sql = format!(
-        r#"
-        SELECT r.id, r.reasons, r.description, r.status, r.type,
-               r.reporter_id,
-               ru.user_name AS reporter_name,
-               r.suspect_user_id,
-               su.user_name AS suspect_user_name,
-               r.suspect_post_id,
-               sp.title AS suspect_post_title,
-               r.suspect_post_reply_id,
-               r.in_community_id,
-               ic.name AS in_community_name,
-               r.created_at
-        FROM report r
-        LEFT JOIN "user" ru ON ru.id = r.reporter_id
-        LEFT JOIN "user" su ON su.id = r.suspect_user_id
-        LEFT JOIN post sp ON sp.id = r.suspect_post_id
-        LEFT JOIN community ic ON ic.id = r.in_community_id
-        WHERE 1=1 {}
-        ORDER BY r.created_at DESC
-        LIMIT ${} OFFSET ${}
-        "#,
-        data_where_sql, limit_idx, offset_idx
+        "{}        WHERE 1=1 {}\n        ORDER BY r.created_at DESC\n        LIMIT ${} OFFSET ${}",
+        crate::community::REPORT_ROW_SELECT, data_where_sql, limit_idx, offset_idx
     );
 
     let mut data_query = sqlx::query_as::<_, ReportRow>(&query_sql);

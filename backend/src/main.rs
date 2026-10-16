@@ -172,6 +172,9 @@ async fn main() {
         .route("/{id}/unban/{user_id}", axum_post(community::unban_user))
         .route("/{id}/block", axum_post(community::toggle_block))
         .route("/{id}/report", axum_post(community::report_community))
+        // A community's open reports, for its moderators (upstream's moderation
+        // page, `reports` tab — `app/community/routes.py:1826`).
+        .route("/{id}/reports", get(community::community_reports))
         .route("/{id}/settings", get(community_settings::get_settings))
         .route(
             "/{id}/settings",

@@ -1042,18 +1042,26 @@ pub async fn report_user(
 ) -> AppResult<Json<GenericOkResponse>> {
     let target = lookup_user_id(&pool, &username).await?;
 
-    sqlx::query(
+    let report_id: i64 = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO report (reporter_id, suspect_user_id, reasons, description, type, status)
         VALUES ($1, $2, $3, $4, 0, 0)
+        RETURNING id
         "#,
     )
     .bind(auth.user_id)
     .bind(target)
     .bind(&req.reasons)
     .bind(&req.description)
-    .execute(&pool)
+    .fetch_one(&pool)
     .await?;
+    // A user report has no community, so it goes to the instance's admins.
+    // The report is already stored: a notification that fails must not turn a
+    // recorded report into an error for the person who filed it.
+    if let Err(e) = crate::community::notify_report(&pool, report_id).await {
+        tracing::warn!(report_id, error = %e, "report stored, but notifying its readers failed");
+    }
+
 
     // Increment the report counter on the suspect user
     sqlx::query(

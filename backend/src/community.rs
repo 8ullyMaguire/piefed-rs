@@ -1450,6 +1450,313 @@ pub async fn report_community(
 }
 
 // ---------------------------------------------------------------------------
+// Reports: who they reach, and who can read them
+// ---------------------------------------------------------------------------
+//
+// Upstream has two halves of this and this port had neither. `process_report`
+// (`app/activitypub/util.py:3278`) *routes* a report: a post or a reply report notifies the
+// reported community's moderators (`:3366-3374`), and the site's admins as well when that
+// community is local and un-moderated; a report about a *user* (`:3288`) has no community and
+// goes to the admins alone. Nothing here did any of that — every report of a post or a comment
+// went nowhere — and the only surface that could read one was the instance admin's queue, so a
+// community's own moderators could neither be told nor look. A report that reaches nobody is
+// not moderation.
+//
+// The other half is upstream's reports tab on a community's moderation page
+// (`app/community/routes.py:1826-1845`): `status = 0 AND in_community_id = <community>`, newest
+// first, gated on `is_moderator() or is_admin()`, with a `local_remote` filter
+// (`'local'`/`'remote'`). That is `GET /communities/{id}/reports` below.
+//
+// Upstream's `Community` and `Conversation` branches of `process_report` are literal `...`
+// no-ops (`util.py:3435-3438`) — a peer reporting a community or a conversation is dropped
+// there — so neither does this port invent a recipient for those two. (The port's own
+// conversation paths have their own, older rule: `private_message::notify_admins`.)
+
+/// The report row as both listings render it: the admin queue and a community's own reports.
+/// One definition, because the two differ only in their WHERE clause — and a moderator's copy
+/// of a row that disagrees with the admin's is how two queues come to describe one report
+/// differently.
+pub const REPORT_ROW_SELECT: &str = r#"
+        SELECT r.id, r.reasons, r.description, r.status, r.type,
+               r.reporter_id,
+               ru.user_name AS reporter_name,
+               r.suspect_user_id,
+               su.user_name AS suspect_user_name,
+               r.suspect_post_id,
+               sp.title AS suspect_post_title,
+               r.suspect_post_reply_id,
+               r.in_community_id,
+               ic.name AS in_community_name,
+               r.created_at
+        FROM report r
+        LEFT JOIN "user" ru ON ru.id = r.reporter_id
+        LEFT JOIN "user" su ON su.id = r.suspect_user_id
+        LEFT JOIN post sp ON sp.id = r.suspect_post_id
+        LEFT JOIN community ic ON ic.id = r.in_community_id
+"#;
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ReportRow {
+    pub id: i64,
+    pub reasons: Option<String>,
+    pub description: Option<String>,
+    pub status: i32,
+    // `report.type` is nullable in the schema, and two of the crate's own writers left it
+    // NULL. This decoded as `i32`, so the moderators' queue answered 500 to the one account
+    // allowed to open it — the report list had never been readable at all. The writers are
+    // fixed; this tolerates the rows already written that way.
+    #[sqlx(rename = "type")]
+    pub report_type: Option<i32>,
+    pub reporter_id: Option<i64>,
+    pub reporter_name: Option<String>,
+    pub suspect_user_id: Option<i64>,
+    pub suspect_user_name: Option<String>,
+    pub suspect_post_id: Option<i64>,
+    pub suspect_post_title: Option<String>,
+    pub suspect_post_reply_id: Option<i64>,
+    pub in_community_id: Option<i64>,
+    pub in_community_name: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommunityReportsResponse {
+    pub reports: Vec<ReportRow>,
+    pub total: i64,
+    pub page: i64,
+    pub per_page: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommunityReportsParams {
+    /// `''` (all), `local` or `remote` — upstream's `local_remote` (`routes.py:1830`).
+    pub local_remote: Option<String>,
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+impl CommunityReportsParams {
+    fn offset_limit(&self) -> (i64, i64) {
+        // Upstream paginates this tab at a fixed `per_page=1000` (`routes.py:1839`). A page a
+        // moderator opens by default should not be 1000 rows, so the port's own listing
+        // defaults hold (25, cap 100) and the caller can ask for more.
+        let per_page = self.per_page.unwrap_or(25).clamp(1, 100);
+        let page = self.page.unwrap_or(1).max(1);
+        ((page - 1) * per_page, per_page)
+    }
+}
+
+/// Route a report to the people who can act on it. Returns how many notifications were written.
+///
+/// One writer for every report path — a local report of a post, a comment or a user, and an
+/// inbound `Flag` — so that "who hears about this" has one answer in the code and cannot drift
+/// between the paths that create reports.
+///
+/// Three deliberate divergences from upstream, all in the *admin* arm, all for the same reason:
+/// upstream re-uses the user report's words for a post or comment report filed against an
+/// un-moderated community — `title='Reported user'` and `subtype='user_reported'`
+/// (`util.py:3317-3319`, `:3400-3402`) — so an admin reading their list is told the wrong thing
+/// was reported, and a client filtering on `subtype` files it under the wrong type. The kind's
+/// own title and subtype are used for every recipient here, and the admin's link is absolute
+/// (`{base}/admin/reports`) where upstream's is relative (`'/admin/reports'`), because every
+/// other notification this crate writes carries a link a client can open.
+///
+/// The reporter is *not* excluded, and that is upstream's behaviour, not an oversight: a
+/// moderator who reports a post in their own community is told about it like any other
+/// moderator. A recipient who is both a moderator and an admin is written **one** row, not two
+/// (upstream's two loops can notify one person twice) — the rule `mentions::notify_locals`
+/// already states for the same reason.
+pub async fn notify_report(pool: &PgPool, report_id: i64) -> Result<usize, sqlx::Error> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            i32,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            i64,
+            Option<serde_json::Value>,
+        ),
+    >(
+        "SELECT COALESCE(type, 0), in_community_id, suspect_post_id, suspect_post_reply_id, \
+         reporter_id, targets FROM report WHERE id = $1",
+    )
+    .bind(report_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((report_type, community_id, post_id, reply_id, reporter_id, targets)) = row else {
+        return Ok(0);
+    };
+    let targets = targets.unwrap_or_else(|| serde_json::json!({ "gen": "0" }));
+
+    // The community's moderators, by the same rule as `is_community_mod` below (`role >= 2`,
+    // or the community's own owner) — the check and the recipient list have to agree, and a
+    // test asserts that they do.
+    let mut mods: Vec<i64> = Vec::new();
+    let mut also_admins = community_id.is_none();
+    if let Some(cid) = community_id {
+        mods = sqlx::query_scalar(
+            r#"
+            SELECT user_id FROM community_member WHERE community_id = $1 AND role >= 2
+            UNION
+            SELECT user_id FROM community WHERE id = $1
+            "#,
+        )
+        .bind(cid)
+        .fetch_all(pool)
+        .await?;
+
+        // Upstream: admins are told too when a *local* community has no moderators
+        // (`util.py:3360`, `:3394`) — there is nobody else who can act on the report.
+        let unmoderated: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT ap_id IS NULL, COALESCE(un_moderated, FALSE) FROM community WHERE id = $1",
+        )
+        .bind(cid)
+        .fetch_optional(pool)
+        .await?;
+        if let Some((local, un_moderated)) = unmoderated {
+            also_admins = local && un_moderated;
+        }
+    }
+
+    let (title, url, subtype) = match (post_id, reply_id) {
+        (Some(post_id), _) => (
+            "A post has been reported".to_string(),
+            format!("{}/post/{}", crate::activitypub::base_url(), post_id),
+            "post_reported",
+        ),
+        (None, Some(reply_id)) => (
+            "A comment has been reported".to_string(),
+            format!("{}/comment/{}", crate::activitypub::base_url(), reply_id),
+            "comment_reported",
+        ),
+        (None, None) => (
+            "Reported user".to_string(),
+            "/admin/reports".to_string(),
+            "user_reported",
+        ),
+    };
+    let _ = report_type;
+
+    let mods_seen: std::collections::HashSet<i64> = mods.iter().copied().collect();
+    let mut recipients = mods;
+    if also_admins {
+        recipients.extend(crate::post::admin_ids(pool).await?);
+    }
+    recipients.sort_unstable();
+    recipients.dedup();
+
+    let admin_url = format!("{}/admin/reports", crate::activitypub::base_url());
+    let mut written = 0usize;
+    for user_id in recipients {
+        // A moderator is sent to the reported object itself; anyone reached only as an admin is
+        // sent to the queue, which is where they can act on it.
+        let (url, subtype) = if mods_seen.contains(&user_id) {
+            (url.clone(), subtype)
+        } else {
+            (admin_url.clone(), subtype)
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO notification (user_id, author_id, title, url, notif_type, subtype, targets, read)
+            VALUES ($1, $2, $3, $4, 20, $5, $6, FALSE)
+            "#,
+        )
+        .bind(user_id)
+        .bind(reporter_id)
+        .bind(&title)
+        .bind(&url)
+        .bind(subtype)
+        .bind(&targets)
+        .execute(pool)
+        .await?;
+        sqlx::query("UPDATE \"user\" SET unread_notifications = unread_notifications + 1 WHERE id = $1")
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// A community's open reports, for its moderators (upstream: `POST /community/{name}/moderate`,
+/// the `reports` tab).
+pub async fn community_reports(
+    auth: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+    Query(params): Query<CommunityReportsParams>,
+) -> AppResult<Json<CommunityReportsResponse>> {
+    // Upstream's gate is `community.is_moderator() or current_user.is_admin()`
+    // (`routes.py:1827`), and the port's one moderator check is the moderator half.
+    let allowed = is_community_mod(&pool, auth.user_id, id).await?
+        || crate::post::is_admin_or_staff(&pool, auth.user_id).await?;
+    if !allowed {
+        return Err(AppError::Forbidden(
+            "You do not moderate this community".into(),
+        ));
+    }
+
+    // `status = 0` is upstream's own filter; the `status >= 0` beside it (`routes.py:1837`) is
+    // the same set, since 0 is the only open status.
+    // Upstream's `local_remote` filter (`routes.py:1830-1835`) splits on the local instance's
+    // row id. The port's local writers leave `source_instance_id` NULL (upstream writes the
+    // reporter's instance), so NULL is read as local — the same tolerance this port already
+    // gives `report.type` — and the local id is *read*, not assumed to be 1
+    // (`instance::ensure_local_instance` records why that guess was wrong).
+    let local_id = crate::post::local_instance_id(&pool).await?;
+    let mut where_sql = String::from(" WHERE r.status = 0 AND r.in_community_id = $1");
+    let mut binds_local_id = false;
+    match params.local_remote.as_deref() {
+        Some("local") => match local_id {
+            Some(_) => {
+                where_sql.push_str(" AND (r.source_instance_id IS NULL OR r.source_instance_id = $2)");
+                binds_local_id = true;
+            }
+            None => where_sql.push_str(" AND (r.source_instance_id IS NULL)"),
+        },
+        Some("remote") => match local_id {
+            Some(_) => {
+                where_sql.push_str(
+                    " AND r.source_instance_id IS NOT NULL AND r.source_instance_id <> $2",
+                );
+                binds_local_id = true;
+            }
+            None => where_sql.push_str(" AND r.source_instance_id IS NOT NULL"),
+        },
+        _ => {}
+    }
+
+    let (offset, limit) = params.offset_limit();
+    let count_sql = format!("SELECT COUNT(*) FROM report r{}", where_sql);
+    let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql).bind(id);
+    if binds_local_id {
+        count_query = count_query.bind(local_id);
+    }
+    let total: i64 = count_query.fetch_one(&pool).await?;
+
+    let query_sql = format!(
+        "{}{} ORDER BY r.created_at DESC LIMIT ${} OFFSET ${}",
+        REPORT_ROW_SELECT,
+        where_sql,
+        if binds_local_id { 3 } else { 2 },
+        if binds_local_id { 4 } else { 3 }
+    );
+    let mut data_query = sqlx::query_as::<_, ReportRow>(&query_sql).bind(id);
+    if binds_local_id {
+        data_query = data_query.bind(local_id);
+    }
+    let reports = data_query.bind(limit).bind(offset).fetch_all(&pool).await?;
+
+    Ok(Json(CommunityReportsResponse {
+        reports,
+        total,
+        page: params.page.unwrap_or(1).max(1),
+        per_page: limit,
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 #[cfg(test)]

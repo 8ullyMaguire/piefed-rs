@@ -733,6 +733,25 @@ pub async fn is_admin_or_staff(pool: &PgPool, user_id: i64) -> Result<bool, sqlx
     Ok(is_admin)
 }
 
+/// This instance's own row id, by the domain it answers for.
+///
+/// The local id is **not** 1: `instance::ensure_local_instance` exists because two "federated
+/// instances" lists both guessed `id = 1`, which holds only until something else inserts a row
+/// first. Read it from the domain the server answers for (`activitypub::base_url`), which is the
+/// same identity `ensure_local_instance` keys on. `None` means the row is missing, and callers
+/// must decide what that means rather than assume an id.
+pub async fn local_instance_id(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
+    let domain = crate::activitypub::base_url()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    sqlx::query_scalar("SELECT id FROM instance WHERE domain = $1")
+        .bind(domain)
+        .fetch_optional(pool)
+        .await
+}
+
 /// Every admin's id -- upstream's `Site.admins()` (`app/models.py:3919`): the `Admin` role,
 /// **or the first user**, excluding deleted and banned accounts.
 ///

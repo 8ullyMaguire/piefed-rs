@@ -113,8 +113,10 @@ async fn register(client: &reqwest::Client, suffix: &str) -> (String, String) {
 
 /// The moderation queue (`GET /api/admin/reports`) is the *instance* admin's view
 /// (`admin.rs:519` → `is_admin_or_staff`: `id == 1` or the `Admin` role, case-insensitively,
-/// `post.rs:715`), not a community moderator's. A community's own moderators have no report
-/// view in this port at all — named in the pass notes, not papered over here.
+/// `post.rs:715`). A community's own moderators have their own now — `GET
+/// /api/communities/{id}/reports` (`community.rs::community_reports`, upstream's reports tab
+/// on the moderation page, `app/community/routes.py:1826`) — and the tests at the foot of this
+/// file are the ones that hold it and the notifications around it.
 async fn make_admin(db: &PgPool, client: &reqwest::Client, username: &str) {
     let role_id: Option<i64> =
         sqlx::query_scalar("SELECT id FROM role WHERE LOWER(name) = 'admin' LIMIT 1")
@@ -1167,4 +1169,512 @@ async fn test_an_undo_lock_for_an_unknown_target_is_ignored() {
             .await
             .unwrap();
     assert!(rows.is_empty(), "a ghost unlock wrote a log entry: {rows:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A report has to reach the people who can act on it
+// ---------------------------------------------------------------------------
+//
+// Before this, a report of a post or a comment was written and told nobody, and the only
+// surface that could read one belonged to the *instance* admin: a community's own moderators
+// could neither be told nor look. Upstream routes a report (`process_report`,
+// `app/activitypub/util.py:3278`): a post or a comment report notifies the reported
+// community's moderators (`:3366-3374`), the site's admins as well when that community is
+// local and un-moderated, and a report about a *user* (`:3288`) goes to the admins alone.
+
+async fn user_id_of(db: &PgPool, username: &str) -> i64 {
+    sqlx::query_scalar(r#"SELECT id FROM "user" WHERE user_name = $1"#)
+        .bind(username)
+        .fetch_one(db)
+        .await
+        .expect("find the user")
+}
+
+/// Add `username` as a moderator of `community_id`, through the API, as the owner does.
+async fn add_moderator(
+    client: &reqwest::Client,
+    owner_token: &str,
+    community_id: i64,
+    user_id: i64,
+) {
+    let resp = client
+        .post(format!(
+            "{}/api/communities/{}/moderators/add/{}",
+            base_url(),
+            community_id,
+            user_id
+        ))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .send()
+        .await
+        .expect("add the moderator");
+    assert!(
+        resp.status().is_success(),
+        "add moderator: {}",
+        resp.status()
+    );
+}
+
+/// How many report notifications this user has, optionally narrowed to one subtype.
+async fn report_notifications(db: &PgPool, user_id: i64, subtype: Option<&str>) -> i64 {
+    match subtype {
+        Some(subtype) => sqlx::query_scalar(
+            "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND notif_type = 20 AND subtype = $2",
+        )
+        .bind(user_id)
+        .bind(subtype)
+        .fetch_one(db)
+        .await
+        .expect("count report notifications"),
+        None => sqlx::query_scalar(
+            "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND notif_type = 20",
+        )
+        .bind(user_id)
+        .fetch_one(db)
+        .await
+        .expect("count report notifications"),
+    }
+}
+
+/// The newest report notification's url for this user — where the notification sends them.
+async fn newest_report_url(db: &PgPool, user_id: i64) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT url FROM notification WHERE user_id = $1 AND notif_type = 20 \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .expect("read the notification url")
+}
+
+async fn report_post_locally(client: &reqwest::Client, token: &str, post_id: i64) -> Value {
+    let resp = client
+        // The alpha router's report endpoint (main.rs:1355 `/post/report`, nested at
+        // `/api/alpha`), the same one the older test above uses.
+        .post(format!("{}/api/alpha/post/report", base_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"post_id": post_id, "reason": "reported by a test"}))
+        .send()
+        .await
+        .expect("report the post");
+    assert!(
+        resp.status().is_success(),
+        "report post: {}",
+        resp.status()
+    );
+    resp.json().await.unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn test_a_local_post_report_notifies_every_moderator_and_nobody_else() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (_owner, owner_token) = register(&client, "repreowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+
+    // A second moderator, and an onlooker in neither role.
+    let (mod_name, _mod_token) = register(&client, "repremod").await;
+    let mod_id = user_id_of(&db, &mod_name).await;
+    add_moderator(&client, &owner_token, community_id, mod_id).await;
+    let (bystander, bystander_token) = register(&client, "repreby").await;
+    let bystander_id = user_id_of(&db, &bystander).await;
+
+    report_post_locally(&client, &bystander_token, post_id).await;
+
+    for who in [mod_id, user_id_of(&db, &_owner).await] {
+        assert_eq!(
+            report_notifications(&db, who, Some("post_reported")).await,
+            1,
+            "user {who} should have been told the post was reported"
+        );
+    }
+    assert_eq!(
+        newest_report_url(&db, mod_id).await.as_deref(),
+        Some(format!("{}/post/{post_id}", self_base(&client, &_owner).await).as_str()),
+        "the moderator is sent to the reported post itself"
+    );
+    assert_eq!(
+        report_notifications(&db, bystander_id, None).await,
+        0,
+        "someone who is neither a moderator nor an admin is told nothing"
+    );
+    let title: Option<String> = sqlx::query_scalar(
+        "SELECT title FROM notification WHERE user_id = $1 AND subtype = 'post_reported'",
+    )
+    .bind(mod_id)
+    .fetch_optional(&db)
+    .await
+    .expect("read the notification's title");
+    assert_eq!(
+        title.as_deref(),
+        Some("A post has been reported"),
+        "the notification says what was reported"
+    );
+
+    // The invariant: whoever was notified can read the queue this notification links to.
+    let resp = client
+        .get(format!(
+            "{}/api/communities/{}/reports",
+            base_url(),
+            community_id
+        ))
+        .header("Authorization", format!("Bearer {_mod_token}"))
+        .send()
+        .await
+        .expect("read the community's reports");
+    assert!(
+        resp.status().is_success(),
+        "a notified moderator must be able to read the report: {}",
+        resp.status()
+    );
+}
+
+#[tokio::test]
+async fn test_a_communitys_owner_is_told_even_without_a_member_row() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    // `create_community` goes through the API, which inserts the creator as a `role = 3`
+    // member (`community.rs:649`), so the owner arm of the recipient rule is invisible from
+    // there — and invisible on a hand-written row too unless a test writes one. A community
+    // row inserted directly is exactly what a live fixture (and an admin's own SQL) produces.
+    let (owner, owner_token) = register(&client, "reprfounder").await;
+    let owner_id = user_id_of(&db, &owner).await;
+    let community_id: i64 = sqlx::query_scalar(
+        "INSERT INTO community (name, title, description, user_id) \
+         VALUES ($1, 'Hand-written', 'no member row for the owner', $2) RETURNING id",
+    )
+    .bind(unique("handlerowned"))
+    .bind(owner_id)
+    .fetch_one(&db)
+    .await
+    .expect("insert the community by hand");
+    let post_id = create_post(&client, &owner_token, community_id).await;
+
+    let (_reporter, reporter_token) = register(&client, "reprfounderrep").await;
+    report_post_locally(&client, &reporter_token, post_id).await;
+
+    assert_eq!(
+        report_notifications(&db, owner_id, Some("post_reported")).await,
+        1,
+        "the community's owner is a moderator of it even with no member row to say so"
+    );
+}
+
+#[tokio::test]
+async fn test_a_comment_report_notifies_the_moderators_with_the_comment_link() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "reprcreply").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let reply_id = create_reply(&client, &owner_token, post_id, None).await;
+    let (mod_name, _mod_token) = register(&client, "reprcreplymod").await;
+    let mod_id = user_id_of(&db, &mod_name).await;
+    add_moderator(&client, &owner_token, community_id, mod_id).await;
+
+    // A comment report is a different writer (`comment.rs::report_comment`) reaching the same
+    // routing rule, and it must land on the comment rather than the post.
+    let (_reporter, reporter_token) = register(&client, "reprcreplyrep").await;
+    let resp = client
+        .post(format!("{}/api/comments/{}/report", base_url(), reply_id))
+        .header("Authorization", format!("Bearer {reporter_token}"))
+        .json(&json!({"reasons": "abusive"}))
+        .send()
+        .await
+        .expect("report the comment");
+    assert!(
+        resp.status().is_success(),
+        "report comment: {}",
+        resp.status()
+    );
+
+    assert_eq!(
+        report_notifications(&db, mod_id, Some("comment_reported")).await,
+        1,
+        "a reported comment reaches the community's moderators"
+    );
+    let (title, url): (String, String) = sqlx::query_as(
+        "SELECT title, url FROM notification WHERE user_id = $1 AND subtype = 'comment_reported'",
+    )
+    .bind(mod_id)
+    .fetch_one(&db)
+    .await
+    .expect("read the comment notification");
+    assert_eq!(title, "A comment has been reported");
+    assert_eq!(
+        url,
+        format!("{}/comment/{}", self_base(&client, &owner).await, reply_id),
+        "the moderator is sent to the comment itself"
+    );
+}
+
+#[tokio::test]
+async fn test_a_remote_flag_on_a_post_notifies_the_communitys_moderators() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "reprerowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let (mod_name, _mod_token) = register(&client, "reprermod").await;
+    let mod_id = user_id_of(&db, &mod_name).await;
+    add_moderator(&client, &owner_token, community_id, mod_id).await;
+
+    let base = self_base(&client, &owner).await;
+    let remote = register_remote(&db, "reprerflag").await;
+    let status = deliver(
+        &client,
+        &remote,
+        json!({
+            "id": format!("{}/activities/flag/{}", remote.url, unique("f")),
+            "type": "Flag",
+            "actor": remote.url,
+            "object": post_url(&base, post_id),
+            "summary": "this breaks the rules",
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "Flag delivered: {status}");
+
+    assert_eq!(
+        report_notifications(&db, mod_id, Some("post_reported")).await,
+        1,
+        "a report from a peer must reach the community's moderators too"
+    );
+}
+
+#[tokio::test]
+async fn test_a_user_report_reaches_the_admins_and_no_moderators() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "reprurowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let (mod_name, _mod_token) = register(&client, "reprurmod").await;
+    let mod_id = user_id_of(&db, &mod_name).await;
+    add_moderator(&client, &owner_token, community_id, mod_id).await;
+    // A third user with the admin role, and a fourth to be reported.
+    let (admin_name, _admin_token) = register(&client, "repruradmin").await;
+    let admin_id = user_id_of(&db, &admin_name).await;
+    make_admin(&db, &client, &admin_name).await;
+    let (suspect, _suspect_token) = register(&client, "reprursuspect").await;
+
+    let base = self_base(&client, &owner).await;
+    let remote = register_remote(&db, "reprurflag").await;
+    // A reported *user*: upstream's second implemented kind (`util.py:3288`), and one whose
+    // report names no community at all.
+    let status = deliver(
+        &client,
+        &remote,
+        json!({
+            "id": format!("{}/activities/flag-user/{}", remote.url, unique("f")),
+            "type": "Flag",
+            "actor": remote.url,
+            "object": format!("{base}/u/{suspect}"),
+            "summary": "harassment",
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "Flag delivered: {status}");
+
+    assert_eq!(
+        report_notifications(&db, admin_id, Some("user_reported")).await,
+        1,
+        "a report about a user goes to the instance's admins"
+    );
+    assert_eq!(
+        report_notifications(&db, mod_id, None).await,
+        0,
+        "a report about a user is not a community moderator's business"
+    );
+}
+
+#[tokio::test]
+async fn test_an_unmoderated_local_communitys_report_also_reaches_the_admins() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "reprumowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let (admin_name, _admin_token) = register(&client, "reprumadmin").await;
+    let admin_id = user_id_of(&db, &admin_name).await;
+    make_admin(&db, &client, &admin_name).await;
+    sqlx::query("UPDATE community SET un_moderated = TRUE WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .expect("mark the community un-moderated");
+
+    let (_reporter, reporter_token) = register(&client, "reprumreporter").await;
+    report_post_locally(&client, &reporter_token, post_id).await;
+
+    assert_eq!(
+        report_notifications(&db, admin_id, Some("post_reported")).await,
+        1,
+        "with no moderator able to act, the admins are told (upstream `util.py:3360`)"
+    );
+}
+
+#[tokio::test]
+async fn test_a_moderator_who_is_also_an_admin_is_told_once() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "repronce").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let owner_id = user_id_of(&db, &owner).await;
+    // The same person in both roles, in a community whose reports reach both lists.
+    make_admin(&db, &client, &owner).await;
+    sqlx::query("UPDATE community SET un_moderated = TRUE WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .expect("mark the community un-moderated");
+
+    let (_reporter, reporter_token) = register(&client, "reproncerep").await;
+    report_post_locally(&client, &reporter_token, post_id).await;
+
+    assert_eq!(
+        report_notifications(&db, owner_id, Some("post_reported")).await,
+        1,
+        "one event, one line in their list — the rule `mentions::notify_locals` already states"
+    );
+}
+
+#[tokio::test]
+async fn test_the_reports_tab_is_the_moderators_and_shows_only_their_community() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    // Community A, with a moderator and an open report.
+    let (owner_a, token_a) = register(&client, "reprtaba").await;
+    let community_a = create_community(&client, &token_a).await;
+    let post_a = create_post(&client, &token_a, community_a).await;
+    let (mod_a, mod_a_token) = register(&client, "reprtabmod").await;
+    let mod_a_id = user_id_of(&db, &mod_a).await;
+    add_moderator(&client, &token_a, community_a, mod_a_id).await;
+    let (_reporter, reporter_token) = register(&client, "reprtabrep").await;
+    report_post_locally(&client, &reporter_token, post_a).await;
+
+    // Community B, reported too: it must not appear in A's tab.
+    let (_owner_b, token_b) = register(&client, "reprtabb").await;
+    let community_b = create_community(&client, &token_b).await;
+    let post_b = create_post(&client, &token_b, community_b).await;
+    report_post_locally(&client, &reporter_token, post_b).await;
+
+    // A stranger gets nothing.
+    let (_stranger, stranger_token) = register(&client, "reprtabstr").await;
+    let refused = client
+        .get(format!(
+            "{}/api/communities/{}/reports",
+            base_url(),
+            community_a
+        ))
+        .header("Authorization", format!("Bearer {stranger_token}"))
+        .send()
+        .await
+        .expect("read as a stranger");
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "a non-moderator is refused, as upstream's `is_moderator() or is_admin()` does"
+    );
+
+    // A resolved report leaves the tab it was in (upstream reads `status = 0`,
+    // `routes.py:1832`). This must resolve the report **community A** filed: resolving B's
+    // only proves the community filter, which the assertions below already do.
+    sqlx::query("UPDATE report SET status = 3 WHERE suspect_post_id = $1")
+        .bind(post_a)
+        .execute(&db)
+        .await
+        .expect("resolve community A's report");
+
+    let resp = client
+        .get(format!(
+            "{}/api/communities/{}/reports",
+            base_url(),
+            community_a
+        ))
+        .header("Authorization", format!("Bearer {mod_a_token}"))
+        .send()
+        .await
+        .expect("read as the moderator");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "moderator read ({status}): {body}");
+    let rows = body["reports"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !rows.iter().any(|r| r["suspect_post_id"].as_i64() == Some(post_a)),
+        "the community's own report is resolved, so the open tab does not list it: {body}"
+    );
+    assert!(
+        !rows.iter().any(|r| r["suspect_post_id"].as_i64() == Some(post_b)),
+        "another community's report is not listed at all: {body}"
+    );
+    let _ = (owner_a, community_b);
+}
+
+#[tokio::test]
+async fn test_the_reports_tab_splits_local_from_remote() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "reprsplit").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let local_post = create_post(&client, &owner_token, community_id).await;
+    let remote_post = create_post(&client, &owner_token, community_id).await;
+    let (_reporter, reporter_token) = register(&client, "reprsplitrep").await;
+    report_post_locally(&client, &reporter_token, local_post).await;
+
+    let base = self_base(&client, &owner).await;
+    let remote = register_remote(&db, "reprsplitflag").await;
+    deliver(
+        &client,
+        &remote,
+        json!({
+            "id": format!("{}/activities/flag/{}", remote.url, unique("f")),
+            "type": "Flag",
+            "actor": remote.url,
+            "object": post_url(&base, remote_post),
+            "summary": "from a peer",
+        }),
+    )
+    .await;
+
+    let read = |filter: &'static str| {
+        let client = client.clone();
+        let token = owner_token.clone();
+        async move {
+            let resp = client
+                .get(format!(
+                    "{}/api/communities/{}/reports?local_remote={}",
+                    base_url(),
+                    community_id,
+                    filter
+                ))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+                .expect("read the filtered tab");
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            assert!(status.is_success(), "read {filter} ({status}): {body}");
+            body["reports"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| r["suspect_post_id"].as_i64())
+                .collect::<Vec<i64>>()
+        }
+    };
+
+    let local = read("local").await;
+    let remote = read("remote").await;
+    assert!(
+        local.contains(&local_post) && !local.contains(&remote_post),
+        "the local tab shows what was reported here: {local:?}"
+    );
+    assert!(
+        remote.contains(&remote_post) && !remote.contains(&local_post),
+        "the remote tab shows what arrived from a peer: {remote:?}"
+    );
 }

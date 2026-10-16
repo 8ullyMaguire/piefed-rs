@@ -1090,7 +1090,7 @@ pub async fn report_comment(
     });
 
     // Insert report with type=2 (comment report)
-    sqlx::query(
+    let report_id: i64 = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO report (
             reasons, description, type, reporter_id,
@@ -1099,6 +1099,7 @@ pub async fn report_comment(
             created_at, updated
         )
         VALUES ($1, $2, 2, $3, $4, $5, $6, $7, NOW(), NOW())
+        RETURNING id
         "#,
     )
     .bind(reasons)
@@ -1108,8 +1109,15 @@ pub async fn report_comment(
     .bind(existing.user_id)
     .bind(existing.community_id)
     .bind(existing.community_id)
-    .execute(&pool)
+    .fetch_one(&pool)
     .await?;
+    // A report reached nobody before this: route it to the community's moderators.
+    // The report is already stored: a notification that fails must not turn a
+    // recorded report into an error for the person who filed it.
+    if let Err(e) = crate::community::notify_report(&pool, report_id).await {
+        tracing::warn!(report_id, error = %e, "report stored, but notifying its readers failed");
+    }
+
 
     // Increment reports counter on the comment
     sqlx::query("UPDATE post_reply SET reports = reports + 1 WHERE id = $1")
