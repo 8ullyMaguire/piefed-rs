@@ -724,7 +724,7 @@ pub async fn move_post_to_community(
         Some(actor_user_id),
         None,
         Some(reason.as_str()),
-        false,
+        via_ap,
     )
     .await?;
 
