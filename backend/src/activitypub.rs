@@ -2308,10 +2308,11 @@ async fn find_community_for_activity(
                 r#"
                 SELECT c.id, c.name, c.ap_profile_id
                 FROM post p JOIN community c ON c.id = p.community_id
-                WHERE p.ap_id = $1
+                WHERE p.ap_id = $1 OR p.id = $2
                 "#,
             )
             .bind(in_reply_to)
+            .bind(local_id_from(in_reply_to, "/post/"))
             .fetch_optional(pool)
             .await?;
             if via_post.is_some() {
@@ -2321,10 +2322,11 @@ async fn find_community_for_activity(
                 r#"
                 SELECT c.id, c.name, c.ap_profile_id
                 FROM post_reply pr JOIN community c ON c.id = pr.community_id
-                WHERE pr.ap_id = $1
+                WHERE pr.ap_id = $1 OR pr.id = $2
                 "#,
             )
             .bind(in_reply_to)
+            .bind(local_id_from(in_reply_to, "/comment/"))
             .fetch_optional(pool)
             .await?;
             if via_reply.is_some() {
@@ -2501,13 +2503,27 @@ async fn handle_undo(
                 _ => {}
             }
         }
-    } else if inner_type == "Like" {
-        // remove the like vote
-        let object_id = inner
-            .and_then(|o| o.get("object"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let _ = remove_like(pool, remote_actor.id, object_id).await;
+    } else if matches!(inner_type, "Like" | "Dislike" | "EmojiReact") {
+        // The vote row is only half of a vote: `score`, `up_votes`, `down_votes` and (for a
+        // post) the ranking are derived from the rows, and every one of them is read by the
+        // listing's ordering and by the collapse and hide rules. Deleting the row and walking
+        // away left all of them counting a vote that no longer existed — a remote upvote that
+        // was later taken back inflated a score for ever. `handle_like`, `handle_dislike` and
+        // the local vote paths all recompute through the same two functions, which is the
+        // reason the removal does too.
+        let ap_id = object_ap_id(inner.unwrap_or(&Value::Null));
+        match remove_like(pool, remote_actor.id, &ap_id).await? {
+            Some((is_post, id)) => {
+                if is_post {
+                    crate::voting::update_post_vote_counts(pool, id).await?;
+                } else {
+                    crate::voting::update_comment_vote_counts(pool, id).await?;
+                }
+            }
+            None => {
+                tracing::debug!(ap_id = %ap_id, "Undo of a vote this actor had not cast");
+            }
+        }
     }
 
     log_activity(
@@ -2523,30 +2539,316 @@ async fn handle_undo(
     Ok(())
 }
 
-async fn remove_like(pool: &PgPool, user_id: i64, ap_id: &str) -> AppResult<()> {
-    // post_vote
-    let affected = sqlx::query(
+/// Handle a Dislike (downvote) activity.
+///
+/// Upstream's `process_downvote` (`app/activitypub/routes.py:2376`). Its guards are the
+/// substance: it refuses when the receiving community does not accept downvotes, when the
+/// sender's instance is banned, when the author has blocked the sender, or when the sender is
+/// over the daily vote quota. All of those exist here and are *the same functions a local
+/// downvote goes through* — `voting::check_downvote_allowed` (the community's
+/// `downvote_accept_mode`), `voting::check_vote_quota`, `admin::instance_is_banned` — so the
+/// two doors cannot disagree about who may downvote what. The one narrowing: upstream also
+/// consults a per-user block list, which this port does not keep, and that is named here
+/// rather than approximated.
+///
+/// Unlike `handle_like`, an unaccepted downvote is *ignored* rather than an error: the sender
+/// is a stranger and the activity is theirs, so a refusal is logged and the request still
+/// succeeds — upstream's shape too (`APLOG_IGNORED`, 'Cannot downvote this').
+async fn handle_dislike(
+    pool: &PgPool,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let activity_id = activity
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ap_id = object_ap_id(activity);
+    let refused = |reason: &str| format!("Dislike ignored: {}", reason);
+
+    let mut target: Option<(bool, i64, i64)> = None; // (is_post, id, community_id)
+    if let Some((id, community_id)) = sqlx::query_as::<_, (i64, Option<i64>)>(
+        "SELECT id, community_id FROM post WHERE ap_id = $1 OR id = $2",
+    )
+    .bind(&ap_id)
+    .bind(local_id_from(&ap_id, "/post/"))
+    .fetch_optional(pool)
+    .await?
+    {
+        if let Some(cid) = community_id {
+            target = Some((true, id, cid));
+        }
+    } else if let Some((id, community_id)) = sqlx::query_as::<_, (i64, Option<i64>)>(
+        "SELECT pr.id, p.community_id FROM post_reply pr JOIN post p ON p.id = pr.post_id \
+         WHERE pr.ap_id = $1 OR pr.id = $2",
+    )
+    .bind(&ap_id)
+    .bind(local_id_from(&ap_id, "/comment/"))
+    .fetch_optional(pool)
+    .await?
+    {
+        if let Some(cid) = community_id {
+            target = Some((false, id, cid));
+        }
+    }
+
+    let Some((is_post, id, community_id)) = target else {
+        log_activity(pool, &activity_id, "Dislike", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    };
+
+    let banned = crate::instance_health::instance_is_banned(pool, remote_actor.instance_id).await?;
+    let allowed = crate::voting::check_downvote_allowed(pool, remote_actor.id, community_id)
+        .await
+        .is_ok();
+    let within_quota = crate::voting::check_vote_quota(pool, remote_actor.id)
+        .await
+        .is_ok();
+    if banned || !allowed || !within_quota {
+        let why = if banned {
+            "sender's instance is banned".to_string()
+        } else if !allowed {
+            refused("community does not accept this downvote")
+        } else {
+            refused("sender is over the daily vote quota")
+        };
+        tracing::debug!(ap_id = %ap_id, reason = %why, "inbound Dislike ignored");
+        log_activity(pool, &activity_id, "Dislike", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    }
+
+    if is_post {
+        sqlx::query(
+            r#"INSERT INTO post_vote (user_id, post_id, value, created_at, ap_id)
+               VALUES ($1, $2, -1, NOW(), $3)
+               ON CONFLICT (user_id, post_id) DO UPDATE SET value = -1"#,
+        )
+        .bind(remote_actor.id)
+        .bind(id)
+        .bind(&activity_id)
+        .execute(pool)
+        .await?;
+        crate::voting::update_post_vote_counts(pool, id).await?;
+    } else {
+        sqlx::query(
+            r#"INSERT INTO post_reply_vote (user_id, post_reply_id, value, created_at, ap_id)
+               VALUES ($1, $2, -1, NOW(), $3)
+               ON CONFLICT (user_id, post_reply_id) DO UPDATE SET value = -1"#,
+        )
+        .bind(remote_actor.id)
+        .bind(id)
+        .bind(&activity_id)
+        .execute(pool)
+        .await?;
+        crate::voting::update_comment_vote_counts(pool, id).await?;
+    }
+
+    log_activity(pool, &activity_id, "Dislike", remote_actor.instance_id, false,
+                 Some(activity), "processed").await?;
+    Ok(())
+}
+
+/// Handle a PollVote activity.
+///
+/// Upstream's `process_poll_vote` (`app/activitypub/routes.py:2399`): the activity names the
+/// *post* and carries `choice_text`, and the choice is found by matching that text within that
+/// post. The write goes through `poll::cast_votes`, the same function the local
+/// `POST /api/polls/vote` endpoint calls, so a remote vote counts exactly like one cast here —
+/// including its single-choice behaviour (a voter's earlier choice on that post is replaced)
+/// and the recount of every choice's `vote_count`.
+///
+/// An unresolvable post or choice is ignored and logged, an activity for a banned instance is
+/// ignored, and there is no quota check because upstream has none here (its poll branch checks
+/// only the ban).
+async fn handle_poll_vote(
+    pool: &PgPool,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let activity_id = activity
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ap_id = object_ap_id(activity);
+    let choice_text = activity
+        .get("choice_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let post_id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM post WHERE ap_id = $1 OR id = $2")
+        .bind(&ap_id)
+        .bind(local_id_from(&ap_id, "/post/"))
+        .fetch_optional(pool)
+        .await?;
+    let choice_id: Option<i64> = match post_id {
+        Some(pid) if !choice_text.is_empty() => {
+            sqlx::query_scalar("SELECT id FROM poll_choice WHERE post_id = $1 AND body = $2")
+                .bind(pid)
+                .bind(&choice_text)
+                .fetch_optional(pool)
+                .await?
+        }
+        _ => None,
+    };
+
+    let status = match choice_id {
+        Some(cid) if !crate::instance_health::instance_is_banned(pool, remote_actor.instance_id).await? => {
+            crate::poll::cast_votes(pool, remote_actor.id, &[cid], true).await?;
+            "processed"
+        }
+        _ => "ignored",
+    };
+
+    log_activity(pool, &activity_id, "PollVote", remote_actor.instance_id, false,
+                 Some(activity), status).await?;
+    Ok(())
+}
+
+/// Remove a remote actor's vote from whichever object an `ap_id` names, and say which.
+///
+/// The return value exists because the caller has to recompute the object's derived counters
+/// and cannot know which table to touch otherwise. It finds the row first rather than
+/// `DELETE … USING`, which reports only how many rows went and not which object they belonged
+/// to — and it now also covers `EmojiReact` and `Dislike`, which live in the same row as a
+/// `Like` with a different `value`.
+async fn remove_like(pool: &PgPool, user_id: i64, ap_id: &str) -> AppResult<Option<(bool, i64)>> {
+    let post_id: Option<i64> = sqlx::query_scalar(
         r#"
-        DELETE FROM post_vote USING post
-        WHERE post.id = post_vote.post_id AND post.ap_id = $1 AND post_vote.user_id = $2
+        SELECT pv.post_id FROM post_vote pv
+        JOIN post p ON p.id = pv.post_id
+        WHERE (p.ap_id = $1 OR p.id = $3) AND pv.user_id = $2
         "#,
     )
     .bind(ap_id)
     .bind(user_id)
+    .bind(local_id_from(ap_id, "/post/"))
+    .fetch_optional(pool)
+    .await?;
+    if let Some(id) = post_id {
+        sqlx::query("DELETE FROM post_vote WHERE post_id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+        return Ok(Some((true, id)));
+    }
+
+    let reply_id: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT prv.post_reply_id FROM post_reply_vote prv
+        JOIN post_reply pr ON pr.id = prv.post_reply_id
+        WHERE (pr.ap_id = $1 OR pr.id = $3) AND prv.user_id = $2
+        "#,
+    )
+    .bind(ap_id)
+    .bind(user_id)
+    .bind(local_id_from(ap_id, "/comment/"))
+    .fetch_optional(pool)
+    .await?;
+    if let Some(id) = reply_id {
+        sqlx::query("DELETE FROM post_reply_vote WHERE post_reply_id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+        return Ok(Some((false, id)));
+    }
+    Ok(None)
+}
+
+/// The `ap_id` an activity points at, however the sender wrapped it.
+///
+/// `object` is usually a URL string but is sometimes an object with an `id` (and Lemmy wraps
+/// votes inside an `Announce`), so every vote handler needs the same unwrapping. Factored out
+/// when the second and third handlers needed it, so the three cannot disagree.
+/// The local row a URL names, when the URL is one of OURS.
+///
+/// This port serves its own content under an id it COMPUTES — `{base}/post/{id}`
+/// (`:434`), `{base}/comment/{id}` for a reply (`:557`) — because a locally-created row
+/// never gets an `ap_id`: that column is filled only for content that arrived from
+/// elsewhere. Every inbound handler resolved objects with `WHERE ap_id = $1`, so a peer
+/// that read one of our documents and named its `id` back — which is exactly what a vote,
+/// a reply, a boost and an Undo all do — matched nothing, and the activity was dropped as
+/// unknown. Inbound federation therefore only ever worked for content that had itself been
+/// federated in: a remote could vote on a post this instance had mirrored, and never on one
+/// of ours.
+///
+/// The URL is parsed only when its origin is this instance's own base, so a peer cannot
+/// have its own `/post/5` read as ours. `base_url()` is the same function the documents are
+/// emitted with, which is the point: the two halves of federation share one naming.
+fn local_id_from(url: &str, prefix: &str) -> Option<i64> {
+    let base = base_url();
+    let rest = url.strip_prefix(base.as_str())?.strip_prefix(prefix)?;
+    rest.trim_end_matches('/').split('/').next()?.parse::<i64>().ok()
+}
+
+
+fn object_ap_id(activity: &Value) -> String {
+    let direct =
+        first_string(activity.get("object").unwrap_or(&Value::Null)).unwrap_or_default();
+    if !direct.is_empty() {
+        return direct;
+    }
+    activity
+        .get("object")
+        .and_then(|o| o.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Record a remote actor's reaction in the store this port keeps and serves.
+///
+/// Idempotent, not toggling, which is the difference between this and the local
+/// `POST /api/reactions`: an inbound `EmojiReact` states a fact and may be delivered more than
+/// once, while the local endpoint is a button. The shape is the local one
+/// (`{"<emoji>": ["<user id>", ...]}`), so a reaction that arrives from a peer renders beside
+/// one cast here.
+async fn record_remote_reaction(
+    pool: &PgPool,
+    post: bool,
+    id: i64,
+    emoji: &str,
+    user_id: i64,
+) -> AppResult<()> {
+    let current: Option<sqlx::types::Json<Value>> = if post {
+        sqlx::query_scalar("SELECT emoji_reactions FROM post WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+    } else {
+        sqlx::query_scalar("SELECT emoji_reactions FROM post_reply WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+    };
+    let mut reactions = current.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let user = user_id.to_string();
+    let entry = reactions
+        .as_object_mut()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("emoji_reactions is not an object")))?
+        .entry(emoji.to_string())
+        .or_insert_with(|| json!([]));
+    if let Some(arr) = entry.as_array_mut() {
+        if !arr.iter().any(|v| v.as_str() == Some(&user)) {
+            arr.push(json!(user));
+        }
+    }
+    let table = if post { "post" } else { "post_reply" };
+    sqlx::query(&format!(
+        "UPDATE {} SET emoji_reactions = $1 WHERE id = $2",
+        table
+    ))
+    .bind(sqlx::types::Json(&reactions))
+    .bind(id)
     .execute(pool)
     .await?;
-    if affected.rows_affected() == 0 {
-        sqlx::query(
-            r#"
-            DELETE FROM post_reply_vote USING post_reply
-            WHERE post_reply.id = post_reply_vote.post_reply_id AND post_reply.ap_id = $1 AND post_reply_vote.user_id = $2
-            "#,
-        )
-        .bind(ap_id)
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-    }
     Ok(())
 }
 
@@ -2561,23 +2863,33 @@ async fn handle_like(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let object_id =
-        first_string(activity.get("object").unwrap_or(&Value::Null)).unwrap_or_default();
+    // `EmojiReact` carries its emoji in `content` (`app/activitypub/routes.py:2356`). Upstream
+    // stores it on the vote; there is no `post_vote.emoji` here, so it goes to the reaction
+    // store this port already keeps and serves, which otherwise had no inbound door at all.
+    let emoji = activity
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let ap_id = if object_id.is_empty() {
-        activity
-            .get("object")
-            .and_then(|o| o.get("id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    } else {
-        object_id
-    };
+    let ap_id = object_ap_id(activity);
 
-    // Try post first
-    let post: Option<(i64,)> = sqlx::query_as("SELECT id FROM post WHERE ap_id = $1")
+    // Upstream refuses an upvote from a banned instance as well as a downvote:
+    // `if can_upvote(user, liked.community) and not instance_banned(user.instance.domain)`
+    // (`app/activitypub/routes.py:2350`). This is the door a defederated instance would
+    // otherwise still use to move a score.
+    if crate::instance_health::instance_is_banned(pool, remote_actor.instance_id).await? {
+        tracing::debug!(ap_id = %ap_id, "inbound Like ignored: sender's instance is banned");
+        log_activity(pool, &activity_id, "Like", remote_actor.instance_id, false, Some(activity),
+                     "ignored").await?;
+        return Ok(());
+    }
+
+    // Try post first. The `OR id = $2` is the resolver: a peer names the post by the id this
+    // instance served it under, which is computed from the row and never stored in `ap_id`.
+    let post: Option<(i64,)> = sqlx::query_as("SELECT id FROM post WHERE ap_id = $1 OR id = $2")
         .bind(&ap_id)
+        .bind(local_id_from(&ap_id, "/post/"))
         .fetch_optional(pool)
         .await?;
     if let Some((post_id,)) = post {
@@ -2593,15 +2905,20 @@ async fn handle_like(
         .bind(&activity_id)
         .execute(pool)
         .await?;
-        sqlx::query(
-            "UPDATE post SET up_votes = (SELECT COUNT(*) FROM post_vote WHERE post_id = $1 AND value = 1), score = (SELECT COALESCE(SUM(value),0) FROM post_vote WHERE post_id = $1) WHERE id = $1",
-        )
-        .bind(post_id)
-        .execute(pool)
-        .await?;
+        // The shared recompute, not an inline UPDATE: `voting::update_post_vote_counts` is
+        // what a LOCAL vote of the same value does, and it is also the only thing that calls
+        // `post::refresh_post_ranking`. The inline statement that used to be here set the
+        // counters but left `ranking` at its insert-time value, so a post upvoted from a peer
+        // counted in its score and sorted as though nobody had voted for it.
+        crate::voting::update_post_vote_counts(pool, post_id).await?;
+        if let Some(emoji) = emoji.as_deref() {
+            record_remote_reaction(pool, true, post_id, emoji, remote_actor.id).await?;
+        }
     } else {
-        let reply: Option<(i64,)> = sqlx::query_as("SELECT id FROM post_reply WHERE ap_id = $1")
+        let reply: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM post_reply WHERE ap_id = $1 OR id = $2")
             .bind(&ap_id)
+            .bind(local_id_from(&ap_id, "/comment/"))
             .fetch_optional(pool)
             .await?;
         if let Some((reply_id,)) = reply {
@@ -2617,6 +2934,14 @@ async fn handle_like(
             .bind(&activity_id)
             .execute(pool)
             .await?;
+            // The row alone is not the vote: a comment's score, its up/down counters and its
+            // ranking are read by the thread's ordering and by the collapse and hide rules,
+            // and none of them was updated here. A remote upvote on a reply used to be
+            // invisible to every one of them.
+            crate::voting::update_comment_vote_counts(pool, reply_id).await?;
+            if let Some(emoji) = emoji.as_deref() {
+                record_remote_reaction(pool, false, reply_id, emoji, remote_actor.id).await?;
+            }
         }
     }
 
@@ -2747,7 +3072,7 @@ async fn handle_create(
 
         // Find the parent post
         let parent: Option<(i64, Option<i64>, i32, Vec<i64>)> = sqlx::query_as(
-            "SELECT id, parent_id, depth, COALESCE(path, ARRAY[]::bigint[]) FROM post_reply WHERE ap_id = $1",
+            "SELECT id, parent_id, depth, COALESCE(path, ARRAY[]::bigint[]) FROM post_reply WHERE ap_id = $1 OR id = $2",
         )
         .bind(&in_reply)
         .fetch_optional(pool)
@@ -2761,8 +3086,10 @@ async fn handle_create(
                         .await?;
                 (post_id, Some(pid), depth + 1, path)
             } else {
-                let post_id: i64 = sqlx::query_scalar("SELECT id FROM post WHERE ap_id = $1")
+                let post_id: i64 =
+                    sqlx::query_scalar("SELECT id FROM post WHERE ap_id = $1 OR id = $2")
                     .bind(&in_reply)
+                    .bind(local_id_from(&in_reply, "/post/"))
                     .fetch_optional(pool)
                     .await?
                     .ok_or_else(|| AppError::BadRequest("Parent post not found".into()))?;
@@ -3017,10 +3344,15 @@ async fn handle_announce(
     let object_id =
         first_string(activity.get("object").unwrap_or(&Value::Null)).unwrap_or_default();
 
-    // Boost of a local post
+    // Boost of a local post — and it can now be one: this instance's own posts are served
+    // under an id computed from their row (`{base}/post/{id}`), never stored in `ap_id`, so
+    // this lookup could only ever match a post federated IN from elsewhere. The comment said
+    // "local post" while the query could not reach one.
     if !object_id.is_empty() {
-        let post: Option<(i64,)> = sqlx::query_as("SELECT id FROM post WHERE ap_id = $1")
+        let post: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM post WHERE ap_id = $1 OR id = $2")
             .bind(&object_id)
+            .bind(local_id_from(&object_id, "/post/"))
             .fetch_optional(pool)
             .await?;
         if let Some((post_id,)) = post {
@@ -3269,8 +3601,21 @@ pub async fn inbox(
         "Undo" => {
             handle_undo(&pool, &payload, &actor).await?;
         }
-        "Like" => {
+        // `EmojiReact` is an upvote in upstream too — `if core_activity['type'] == 'Like' or
+        // core_activity['type'] == 'EmojiReact':  # Upvote` (`app/activitypub/routes.py:1304`)
+        // — and upstream keeps the emoji on the vote row itself (`process_upvote` reads
+        // `request_json['content']` and passes it to `liked.vote(user, 'upvote', emoji)`).
+        // This schema has no `post_vote.emoji`, so the vote lands as the upvote upstream
+        // makes it and the emoji is recorded where this port keeps reactions
+        // (`post.emoji_reactions`, the same store the local reaction endpoint writes).
+        "Like" | "EmojiReact" => {
             handle_like(&pool, &payload, &actor).await?;
+        }
+        "Dislike" => {
+            handle_dislike(&pool, &payload, &actor).await?;
+        }
+        "PollVote" => {
+            handle_poll_vote(&pool, &payload, &actor).await?;
         }
         "Announce" => {
             handle_announce(&pool, &payload, &actor).await?;

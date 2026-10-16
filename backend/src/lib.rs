@@ -10,6 +10,8 @@ pub mod http_signature;
 pub mod instance_health;
 pub mod markdown;
 pub mod mentions;
+pub mod poll;
 pub mod post;
 pub mod routes;
 pub mod send_queue;
+pub mod voting;

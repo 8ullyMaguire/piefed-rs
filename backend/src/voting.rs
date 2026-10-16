@@ -58,10 +58,15 @@ fn validate_vote_value(value: i32) -> AppResult<()> {
 ///   * `members` — only community members (role ≥ 1) may downvote
 ///   * `trusted` — only trusted / long-standing members may downvote
 ///   * `no_one`  — downvotes are disabled entirely
+///     (spelled exactly `no_one` or `none`; the values are matched literally below, so
+///     `"no one"` with a space falls through to the default and is ALLOWED — which is
+///     how a caller that read this comment got an unreachable rule instead of an error)
 ///
 /// For `instance` mode, we treat it as "members" for now since instance-level
 /// trust is handled at the federation layer.
-async fn check_downvote_allowed(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
+/// Shared with the ActivityPub door: a downvote that arrives from a peer is accepted on the
+/// same terms as one cast here, so the two cannot drift apart.
+pub(crate) async fn check_downvote_allowed(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
     let mode: (String,) =
         sqlx::query_as("SELECT downvote_accept_mode FROM community WHERE id = $1")
             .bind(community_id)
@@ -91,7 +96,8 @@ async fn check_downvote_allowed(pool: &PgPool, user_id: i64, community_id: i64) 
 }
 
 /// Ensure the user hasn't exceeded the daily vote quota.
-async fn check_vote_quota(pool: &PgPool, user_id: i64) -> AppResult<()> {
+/// Shared with the ActivityPub door, for the same reason.
+pub(crate) async fn check_vote_quota(pool: &PgPool, user_id: i64) -> AppResult<()> {
     let today: NaiveDate = Utc::now().date_naive();
 
     let count: (i64,) = sqlx::query_as(
@@ -137,7 +143,10 @@ async fn check_vote_quota(pool: &PgPool, user_id: i64) -> AppResult<()> {
 /// a formula upstream does not have, into a column upstream sorts "hot" by only
 /// after using `post_ranking` — and the listing here read `ranking_scaled`, which
 /// nothing wrote. Two columns, two names, neither agreeing with upstream.
-async fn update_post_vote_counts(pool: &PgPool, post_id: i64) -> AppResult<()> {
+/// Shared with the ActivityPub door: a vote that arrives from a peer must leave the same
+/// row a local vote of the same value leaves, and the only way to guarantee that is for both
+/// to call this.
+pub(crate) async fn update_post_vote_counts(pool: &PgPool, post_id: i64) -> AppResult<()> {
     sqlx::query(
         r#"
         UPDATE post
@@ -239,7 +248,8 @@ async fn upsert_post_vote(
 // ──────────────────────── Comment vote helpers ─────────────────────────────
 
 /// Recalculate and persist comment vote counters + ranking in a single query.
-async fn update_comment_vote_counts(pool: &PgPool, comment_id: i64) -> AppResult<()> {
+/// Shared with the ActivityPub door, for the same reason as the post counterpart.
+pub(crate) async fn update_comment_vote_counts(pool: &PgPool, comment_id: i64) -> AppResult<()> {
     sqlx::query(
         r#"
         UPDATE post_reply
@@ -332,7 +342,10 @@ async fn upsert_comment_vote(
 
 // ──────────────────────── Public route handlers ────────────────────────────
 
-/// POST /api/vote/post — Vote on a post.
+/// POST /api/votes/post — Vote on a post.
+///
+/// (The route is nested at `/votes` in `main.rs:355`; the doc comment said
+/// `/api/vote/post`, and following it is how a fixture of mine got a 405.)
 ///
 /// Requires authentication. Validates vote value, checks community downvote
 /// policy, enforces a daily quota, then upserts with toggle semantics.
@@ -370,7 +383,7 @@ pub async fn vote_post(
     Ok(Json(VoteResponse { score, user_vote }))
 }
 
-/// POST /api/vote/comment — Vote on a comment (post_reply).
+/// POST /api/votes/comment — Vote on a comment (post_reply). Same nesting.
 ///
 /// Requires authentication. Same validation and toggle semantics as post voting.
 pub async fn vote_comment(

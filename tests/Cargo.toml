@@ -24,6 +24,10 @@ name = "ap_federation_tests"
 path = "integration/ap_federation_tests.rs"
 
 [[test]]
+name = "ap_vote_tests"
+path = "integration/ap_vote_tests.rs"
+
+[[test]]
 name = "unit_tests"
 path = "unit/api_tests.rs"
 

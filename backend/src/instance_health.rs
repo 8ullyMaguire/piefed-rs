@@ -298,12 +298,7 @@ pub async fn monitor_healthy_instances(pool: &PgPool, scheme: &str) -> AppResult
         }
         // `instance_banned(domain)`, and flipboard.com, are skipped before anything
         // else (`maintenance.py:542-545`).
-        let banned: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM banned_instances WHERE lower(domain) = lower($1))",
-        )
-        .bind(&candidate.domain)
-        .fetch_one(pool)
-        .await?;
+        let banned = domain_is_banned(pool, &candidate.domain).await?;
         if banned || candidate.domain == "flipboard.com" {
             outcome.banned += 1;
             continue;
@@ -463,5 +458,39 @@ mod tests {
         assert!(!is_liability(&site("Approval", false, false)));
         // a payload missing the fields declines to call anyone a liability
         assert!(!is_liability(&json!({"registration_mode": "Open"})));
+    }
+}
+
+/// Is this domain on the site's ban list? Case-insensitive, as upstream's `instance_banned` is.
+///
+/// Lives here because this module is compiled by BOTH the library and the binary, and the
+/// ActivityPub inbox needs the same answer the sweep does: upstream refuses to act on a vote
+/// from a banned instance (`app/activitypub/routes.py:2350`), so without one definition a
+/// defederated instance could still move a score.
+pub(crate) async fn domain_is_banned(pool: &PgPool, domain: &str) -> AppResult<bool> {
+    let banned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM banned_instances WHERE lower(domain) = lower($1))",
+    )
+    .bind(domain)
+    .fetch_one(pool)
+    .await?;
+    Ok(banned)
+}
+
+/// The same question for an instance row a caller already holds a reference to.
+///
+/// Takes an `Option` because a remote actor's `instance_id` is nullable in this schema, and
+/// "no instance on record" is not "banned" — refusing those votes would be a rule nobody wrote.
+pub(crate) async fn instance_is_banned(pool: &PgPool, instance_id: Option<i64>) -> AppResult<bool> {
+    let Some(instance_id) = instance_id else {
+        return Ok(false);
+    };
+    let domain: Option<String> = sqlx::query_scalar("SELECT domain FROM instance WHERE id = $1")
+        .bind(instance_id)
+        .fetch_optional(pool)
+        .await?;
+    match domain {
+        Some(d) => domain_is_banned(pool, &d).await,
+        None => Ok(false),
     }
 }
