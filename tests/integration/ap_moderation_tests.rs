@@ -2167,7 +2167,13 @@ async fn test_a_collection_this_instance_does_not_have_changes_nothing() {
     let appointed = register_remote(&db, "unknowncolltarget").await;
 
     for target in [
+        // Neither collection. The second one matters as much as the first: the recogniser derives
+        // the community by stripping `/featured`'s own length from the target, so a suffix of a
+        // *different* length leaves the community unresolvable and the branch is never reached —
+        // "/discover" is exactly that length, which is what makes the recogniser's negative case
+        // observable rather than merely absent.
         format!("{base}/c/{name}/feed"),
+        format!("{base}/c/{name}/discover"),
         format!("{base}/f/the-peers-feed"),
     ] {
         deliver(
