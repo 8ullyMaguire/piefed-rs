@@ -584,9 +584,16 @@ async fn negotiate_html(
         .map(|value| value.contains("text/html"))
         .unwrap_or(false);
 
-    // `/c/{name}` exactly: two slashes, nothing after the name.
+    // `/c/{name}`, `/u/{name}`, `/post/{id}` and `/comment/{id}` exactly: two slashes,
+    // nothing after the name or the id. The last two are the documents this instance
+    // *publishes* — `post_to_page` writes `{base}/post/{id}` as the object's own `id`
+    // (`activitypub.rs:434`), which is what a peer reads and dereferences — and `/u/{name}`
+    // is the profile page as well as the actor. Sub-resources stay ActivityPub for everyone.
     let path = req.uri().path();
-    let is_spa_page = path.starts_with("/c/") && path.matches('/').count() == 2;
+    let is_spa_page = ["/c/", "/u/", "/post/", "/comment/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        && path.matches('/').count() == 2;
 
     if wants_html && is_spa_page && req.method() == axum::http::Method::GET {
         // The SPA reads `location.pathname` itself, so the shell is all the
