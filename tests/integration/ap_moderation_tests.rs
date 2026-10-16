@@ -39,6 +39,11 @@
 //! | test_a_remote_undo_lock_reopens_a_post | the same for a post's `comments_enabled` | anything about a lock this instance itself applied |
 //! | test_a_stranger_cannot_unlock | a sender without the role reopens nothing and logs nothing | how the peer came to send it |
 //! | test_an_undo_lock_for_an_unknown_target_is_ignored | an id this instance never had is accepted and changes nothing | interop with a peer that names it differently |
+//! | test_a_peer_moves_their_own_post_between_communities | upstream's `Move` moves the post AND records a `via_ap` `move_post` row | that a particular peer sends `Move` this shape |
+//! | test_a_moderator_of_the_origin_moves_a_post | upstream's second branch: a moderator of the ORIGIN may move it, with no standing in the target | how the peer came to moderate the origin |
+//! | test_a_moderator_of_an_unrelated_community_cannot_move_a_post | the deliberate narrowing: naming a community the post is not in is refused | that upstream also refuses it (it does not — this port is stricter on purpose) |
+//! | test_a_stranger_cannot_move_a_post | a sender with no relation changes nothing and logs nothing | how the peer came to send it |
+//! | test_a_move_out_of_a_local_community_is_re_announced | upstream's re-announce: the move is delivered to the origin community's remote members | the behaviour when the origin is a community we mirror from a peer |
 
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -677,6 +682,317 @@ async fn modlog_rows(db: &PgPool, comment_id: i64) -> Vec<(String, bool, Option<
     .fetch_all(db)
     .await
     .expect("read the mod log")
+}
+
+// ---------------------------------------------------------------------------
+// Move — a peer moving a post between communities (upstream `routes.py:1547`)
+// ---------------------------------------------------------------------------
+
+/// Move the post's authorship to a remote actor, so a test can drive a `Move` as the post's
+/// own author. Upstream's first permission branch is exactly that comparison.
+async fn make_post_author(db: &PgPool, post_id: i64, user_id: i64) {
+    sqlx::query("UPDATE post SET user_id = $1 WHERE id = $2")
+        .bind(user_id)
+        .bind(post_id)
+        .execute(db)
+        .await
+        .expect("reassign the post's author");
+}
+
+async fn community_of(db: &PgPool, post_id: i64) -> i64 {
+    sqlx::query_scalar("SELECT community_id FROM post WHERE id = $1")
+        .bind(post_id)
+        .fetch_one(db)
+        .await
+        .expect("read the post's community")
+}
+
+/// Send a `Move` naming two communities this instance publishes, and say what the server did.
+async fn send_move(
+    client: &reqwest::Client,
+    actor: &Remote,
+    base: &str,
+    activity_id: &str,
+    post_id: i64,
+    origin: &str,
+    target: &str,
+) -> reqwest::StatusCode {
+    deliver(
+        client,
+        actor,
+        json!({
+            "id": activity_id,
+            "type": "Move",
+            "actor": actor.url,
+            "object": post_url(base, post_id),
+            "origin": origin,
+            "target": target,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_a_peer_moves_their_own_post_between_communities() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "moveauthor").await;
+    let source_id = create_community(&client, &owner_token).await;
+    let target_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, source_id).await;
+    let base = self_base(&client, &owner).await;
+    let source_name = community_name_of(&db, source_id).await;
+    let target_name = community_name_of(&db, target_id).await;
+
+    // The author needs no standing here — upstream's first branch is the author's own row.
+    let author = register_remote(&db, "movetheauthor").await;
+    make_post_author(&db, post_id, author.user_id).await;
+
+    let activity_id = format!("{}/activities/move/{}", author.url, unique("mv"));
+    let status = send_move(
+        &client,
+        &author,
+        &base,
+        &activity_id,
+        post_id,
+        &format!("{base}/c/{source_name}"),
+        &format!("{base}/c/{target_name}"),
+    )
+    .await;
+    assert!(status.is_success(), "Move delivered: {status}");
+
+    assert_eq!(
+        community_of(&db, post_id).await,
+        target_id,
+        "the post is in the target community"
+    );
+    let log = modlog_actions(&db, target_id).await;
+    assert!(
+        log.iter().any(|(action, via_ap)| action == "move_post" && *via_ap),
+        "the move is in the mod log, marked as arriving over ActivityPub: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_moderator_of_the_origin_moves_a_post() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "movemodowner").await;
+    let source_id = create_community(&client, &owner_token).await;
+    let target_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, source_id).await;
+    let base = self_base(&client, &owner).await;
+    let source_name = community_name_of(&db, source_id).await;
+    let target_name = community_name_of(&db, target_id).await;
+
+    // A moderator of the ORIGIN only. Upstream requires nothing of the target, and neither does
+    // this port — the mover is not a member of the target at all.
+    let mover = register_remote(&db, "moveoriginmod").await;
+    make_remote_mod(&db, mover.user_id, source_id).await;
+    assert_eq!(role_of(&db, mover.user_id, target_id).await, None);
+
+    let status = send_move(
+        &client,
+        &mover,
+        &base,
+        &format!("{}/activities/move/{}", mover.url, unique("mv")),
+        post_id,
+        &format!("{base}/c/{source_name}"),
+        &format!("{base}/c/{target_name}"),
+    )
+    .await;
+    assert!(status.is_success(), "Move delivered: {status}");
+    assert_eq!(
+        community_of(&db, post_id).await,
+        target_id,
+        "a moderator of the origin moved it, with no standing in the target"
+    );
+}
+
+#[tokio::test]
+async fn test_a_moderator_of_an_unrelated_community_cannot_move_a_post() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "moveunrelowner").await;
+    let source_id = create_community(&client, &owner_token).await;
+    let target_id = create_community(&client, &owner_token).await;
+    let elsewhere_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, source_id).await;
+    let base = self_base(&client, &owner).await;
+    let source_name = community_name_of(&db, source_id).await;
+    let target_name = community_name_of(&db, target_id).await;
+    let elsewhere_name = community_name_of(&db, elsewhere_id).await;
+
+    // A moderator — of a community the post is not in. Upstream would accept this, because it
+    // asks only whether the mover moderates the community NAMED as the origin; this port
+    // requires the named origin to be the community the post is actually in, so a peer cannot
+    // nominate a community they moderate and pull somebody else's post out of its home.
+    let mover = register_remote(&db, "moveunrelatedmod").await;
+    make_remote_mod(&db, mover.user_id, elsewhere_id).await;
+
+    let status = send_move(
+        &client,
+        &mover,
+        &base,
+        &format!("{}/activities/move/{}", mover.url, unique("mv")),
+        post_id,
+        &format!("{base}/c/{elsewhere_name}"),
+        &format!("{base}/c/{target_name}"),
+    )
+    .await;
+    assert!(status.is_success(), "Move accepted for processing: {status}");
+    assert_eq!(
+        community_of(&db, post_id).await,
+        source_id,
+        "the post did not move: the named origin is not its community"
+    );
+    assert!(
+        !modlog_actions(&db, target_id)
+            .await
+            .iter()
+            .any(|(action, _)| action == "move_post"),
+        "and nothing was logged against the target"
+    );
+}
+
+#[tokio::test]
+async fn test_a_stranger_cannot_move_a_post() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "movestrangerowner").await;
+    let source_id = create_community(&client, &owner_token).await;
+    let target_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, source_id).await;
+    let base = self_base(&client, &owner).await;
+    let source_name = community_name_of(&db, source_id).await;
+    let target_name = community_name_of(&db, target_id).await;
+
+    // Positive control in the same test: the AUTHOR may move it. Then the stranger may not.
+    let author = register_remote(&db, "movestrangerauthor").await;
+    let stranger = register_remote(&db, "movestranger").await;
+    make_post_author(&db, post_id, author.user_id).await;
+
+    let stranger_status = send_move(
+        &client,
+        &stranger,
+        &base,
+        &format!("{}/activities/move/{}", stranger.url, unique("mv")),
+        post_id,
+        &format!("{base}/c/{source_name}"),
+        &format!("{base}/c/{target_name}"),
+    )
+    .await;
+    assert!(
+        stranger_status.is_success(),
+        "a refused Move is still accepted for processing: {stranger_status}"
+    );
+    assert_eq!(
+        community_of(&db, post_id).await,
+        source_id,
+        "the stranger moved nothing"
+    );
+
+    let author_status = send_move(
+        &client,
+        &author,
+        &base,
+        &format!("{}/activities/move/{}", author.url, unique("mv")),
+        post_id,
+        &format!("{base}/c/{source_name}"),
+        &format!("{base}/c/{target_name}"),
+    )
+    .await;
+    assert!(author_status.is_success(), "author's Move: {author_status}");
+    assert_eq!(
+        community_of(&db, post_id).await,
+        target_id,
+        "the author's identical Move did work, so the refusal above was the rule and not a broken fixture"
+    );
+}
+
+#[tokio::test]
+async fn test_a_move_out_of_a_local_community_is_re_announced() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "moveannounceowner").await;
+    let source_id = create_community(&client, &owner_token).await;
+    let target_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, source_id).await;
+    let base = self_base(&client, &owner).await;
+    let source_name = community_name_of(&db, source_id).await;
+    let target_name = community_name_of(&db, target_id).await;
+
+    // Upstream re-announces when the ORIGIN community is local: the move is news to its
+    // followers. `enqueue_to_community_followers` delivers to the community's remote members,
+    // so the fixture is one remote member of the source community.
+    let author = register_remote(&db, "moveannounceauthor").await;
+    let follower = register_remote(&db, "moveannouncefollower").await;
+    make_post_author(&db, post_id, author.user_id).await;
+    sqlx::query(
+        "INSERT INTO community_member (user_id, community_id, role, joined) VALUES ($1, $2, 1, NOW()) \
+         ON CONFLICT (user_id, community_id) DO NOTHING",
+    )
+    .bind(follower.user_id)
+    .bind(source_id)
+    .execute(&db)
+    .await
+    .expect("add a remote member to the origin community");
+
+    // `register_remote` writes `ap_profile_id` but not `ap_public_url`, and the follower query
+    // filters on `ap_public_url IS NOT NULL` — so a remote member without it is a member the
+    // delivery path cannot see, and the first version of this test proved nothing.
+    sqlx::query("UPDATE \"user\" SET ap_public_url = ap_profile_id WHERE id = $1")
+        .bind(follower.user_id)
+        .execute(&db)
+        .await
+        .expect("publish the follower's profile URL");
+
+    // The preconditions the delivery path itself applies, asserted here: a fixture the code
+    // cannot see must report itself, rather than making the re-announce look broken.
+    let visible: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM community_member cm JOIN \"user\" u ON u.id = cm.user_id \
+         WHERE cm.community_id = $1 AND u.ap_public_url IS NOT NULL",
+    )
+    .bind(source_id)
+    .fetch_one(&db)
+    .await
+    .expect("count the community's visible remote members");
+    assert!(visible >= 1, "the follower is visible to the delivery query");
+    let origin_ap_id: Option<String> =
+        sqlx::query_scalar("SELECT ap_id FROM community WHERE id = $1")
+            .bind(source_id)
+            .fetch_one(&db)
+            .await
+            .expect("read the origin community's ap_id");
+    assert!(
+        origin_ap_id.is_none(),
+        "the origin community is local, so upstream re-announces: ap_id is {origin_ap_id:?}"
+    );
+
+    let activity_id = format!("{}/activities/move/{}", author.url, unique("mv"));
+    let status = send_move(
+        &client,
+        &author,
+        &base,
+        &activity_id,
+        post_id,
+        &format!("{base}/c/{source_name}"),
+        &format!("{base}/c/{target_name}"),
+    )
+    .await;
+    assert!(status.is_success(), "Move delivered: {status}");
+    assert_eq!(community_of(&db, post_id).await, target_id, "it moved");
+
+    let queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM send_queue WHERE payload->'body'->>'id' = $1")
+            .bind(&activity_id)
+            .fetch_one(&db)
+            .await
+            .expect("count the queued deliveries");
+    assert!(
+        queued >= 1,
+        "the move was re-announced to the origin community's remote members ({queued} queued)"
+    );
 }
 
 #[tokio::test]

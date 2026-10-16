@@ -688,6 +688,49 @@ impl ThreadView {
     }
 }
 
+/// Move a post into another community, and record who did it.
+///
+/// Both doors end the same way — the post's `community_id` changes and the mod log says who
+/// moved it and from where — so the effect lives here once and the two callers keep only their
+/// own permission rule: the local route (`post_move.rs`) requires a moderator of BOTH
+/// communities, while upstream's inbound rule (`app/activitypub/routes.py:1558`) accepts the
+/// post's author or a moderator of the origin. `via_ap` is the column that tells a moderator
+/// reading the log that the mover was a peer rather than somebody in this browser.
+///
+/// This is a `post.rs` function, and not a `post_move.rs` one, because the lib declares
+/// `post` and the bin declares both — the inbound handler is compiled into both crates.
+pub async fn move_post_to_community(
+    pool: &PgPool,
+    post_id: i64,
+    source_community_id: i64,
+    target_community_id: i64,
+    actor_user_id: i64,
+    via_ap: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE post SET community_id = $1 WHERE id = $2")
+        .bind(target_community_id)
+        .bind(post_id)
+        .execute(pool)
+        .await?;
+
+    let reason =
+        format!("Moved from community {source_community_id} to community {target_community_id}");
+    crate::modlog::add_modlog_entry(
+        pool,
+        "move_post",
+        Some(post_id),
+        None,
+        Some(target_community_id),
+        Some(actor_user_id),
+        None,
+        Some(reason.as_str()),
+        false,
+    )
+    .await?;
+
+    Ok(())
+}
+
 /// Whether this user is an instance admin.
 ///
 /// This lives in the **lib** because `ThreadView` does: the identical queries in

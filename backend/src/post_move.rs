@@ -78,32 +78,25 @@ pub async fn move_post(
         ));
     }
 
-    // 3. Require moderator of BOTH source and target communities
+    // 3. Require moderator of BOTH source and target communities.
+    //
+    // This is the LOCAL rule and it differs from upstream's inbound one on purpose: a
+    // self-service move is authorised by the standing the mover holds now, while an inbound
+    // `Move` was already authorised by the origin instance (and is often the post's own
+    // author, who needs no standing at all). Both doors share the effect below; only the
+    // permission rules differ, and each says why.
     require_community_mod(&pool, auth.user_id, source_community_id).await?;
     require_community_mod(&pool, auth.user_id, req.target_community_id).await?;
 
-    // 4. Move the post
-    sqlx::query("UPDATE post SET community_id = $1 WHERE id = $2")
-        .bind(req.target_community_id)
-        .bind(post_id_fetched)
-        .execute(&pool)
-        .await?;
-
-    // 5. Log the action in mod_log
-    sqlx::query(
-        r#"
-        INSERT INTO mod_log (action, post_id, community_id, user_id, reason, created_at)
-        VALUES ('move_post', $1, $2, $3, $4, NOW())
-        "#,
+    // 4. The effect, shared with the inbound `Move` door (`activitypub::handle_move`).
+    crate::post::move_post_to_community(
+        &pool,
+        post_id_fetched,
+        source_community_id,
+        req.target_community_id,
+        auth.user_id,
+        false,
     )
-    .bind(post_id_fetched)
-    .bind(req.target_community_id)
-    .bind(auth.user_id)
-    .bind(format!(
-        "Moved from community {} to community {}",
-        source_community_id, req.target_community_id
-    ))
-    .execute(&pool)
     .await?;
 
     Ok(Json(serde_json::json!({

@@ -3417,6 +3417,170 @@ async fn handle_flag_user(
 
 
 // ---------------------------------------------------------------------------
+// Move: a peer moving a post from one community into another
+// ---------------------------------------------------------------------------
+//
+// Upstream (`app/activitypub/routes.py:1547`) takes a `Move` whose `object` is a post, whose
+// `origin` and `target` are two communities' actor URLs, and moves it if the sender is the
+// post's author or a moderator of the origin community; when the origin community is one this
+// instance hosts, it then re-announces the move to that community's followers.
+//
+// What is expressed here, and where this port is deliberately narrower, named rather than
+// approximated:
+//
+// * The `object` must be a post **this instance hosts**. A mirrored post's URL belongs to the
+//   peer that wrote it, and moving somebody else's copy of it is not something this port can
+//   make sense of; the activity is logged as ignored.
+// * Upstream asks only that the mover moderates the community NAMED as the origin. This port
+//   requires the named origin to be the community the post is actually in, so a peer cannot
+//   nominate a community they moderate and pull another community's post out of its home.
+// * Upstream also accepts an instance admin; this schema has no instance-role table, so the
+//   admin branch is not expressible. That is narrower than upstream, not different.
+
+/// Resolve a community named by an inbound `Move`, and say whether it is one of ours.
+async fn community_by_actor_url(pool: &PgPool, url: &str) -> AppResult<Option<(i64, bool)>> {
+    let local = base_url();
+    let prefix = format!("{}/c/", local.trim_end_matches('/'));
+    if let Some(name) = url.strip_prefix(&prefix) {
+        let name = name.trim_end_matches('/');
+        let id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM community WHERE name = $1 AND banned = FALSE")
+                .bind(name)
+                .fetch_optional(pool)
+                .await?;
+        if let Some(id) = id {
+            return Ok(Some((id, true)));
+        }
+    }
+
+    // A community mirrored here from a peer publishes this URL as its `ap_profile_id` — and so
+    // does a LOCAL community, so which branch matched says nothing about locality. The row
+    // itself does: `ap_id IS NULL` is this crate's definition of a community that lives here.
+    let mirrored: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT id, (ap_id IS NULL) FROM community \
+         WHERE LOWER(ap_profile_id) = LOWER($1) AND banned = FALSE",
+    )
+    .bind(url)
+    .fetch_optional(pool)
+    .await?;
+    Ok(mirrored)
+}
+
+/// Log an inbound `Move` this instance does not act on.
+///
+/// A named helper rather than a closure: the first attempt was a closure capturing the
+/// activity, and it could not name its own lifetime (`lifetime may not live long enough`).
+async fn log_move_ignored(
+    pool: &PgPool,
+    activity_id: &str,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    log_activity(
+        pool,
+        activity_id,
+        "Move",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "ignored",
+    )
+    .await
+}
+
+async fn handle_move(
+    pool: &PgPool,
+    activity_id: &str,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<bool> {
+    let object = activity.get("object").and_then(|v| v.as_str()).unwrap_or("");
+    let origin = activity.get("origin").and_then(|v| v.as_str()).unwrap_or("");
+    let target = activity.get("target").and_then(|v| v.as_str()).unwrap_or("");
+
+    // The post, as this instance publishes it: `{base}/post/{id}` (the single-id form Round 55
+    // settled on).
+    let prefix = format!("{}/post/", base_url().trim_end_matches('/'));
+    let post_id: Option<i64> = object
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.split(['/', '#', '?']).next())
+        .and_then(|s| s.parse::<i64>().ok());
+
+    let Some(post_id) = post_id else {
+        // Not a post this instance hosts — see the note above.
+        log_move_ignored(pool, activity_id, activity, remote_actor).await?;
+        return Ok(true);
+    };
+
+    let post: Option<(i64, i64)> =
+        sqlx::query_as("SELECT community_id, user_id FROM post WHERE id = $1")
+            .bind(post_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((current_community_id, author_id)) = post else {
+        log_move_ignored(pool, activity_id, activity, remote_actor).await?;
+        return Ok(true);
+    };
+
+    let origin_resolved = community_by_actor_url(pool, origin).await?;
+    let target_resolved = community_by_actor_url(pool, target).await?;
+    let (Some((origin_id, origin_is_local)), Some((target_id, _))) =
+        (origin_resolved, target_resolved)
+    else {
+        log_move_ignored(pool, activity_id, activity, remote_actor).await?;
+        return Ok(true);
+    };
+
+    if origin_id == target_id {
+        log_move_ignored(pool, activity_id, activity, remote_actor).await?;
+        return Ok(true);
+    }
+
+    let allowed = author_id == remote_actor.id
+        || (current_community_id == origin_id
+            && crate::community::is_community_mod(pool, remote_actor.id, origin_id).await?);
+
+    if !allowed {
+        tracing::debug!(
+            actor = %remote_actor.user_name,
+            post_id,
+            "inbound Move refused: the sender is neither the post's author nor a moderator of the community the post is in"
+        );
+        log_move_ignored(pool, activity_id, activity, remote_actor).await?;
+        return Ok(true);
+    }
+
+    crate::post::move_post_to_community(
+        pool,
+        post_id,
+        origin_id,
+        target_id,
+        remote_actor.id,
+        true,
+    )
+    .await?;
+
+    // Upstream re-announces when the ORIGIN community is local: the move is news to its
+    // followers. A community mirrored from a peer has its own home to announce from, and this
+    // instance has no standing to speak for it.
+    if origin_is_local {
+        enqueue_to_community_followers(pool, origin_id, activity).await?;
+    }
+
+    log_activity(
+        pool,
+        activity_id,
+        "Move",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
 // Add / Remove: who is a moderator here, and what is stuck at the top
 // ---------------------------------------------------------------------------
 //
@@ -4837,6 +5001,12 @@ pub async fn inbox(
         }
         "Remove" => {
             handle_collection_change(&pool, &ap_id, &payload, &actor, false).await?;
+        }
+        // Upstream's `Move` (`routes.py:1547`) — a post changing communities. `Move` carries
+        // two meanings upstream (account migration too); see `handle_move` for which one this
+        // is and what it does with the other.
+        "Move" => {
+            handle_move(&pool, &ap_id, &payload, &actor).await?;
         }
         // Upstream's `ChooseAnswer` (`routes.py:2426`): the author of a question, a community
         // moderator or an instance admin picks one reply as the answer.
