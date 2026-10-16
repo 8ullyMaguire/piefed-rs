@@ -24,11 +24,21 @@ fn base_url() -> String {
 }
 
 fn unique(prefix: &str) -> String {
-    let n = std::time::SystemTime::now()
+    // Millisecond resolution collides reliably under a parallel run: every test that starts in
+    // the same millisecond gets one name. Nanoseconds plus a counter do not.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_millis();
-    format!("{prefix}_{n}")
+        .as_nanos();
+    format!(
+        "{}_{}_{:x}_{}",
+        prefix,
+        std::process::id(),
+        ts as u64,
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 async fn register(client: &reqwest::Client, username: &str) -> String {

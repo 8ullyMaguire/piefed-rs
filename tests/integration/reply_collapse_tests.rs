@@ -35,11 +35,23 @@ fn base_url() -> String {
 }
 
 fn unique(suffix: &str) -> String {
+    // The clock alone is not enough: two threads can read the same tick under a coarse clock,
+    // and a duplicate name is a 500 from the unique index rather than a test failure you can
+    // read (observed as `community_name_key`, "Database error"). The counter makes uniqueness
+    // within this process a property of the code rather than of the clock's resolution.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{}_{}_{:x}", suffix, std::process::id(), ts as u64)
+    format!(
+        "{}_{}_{:x}_{}",
+        suffix,
+        std::process::id(),
+        ts as u64,
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 async fn register(client: &reqwest::Client, suffix: &str) -> (String, String) {

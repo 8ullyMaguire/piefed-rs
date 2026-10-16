@@ -38,13 +38,22 @@ async fn pool() -> PgPool {
 }
 
 fn unique(suffix: &str) -> String {
+    // The clock alone is not enough: two threads can read the same tick under a coarse clock,
+    // and a duplicate name is a 500 from the unique index rather than a readable test failure
+    // (observed as `community_name_key`, "Database error"). The counter makes uniqueness within
+    // this process a property of the code rather than of the clock's resolution.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     format!(
-        "{}_{}",
+        "{}_{}_{:x}_{}",
         suffix,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        std::process::id(),
+        ts as u64,
+        N.fetch_add(1, Ordering::Relaxed)
     )
 }
 
@@ -300,6 +309,19 @@ async fn retry_seconds_from_now(pool: &PgPool, id: i64) -> f64 {
     .expect("start_trying_again is readable")
 }
 
+/// The suite's own serialization.
+///
+/// Every test here goes through the admin sweep, and the sweep visits *every* candidate row in
+/// the database, not just this test's. Run two of these tests at once and each one's fixture
+/// instance is fetched by the other's sweep, so its failure counter moves for a reason the test
+/// did not cause. `clean_previous_rows` is global in the same way and runs once per process: a
+/// test that seeded its row before that first call loses it. The lane has always run this target
+/// with `--test-threads=1`; this makes the requirement the code's rather than the caller's.
+async fn suite_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
+}
+
 async fn run_sweep(client: &reqwest::Client, token: &str) -> Value {
     let resp = client
         .post(format!("{}/api/admin/instances/health", base_url()))
@@ -340,6 +362,7 @@ async fn admin_ctx() -> (reqwest::Client, PgPool, String) {
 
 #[tokio::test]
 async fn discovery_records_the_href_and_the_software() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::Healthy {
         software: "PieFed".to_string(), // uppercase on purpose: upstream lowercases
@@ -367,6 +390,7 @@ async fn discovery_records_the_href_and_the_software() {
 
 #[tokio::test]
 async fn a_500_on_nodeinfo_clears_the_href_and_counts_a_failure() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::Status(500));
     let (client, pool, token) = admin_ctx().await;
@@ -385,6 +409,7 @@ async fn a_500_on_nodeinfo_clears_the_href_and_counts_a_failure() {
 
 #[tokio::test]
 async fn five_failures_marks_it_dormant_and_sets_the_retry() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::Status(503));
     let (client, pool, token) = admin_ctx().await;
@@ -409,6 +434,7 @@ async fn five_failures_marks_it_dormant_and_sets_the_retry() {
 
 #[tokio::test]
 async fn twelve_failures_marks_it_gone_for_ever() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::Status(500));
     let (client, pool, token) = admin_ctx().await;
@@ -426,6 +452,7 @@ async fn twelve_failures_marks_it_gone_for_ever() {
 
 #[tokio::test]
 async fn a_reachable_instance_clears_its_failures_and_dormancy() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::Healthy {
         software: "lemmy".to_string(),
@@ -453,6 +480,7 @@ async fn a_reachable_instance_clears_its_failures_and_dormancy() {
 
 #[tokio::test]
 async fn liability_follows_the_remotes_own_registration_policy() {
+    let _serial = suite_guard().await;
     let (client, pool, token) = admin_ctx().await;
 
     // upstream: Open && !captcha && !email_verification (`maintenance.py:675-677`)
@@ -494,6 +522,7 @@ async fn liability_follows_the_remotes_own_registration_policy() {
 
 #[tokio::test]
 async fn the_local_instance_and_the_dormant_ones_are_never_considered() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::Status(500));
     let (client, pool, token) = admin_ctx().await;
@@ -522,6 +551,7 @@ async fn the_local_instance_and_the_dormant_ones_are_never_considered() {
 
 #[tokio::test]
 async fn a_banned_domain_is_skipped_entirely() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::Healthy {
         software: "piefed".to_string(),
@@ -559,6 +589,7 @@ async fn a_banned_domain_is_skipped_entirely() {
 
 #[tokio::test]
 async fn the_admin_list_can_filter_by_liability() {
+    let _serial = suite_guard().await;
     let (client, pool, token) = admin_ctx().await;
     let flagged = seed_instance(&pool, &format!("liab-{}.invalid", unique("a")), "piefed", "", 0, false, false).await;
     let clean = seed_instance(&pool, &format!("liab-{}.invalid", unique("b")), "piefed", "", 0, false, false).await;
@@ -597,6 +628,7 @@ async fn the_admin_list_can_filter_by_liability() {
 
 #[tokio::test]
 async fn a_non_admin_cannot_run_the_sweep() {
+    let _serial = suite_guard().await;
     let client = reqwest::Client::new();
     let (_, token) = register_login(&client, "notadmin").await;
     let resp = client
@@ -614,6 +646,7 @@ async fn a_non_admin_cannot_run_the_sweep() {
 /// in the sweep's rotation for ever without ever filling `software`.
 #[tokio::test]
 async fn discovery_without_an_accepted_rel_is_a_failure() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::NoLink);
     let (client, pool, token) = admin_ctx().await;
@@ -643,6 +676,7 @@ async fn discovery_without_an_accepted_rel_is_a_failure() {
 /// a *stale* `software`/`version` from an earlier pass would sit there looking current.
 #[tokio::test]
 async fn nodeinfo_without_software_clears_the_href_and_keeps_the_old_value_honestly() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::NoSoftware);
     let (client, pool, token) = admin_ctx().await;
@@ -668,6 +702,7 @@ async fn nodeinfo_without_software_clears_the_href_and_keeps_the_old_value_hones
 /// this test exists (`> 5`, not `>= 5`, is upstream's rule at `maintenance.py:601`).
 #[tokio::test]
 async fn four_failures_is_still_below_the_dormancy_line() {
+    let _serial = suite_guard().await;
     let fixture = Fixture::start().await;
     fixture.set(Mode::Status(503));
     let (client, pool, token) = admin_ctx().await;

@@ -33,8 +33,23 @@ fn database_url() -> String {
 }
 
 fn unique(suffix: &str) -> String {
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    format!("rd_{}_{}", suffix, ts)
+    // The clock alone is not enough: two threads can read the same tick under a coarse clock,
+    // and a duplicate name is a 500 from the unique index rather than a readable test failure
+    // (observed as `community_name_key`, "Database error"). The counter makes uniqueness within
+    // this process a property of the code rather than of the clock's resolution.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "{}_{}_{:x}_{}",
+        suffix,
+        std::process::id(),
+        ts as u64,
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 async fn pool() -> PgPool {
