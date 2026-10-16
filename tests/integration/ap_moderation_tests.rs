@@ -44,6 +44,13 @@
 //! | test_a_moderator_of_an_unrelated_community_cannot_move_a_post | the deliberate narrowing: naming a community the post is not in is refused | that upstream also refuses it (it does not — this port is stricter on purpose) |
 //! | test_a_stranger_cannot_move_a_post | a sender with no relation changes nothing and logs nothing | how the peer came to send it |
 //! | test_a_move_out_of_a_local_community_is_re_announced | upstream's re-announce: the move is delivered to the origin community's remote members | the behaviour when the origin is a community we mirror from a peer |
+//! | test_a_remote_moderator_bans_a_user_from_their_community | a peer moderator's `Block` creates the same `community_ban` row the local route creates, records the peer as its initiator, takes the membership away, stops the target commenting, and lands in the mod log as `via_ap` | that a particular peer sends `Block` this shape, and anything about `removeData` |
+//! | test_a_stranger_cannot_ban_anyone | a sender without the role changes nothing and records nothing | how the peer came to send it |
+//! | test_a_remote_block_does_not_replace_a_moderators_ban | a ban already in force stands, and its initiator and reason are untouched — the port's answer to upstream's own TODO | that upstream behaves the same (it guards on a different field) |
+//! | test_a_remote_undo_lifts_only_its_own_ban | an `Undo` from another moderator of the same community is refused; from the one who imposed it, the ban goes and `unban_user` is logged | that a peer's UI shows it reopened |
+//! | test_a_block_for_a_user_we_do_not_have_is_ignored | an actor this instance has never met is not created, nothing is banned, and the activity log says ignored | interop with a peer that names the actor another way |
+//! | test_a_mastodon_block_without_a_target_is_a_personal_block | the no-`target` shape records a `user_block` row — the table the local block route writes and the block list reads | that Mastodon is the only sender of this shape |
+//! | test_a_site_block_is_recorded_against_the_signing_instance | a site ban lands in `instance_ban` for *(user, the signer's instance)*, leaves this instance's own ban flag alone, and ignores a user of a third instance | that anything enforces `instance_ban` here yet |
 
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -2523,5 +2530,561 @@ async fn test_a_collection_this_instance_does_not_have_changes_nothing() {
             .iter()
             .any(|(a, _)| a == "add_mod"),
         "and is not recorded as if it had done either"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Inbound bans — upstream's `Block`, the type it calls a "user ban"
+// ---------------------------------------------------------------------------
+//
+// One type, three meanings, told apart by `target` (upstream `routes.py:1566`): a community ban, a
+// site ban, and Mastodon's personal block. The community half is the one this instance can carry
+// out end to end — the target stops being able to post in that community — so that is the half
+// whose *consequence* these tests assert rather than its storage.
+
+async fn actor_id_of_user(db: &PgPool, username: &str) -> i64 {
+    sqlx::query_scalar(r#"SELECT id FROM "user" WHERE user_name = $1"#)
+        .bind(username)
+        .fetch_one(db)
+        .await
+        .expect("find the test user's id")
+}
+
+/// The URL this instance publishes for a user or a community: what a peer reads, and then names in
+/// a `Block`. Read from the row, because a test that assembled the URL itself would be testing its
+/// own string rather than what this instance publishes.
+///
+/// `user` is a reserved word in Postgres, so the table name is quoted here: `FROM user` is a syntax
+/// error, and the failure reads as "the fixture has no URL" rather than "the fixture is not SQL".
+async fn published_url_of(db: &PgPool, table: &str, id: i64) -> String {
+    let table_sql = if table == "user" { "\"user\"" } else { table };
+    let sql = format!("SELECT ap_profile_id FROM {table_sql} WHERE id = $1");
+    let url: Option<String> = sqlx::query_scalar(&sql)
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .expect("read the published URL");
+    url.unwrap_or_else(|| panic!("{table} {id} publishes no URL for a peer to name"))
+}
+
+async fn join_community(db: &PgPool, user_id: i64, community_id: i64, role: i32) {
+    sqlx::query(
+        "INSERT INTO community_member (user_id, community_id, role, joined) VALUES ($1, $2, $3, NOW()) \
+         ON CONFLICT (user_id, community_id) DO UPDATE SET role = $3",
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .bind(role)
+    .execute(db)
+    .await
+    .expect("insert the member row");
+}
+
+/// `(who imposed it, why)`, or `None` when there is no ban. `initiator_id` is the field the whole
+/// remote half turns on — it is what the `Undo` is checked against — so the tests read it.
+async fn ban_row(
+    db: &PgPool,
+    user_id: i64,
+    community_id: i64,
+) -> Option<(Option<i64>, Option<String>)> {
+    sqlx::query_as::<_, (Option<i64>, Option<String>)>(
+        "SELECT initiator_id, reason FROM community_ban WHERE user_id = $1 AND community_id = $2",
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_optional(db)
+    .await
+    .expect("read the ban row")
+}
+
+async fn instance_banned_by(db: &PgPool, user_id: i64, instance_id: i64) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM instance_ban WHERE user_id = $1 AND instance_id = $2)",
+    )
+    .bind(user_id)
+    .bind(instance_id)
+    .fetch_one(db)
+    .await
+    .expect("read the instance ban")
+}
+
+async fn user_banned_flag(db: &PgPool, user_id: i64) -> bool {
+    sqlx::query_scalar::<_, bool>(r#"SELECT COALESCE(banned, FALSE) FROM "user" WHERE id = $1"#)
+        .bind(user_id)
+        .fetch_one(db)
+        .await
+        .expect("read this instance's ban flag")
+}
+
+async fn personal_block_recorded(db: &PgPool, blocker_id: i64, blocked_id: i64) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM user_block WHERE user_id = $1 AND blocked_id = $2)",
+    )
+    .bind(blocker_id)
+    .bind(blocked_id)
+    .fetch_one(db)
+    .await
+    .expect("read the personal block")
+}
+
+async fn activity_status(db: &PgPool, ap_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT status FROM activity_pub_log WHERE ap_id = $1 ORDER BY id DESC LIMIT 1")
+        .bind(ap_id)
+        .fetch_optional(db)
+        .await
+        .expect("read the activity log")
+}
+
+async fn send_block(
+    client: &reqwest::Client,
+    actor: &Remote,
+    activity_id: &str,
+    object: &str,
+    target: Option<&str>,
+    summary: Option<&str>,
+) -> reqwest::StatusCode {
+    let mut activity = json!({
+        "id": activity_id,
+        "type": "Block",
+        "actor": actor.url,
+        "object": object,
+    });
+    if let Some(target) = target {
+        activity["target"] = json!(target);
+    }
+    if let Some(summary) = summary {
+        activity["summary"] = json!(summary);
+    }
+    deliver(client, actor, activity).await
+}
+
+/// The same ban coming back undone: `Undo{Block}` names the ban itself as its object, and what
+/// that inner activity names is the blocked actor.
+async fn send_undo_block(
+    client: &reqwest::Client,
+    actor: &Remote,
+    activity_id: &str,
+    block_id: &str,
+    object: &str,
+    target: Option<&str>,
+) -> reqwest::StatusCode {
+    let mut inner = json!({
+        "id": block_id,
+        "type": "Block",
+        "actor": actor.url,
+        "object": object,
+    });
+    if let Some(target) = target {
+        inner["target"] = json!(target);
+    }
+    deliver(
+        client,
+        actor,
+        json!({
+            "id": activity_id,
+            "type": "Undo",
+            "actor": actor.url,
+            "object": inner,
+        }),
+    )
+    .await
+}
+
+async fn is_moderator_here(db: &PgPool, user_id: i64, community_id: i64) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM community_member WHERE user_id = $1 AND community_id = $2 AND role >= 2)",
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .fetch_one(db)
+    .await
+    .expect("read the membership")
+}
+
+/// Can this user comment on that post? The question the ban is supposed to answer.
+async fn can_comment(
+    client: &reqwest::Client,
+    token: &str,
+    post_id: i64,
+) -> (bool, String) {
+    let resp = client
+        .post(format!("{}/api/comments", base_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"post_id": post_id, "body": unique("block-probe")}))
+        .send()
+        .await
+        .expect("comment failed");
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    (status.is_success(), format!("{status} {body}"))
+}
+
+#[tokio::test]
+async fn test_a_remote_moderator_bans_a_user_from_their_community() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "blkowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let community_url = published_url_of(&db, "community", community_id).await;
+
+    // The target is one of ours, so the ban's *consequence* is observable: they can comment
+    // before it and not after.
+    let (victim, victim_token) = register(&client, "blkvictim").await;
+    let victim_id = actor_id_of_user(&db, &victim).await;
+    join_community(&db, victim_id, community_id, 1).await;
+
+    // A moderator of that community, from an instance that is not this one.
+    let peer = register_remote(&db, "blkpeer").await;
+    make_remote_mod(&db, peer.user_id, community_id).await;
+
+    let (ok, detail) = can_comment(&client, &victim_token, post_id).await;
+    assert!(ok, "the target can comment before the ban: {detail}");
+
+    let block_id = format!("{}/activities/block/{}", peer.url, unique("blk"));
+    let status = send_block(
+        &client,
+        &peer,
+        &block_id,
+        &published_url_of(&db, "user", victim_id).await,
+        Some(&community_url),
+        Some("ban evasion"),
+    )
+    .await;
+    assert!(status.is_success(), "the Block is accepted: {status}");
+
+    assert_eq!(
+        ban_row(&db, victim_id, community_id).await.map(|r| r.0),
+        Some(Some(peer.user_id)),
+        "the ban names the peer that imposed it as its initiator"
+    );
+    assert_eq!(
+        ban_row(&db, victim_id, community_id).await.and_then(|r| r.1),
+        Some("ban evasion".to_string()),
+        "and carries the reason the peer gave"
+    );
+    assert_eq!(
+        role_of(&db, victim_id, community_id).await,
+        None,
+        "a banned member is not a member"
+    );
+
+    let (still_ok, detail) = can_comment(&client, &victim_token, post_id).await;
+    assert!(
+        !still_ok,
+        "and the ban has its consequence: the target cannot comment any more ({detail})"
+    );
+
+    let log = modlog_actions(&db, community_id).await;
+    assert!(
+        log.iter().any(|(action, via_ap)| action == "ban_user" && *via_ap),
+        "the moderators' log records a ban that arrived over ActivityPub: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_stranger_cannot_ban_anyone() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "blksowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let community_url = published_url_of(&db, "community", community_id).await;
+    let (victim, victim_token) = register(&client, "blksvictim").await;
+    let _ = victim_token;
+    let victim_id = actor_id_of_user(&db, &victim).await;
+    let _ = owner;
+
+    // A peer this instance has met, but which moderates nothing here.
+    let stranger = register_remote(&db, "blkstranger").await;
+    assert!(
+        !is_moderator_here(&db, stranger.user_id, community_id).await,
+        "the fixture's stranger is not a moderator"
+    );
+
+    let status = send_block(
+        &client,
+        &stranger,
+        &format!("{}/activities/block/{}", stranger.url, unique("blks")),
+        &published_url_of(&db, "user", victim_id).await,
+        Some(&community_url),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "the activity is accepted: {status}");
+
+    assert!(
+        ban_row(&db, victim_id, community_id).await.is_none(),
+        "a stranger's Block bans nobody"
+    );
+    let log = modlog_actions(&db, community_id).await;
+    assert!(
+        !log.iter().any(|(action, _)| action == "ban_user"),
+        "and records no moderation that did not happen: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_remote_block_does_not_replace_a_moderators_ban() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "blkrowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let community_url = published_url_of(&db, "community", community_id).await;
+    let (victim, _victim_token) = register(&client, "blkrvictim").await;
+    let victim_id = actor_id_of_user(&db, &victim).await;
+    let owner_id = actor_id_of_user(&db, &owner).await;
+
+    // The community's own moderator bans first, through the local route.
+    let resp = client
+        .post(format!("{}/api/alpha/community/moderate/ban", base_url()))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({
+            "community_id": community_id,
+            "person_id": victim_id,
+            "reason": "a local decision"
+        }))
+        .send()
+        .await
+        .expect("local ban failed");
+    assert!(resp.status().is_success(), "the local ban lands: {}", resp.status());
+
+    // Then a peer moderator's Block arrives for the same person.
+    let peer = register_remote(&db, "blkrpeer").await;
+    make_remote_mod(&db, peer.user_id, community_id).await;
+    let status = send_block(
+        &client,
+        &peer,
+        &format!("{}/activities/block/{}", peer.url, unique("blkr")),
+        &published_url_of(&db, "user", victim_id).await,
+        Some(&community_url),
+        Some("the peer's reason"),
+    )
+    .await;
+    assert!(status.is_success(), "the activity is accepted: {status}");
+
+    let row = ban_row(&db, victim_id, community_id).await.expect("a ban row");
+    assert_eq!(
+        row.0,
+        Some(owner_id),
+        "the ban is still the local moderator's — a peer cannot claim it"
+    );
+    assert_eq!(
+        row.1,
+        Some("a local decision".to_string()),
+        "and its reason is untouched"
+    );
+}
+
+#[tokio::test]
+async fn test_a_remote_undo_lifts_only_its_own_ban() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "blkuowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let community_url = published_url_of(&db, "community", community_id).await;
+    let (victim, _victim_token) = register(&client, "blkuvictim").await;
+    let victim_id = actor_id_of_user(&db, &victim).await;
+    let _ = owner;
+    let victim_url = published_url_of(&db, "user", victim_id).await;
+
+    let banning_peer = register_remote(&db, "blkupeer").await;
+    make_remote_mod(&db, banning_peer.user_id, community_id).await;
+    let other_peer = register_remote(&db, "blkuother").await;
+    make_remote_mod(&db, other_peer.user_id, community_id).await;
+
+    let block_id = format!("{}/activities/block/{}", banning_peer.url, unique("blku"));
+    let status = send_block(
+        &client,
+        &banning_peer,
+        &block_id,
+        &victim_url,
+        Some(&community_url),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "the Block is accepted: {status}");
+    assert!(ban_row(&db, victim_id, community_id).await.is_some(), "the ban landed");
+
+    // Another moderator of the same community undoes a ban that is not theirs. Upstream would
+    // lift it and wishes it did not (`routes.py:1789`); here it is refused.
+    let status = send_undo_block(
+        &client,
+        &other_peer,
+        &format!("{}/activities/undo/{}", other_peer.url, unique("blku")),
+        &block_id,
+        &victim_url,
+        Some(&community_url),
+    )
+    .await;
+    assert!(status.is_success(), "the Undo is accepted: {status}");
+    assert!(
+        ban_row(&db, victim_id, community_id).await.is_some(),
+        "a ban another moderator imposed is not lifted by this one"
+    );
+
+    // The moderator who imposed it lifts it.
+    let status = send_undo_block(
+        &client,
+        &banning_peer,
+        &format!("{}/activities/undo/{}", banning_peer.url, unique("blku")),
+        &block_id,
+        &victim_url,
+        Some(&community_url),
+    )
+    .await;
+    assert!(status.is_success(), "the Undo is accepted: {status}");
+    assert!(
+        ban_row(&db, victim_id, community_id).await.is_none(),
+        "the ban its own imposition is lifted"
+    );
+    let log = modlog_actions(&db, community_id).await;
+    assert!(
+        log.iter().any(|(action, via_ap)| action == "unban_user" && *via_ap),
+        "and the lifting is in the moderators' log: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_block_for_a_user_we_do_not_have_is_ignored() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "blkiowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let community_url = published_url_of(&db, "community", community_id).await;
+    let _ = owner;
+
+    let peer = register_remote(&db, "blkipeer").await;
+    make_remote_mod(&db, peer.user_id, community_id).await;
+
+    // An actor this instance has never met. Upstream logs 'Does not exist here' and returns, and
+    // deliberately does not create the actor: a ban of somebody we hold no row for is a fact about
+    // another instance's moderation rather than about ours.
+    let unknown = format!("https://elsewhere.example/u/{}", unique("nobody"));
+    let activity_id = format!("{}/activities/block/{}", peer.url, unique("blki"));
+    let status = send_block(
+        &client,
+        &peer,
+        &activity_id,
+        &unknown,
+        Some(&community_url),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "the activity is accepted: {status}");
+
+    let created: i64 =
+        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "user" WHERE LOWER(ap_profile_id) = $1"#)
+            .bind(&unknown)
+            .fetch_one(&db)
+            .await
+            .expect("count the actor we were told about");
+    assert_eq!(created, 0, "a Block does not create the actor it names");
+    assert_eq!(
+        activity_status(&db, &activity_id).await.as_deref(),
+        Some("ignored"),
+        "and the activity log says so rather than claiming it was processed"
+    );
+}
+
+#[tokio::test]
+async fn test_a_mastodon_block_without_a_target_is_a_personal_block() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+
+    // This shape needs no community at all: Mastodon sends `object` and nothing else, which
+    // upstream records as a `UserBlock` between the two people.
+    let blocker = register_remote(&db, "blkmblocker").await;
+    let (blocked, _blocked_token) = register(&client, "blkmblocked").await;
+    let blocked_id = actor_id_of_user(&db, &blocked).await;
+
+    let status = send_block(
+        &client,
+        &blocker,
+        &format!("{}/activities/block/{}", blocker.url, unique("blkm")),
+        &published_url_of(&db, "user", blocked_id).await,
+        None,
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "the activity is accepted: {status}");
+    assert!(
+        personal_block_recorded(&db, blocker.user_id, blocked_id).await,
+        "the personal block is recorded where the local block route and the block list look"
+    );
+}
+
+#[tokio::test]
+async fn test_a_site_block_is_recorded_against_the_signing_instance() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+
+    let signer = register_remote(&db, "blksitesigner").await;
+    // A user on the signer's own instance: upstream applies a site ban only to the signer's own
+    // users, and this port keeps that rule.
+    let their_name = unique("theirs");
+    // The signer's own origin, taken from the URL the signer is registered under rather than
+    // assembled from the instance row's domain, so the two cannot disagree.
+    let origin = signer
+        .url
+        .rsplit_once("/u/")
+        .map(|(origin, _)| origin.to_string())
+        .unwrap_or_else(|| signer.url.clone());
+    let their_url = format!("{origin}/u/{their_name}");
+    let theirs_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO "user" (user_name, ap_profile_id, public_key, ap_id, instance_id)
+           VALUES ($1, $2, '', $2, $3) RETURNING id"#,
+    )
+    .bind(&their_name)
+    .bind(&their_url)
+    .bind(signer.instance_id)
+    .fetch_one(&db)
+    .await
+    .expect("register a user of the signer's instance");
+    // And a user of a third instance, whose ban is neither ours nor the signer's to impose.
+    let third = register_remote(&db, "blksitethird").await;
+
+    let status = send_block(
+        &client,
+        &signer,
+        &format!("{}/activities/block/{}", signer.url, unique("blksi")),
+        &their_url,
+        Some("https://peer.example"),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "the activity is accepted: {status}");
+
+    assert!(
+        instance_banned_by(&db, theirs_id, signer.instance_id).await,
+        "the site ban is recorded against the instance that imposed it"
+    );
+    // The rule that matters: this instance's own ban flag is not what a peer's site ban writes.
+    // Setting it would refuse that user's *login* here (`auth.rs`), which is the opposite of what
+    // the peer said — they are banned from the peer's site, not from their own.
+    assert_eq!(
+        user_banned_flag(&db, theirs_id).await,
+        false,
+        "a peer's site ban is not this instance's own ban"
+    );
+
+    // A user of a third instance is neither ours nor theirs to ban from here.
+    let third_user_id: i64 = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE user_name = $1"#)
+        .bind(&third.url.rsplit('/').next().unwrap())
+        .fetch_one(&db)
+        .await
+        .expect("find the third instance's actor");
+    let status = send_block(
+        &client,
+        &signer,
+        &format!("{}/activities/block/{}", signer.url, unique("blksit")),
+        &third.url,
+        Some("https://peer.example"),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "the activity is accepted: {status}");
+    assert!(
+        !instance_banned_by(&db, third_user_id, signer.instance_id).await,
+        "and a user of a third instance is not banned anywhere by it"
     );
 }

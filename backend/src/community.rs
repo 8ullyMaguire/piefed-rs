@@ -1944,3 +1944,88 @@ pub(crate) async fn is_community_mod(
 pub(crate) struct BoolRow {
     pub(crate) exists: bool,
 }
+
+// ---------------------------------------------------------------------------
+// Community bans — one definition of the effect
+// ---------------------------------------------------------------------------
+
+/// Ban a user from a community: the ban row, and the membership that goes with it.
+///
+/// The single definition of that effect. The alpha moderation route and the inbound `Block` both
+/// call it, so the row's shape and the membership removal cannot drift apart — the same rule this
+/// estate applies to `post::insert_post` and `markdown::to_html`.
+///
+/// `initiator_id` is whoever did it, and it is load-bearing for the *remote* case: an inbound
+/// `Undo(Block)` must lift only the ban its own actor imposed, and upstream's comment at
+/// `app/activitypub/routes.py:1789` says it wishes it could tell whose a ban was ("in future,
+/// we'll need to know who banned a user, so this activity doesn't unban a user that was bannned by
+/// a local admin"). This table has carried `initiator_id` all along, so the port can.
+pub async fn ban_user_from_community(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+    initiator_id: i64,
+    reason: Option<&str>,
+    banned_until: Option<DateTime<Utc>>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        INSERT INTO community_ban (user_id, community_id, initiator_id, reason, banned_until)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (user_id, community_id) DO UPDATE
+        SET initiator_id = EXCLUDED.initiator_id,
+            reason = EXCLUDED.reason,
+            banned_until = EXCLUDED.banned_until
+        "#,
+    )
+    .bind(user_id)
+    .bind(community_id)
+    .bind(initiator_id)
+    .bind(reason)
+    .bind(banned_until)
+    .execute(pool)
+    .await?;
+
+    // A banned member is not a member: the moderator authority check, the members list and the
+    // posting paths all read this table, so leaving the row would leave them a member in the API
+    // and an outsider in the ban list.
+    sqlx::query("DELETE FROM community_member WHERE user_id = $1 AND community_id = $2")
+        .bind(user_id)
+        .bind(community_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Lift a community ban, and say whether there was one to lift.
+///
+/// `only_by_initiator` is the remote case: an `Undo(Block)` may lift the ban its own actor imposed,
+/// and nothing else. `None` is the local route's question — a moderator of this community may lift
+/// any ban in it, whoever imposed it.
+pub async fn lift_community_ban(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+    only_by_initiator: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    let result = match only_by_initiator {
+        Some(initiator_id) => {
+            sqlx::query(
+                "DELETE FROM community_ban WHERE user_id = $1 AND community_id = $2 AND initiator_id = $3",
+            )
+            .bind(user_id)
+            .bind(community_id)
+            .bind(initiator_id)
+            .execute(pool)
+            .await?
+        }
+        None => {
+            sqlx::query("DELETE FROM community_ban WHERE user_id = $1 AND community_id = $2")
+                .bind(user_id)
+                .bind(community_id)
+                .execute(pool)
+                .await?
+        }
+    };
+    Ok(result.rows_affected() > 0)
+}

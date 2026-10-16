@@ -2953,6 +2953,10 @@ async fn handle_undo(
     } else if inner_type == "Lock" {
         refused = !handle_undo_lock(pool, activity, inner.unwrap_or(&Value::Null), remote_actor)
             .await?;
+    } else if inner_type == "Block" {
+        // A ban a peer imposed, lifted by that same peer — and only by it (see `handle_undo_block`).
+        refused = !handle_undo_block(pool, activity, inner.unwrap_or(&Value::Null), remote_actor)
+            .await?;
     } else if matches!(inner_type, "Like" | "Dislike" | "EmojiReact") {
         // The vote row is only half of a vote: `score`, `up_votes`, `down_votes` and (for a
         // post) the ranking are derived from the rows, and every one of them is read by the
@@ -4001,6 +4005,327 @@ fn activity_reason<'a>(activity: &'a Value, inner: Option<&'a Value>) -> Option<
         .filter(|s| !s.is_empty())
 }
 
+/// The activity type upstream calls a "user ban" (`app/activitypub/routes.py:1566`).
+///
+/// Three different things arrive under this one type, and upstream separates them by `target`:
+///
+///  * **A community ban** — `target` names a community (`target.count('/') >= 4`, upstream's own
+///    test) the signer moderates. The effect here is `community_ban` through
+///    `community::ban_user_from_community`, the same call the local moderation route makes, so the
+///    peers' bans and ours are one shape and the target stops being able to post there.
+///  * **A site ban** — `target` names an instance. Recorded in `instance_ban`, keyed by
+///    *(user, instance)*, which is the table that can carry it: a ban of *our* user by a peer's
+///    site is not a ban of them here, and setting this port's own `"user".banned` flag would refuse
+///    their login on their own instance (`auth.rs`) — the opposite of what the peer said. Upstream
+///    uses the same table for the local half (`app/activitypub/util.py:2170`) and the flag for the
+///    peer half; one rule for both is a **named divergence**, and it is what makes the `Undo` exact.
+///  * **A personal block** — no `target` at all, which is what Mastodon sends: a row in
+///    `user_block`, the same table the local `/user/block` route writes and the block list reads.
+///
+/// The blocked actor is looked up **case-folded** over `ap_profile_id`, as upstream does
+/// (`blocked_ap_id = core_activity['object'].lower()`), and a user this instance has never met is
+/// **not created**: upstream logs `Does not exist here` and returns, because a ban of somebody we
+/// hold no row for is a fact about another instance's moderation rather than about ours.
+///
+/// Named, not done: `removeData` (upstream deletes the banned user's content with it) and the
+/// instance-admin half of the site-ban authority. Upstream requires the signer to be an admin *of
+/// their own instance* (`blocker.is_instance_admin()`); this port has no writer for `instance_role`,
+/// so it keeps the structural protections instead — a site ban applies only to a user on the
+/// signer's own instance, a community ban only to a community the signer moderates *here*, and no
+/// arrival may overwrite a ban somebody else imposed.
+async fn handle_block(
+    pool: &PgPool,
+    ap_id: &str,
+    payload: &Value,
+    actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let blocked_ap_id = payload
+        .get("object")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if blocked_ap_id.is_empty() {
+        log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored").await?;
+        return Ok(());
+    }
+
+    let blocked: Option<(i64, bool, bool, Option<i64>)> = sqlx::query_as(
+        r#"
+        SELECT id, COALESCE(banned, FALSE), (ap_id IS NULL) AS is_local, instance_id
+        FROM "user" WHERE LOWER(ap_profile_id) = $1 AND deleted = FALSE
+        "#,
+    )
+    .bind(&blocked_ap_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((blocked_id, _already_banned, blocked_is_local, blocked_instance_id)) = blocked else {
+        tracing::debug!(object = %blocked_ap_id, "inbound Block ignored: no such user here");
+        log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored").await?;
+        return Ok(());
+    };
+
+    let reason = payload
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let banned_until = payload
+        .get("expires")
+        .or_else(|| payload.get("endTime"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    if payload.get("removeData").and_then(|v| v.as_bool()).unwrap_or(false) {
+        // Upstream deletes the banned user's content when this is set. Named, not done: it is a
+        // destructive operation over somebody else's content and none of the port's delete paths
+        // are reachable from an inbound activity yet.
+        tracing::info!(user_id = blocked_id, "inbound Block asks for removeData; content is not removed here");
+    }
+
+    let target = payload
+        .get("target")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match target {
+        // Mastodon's shape: no target, just the object. A personal block, in the table the local
+        // route writes and the block list reads.
+        None => {
+            sqlx::query(
+                "INSERT INTO user_block (user_id, blocked_id) VALUES ($1, $2) ON CONFLICT (user_id, blocked_id) DO NOTHING",
+            )
+            .bind(actor.id)
+            .bind(blocked_id)
+            .execute(pool)
+            .await?;
+            tracing::debug!(blocker = actor.id, blocked = blocked_id, "inbound personal Block recorded");
+        }
+
+        // Upstream: `if target.count('/') < 4:  # site ban`
+        Some(site) if site.matches('/').count() < 4 => {
+            let Some(blocker_instance_id) = actor.instance_id else {
+                log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored").await?;
+                return Ok(());
+            };
+            // A site ban is about the signer's own site: it is a statement that *their* users are
+            // unwelcome there. A user of a third instance is neither ours nor theirs to ban from
+            // here (upstream logs the same and returns), and a ban of one of ours is recorded
+            // against their instance rather than applied to us.
+            if !blocked_is_local && blocked_instance_id != Some(blocker_instance_id) {
+                tracing::debug!(
+                    site = %site,
+                    "inbound Block ignored: not a user of the signer's instance"
+                );
+                log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored").await?;
+                return Ok(());
+            }
+            sqlx::query(
+                r#"
+                INSERT INTO instance_ban (user_id, instance_id, banned_until)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (user_id, instance_id) DO UPDATE SET banned_until = EXCLUDED.banned_until
+                "#,
+            )
+            .bind(blocked_id)
+            .bind(blocker_instance_id)
+            .bind(banned_until)
+            .execute(pool)
+            .await?;
+            tracing::debug!(user_id = blocked_id, instance_id = blocker_instance_id, "inbound site ban recorded");
+        }
+
+        // A community ban: `target` is the community's URL, local or mirrored here.
+        Some(target_url) => {
+            let community: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, name FROM community WHERE LOWER(ap_profile_id) = LOWER($1) AND banned = FALSE",
+            )
+            .bind(target_url)
+            .fetch_optional(pool)
+            .await?;
+            let Some((community_id, community_name)) = community else {
+                // Upstream: 'Blocked or unfound community' — a peer banning somebody from a
+                // community this instance does not carry is nothing to act on here.
+                tracing::debug!(target = %target_url, "inbound Block ignored: no such community here");
+                log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored").await?;
+                return Ok(());
+            };
+
+            // The authority rule: the signer must moderate this community *here*. Upstream asks the
+            // same (`community.is_moderator(blocker) or community.is_instance_admin(blocker)`), and
+            // this is the port's single moderator predicate — the one `Lock` and `Add`/`Remove` use.
+            let permitted = crate::community::is_community_mod(pool, actor.id, community_id)
+                .await
+                .unwrap_or(false);
+            if !permitted {
+                tracing::debug!(
+                    community_id,
+                    actor = actor.id,
+                    "inbound Block ignored: sender is not a moderator here"
+                );
+                log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored").await?;
+                return Ok(());
+            }
+
+            // Whose ban is it? A ban already in force here was imposed by somebody else — a local
+            // moderator, or another peer — and a remote arrival replaces neither: the target is
+            // already kept out, which is the whole of what this activity asks for. Upstream guards
+            // this with the *site* ban flag; this port can guard it with the row itself, because
+            // `community_ban.initiator_id` names who imposed it.
+            let existing: Option<(Option<i64>,)> =
+                sqlx::query_as("SELECT initiator_id FROM community_ban WHERE user_id = $1 AND community_id = $2")
+                    .bind(blocked_id)
+                    .bind(community_id)
+                    .fetch_optional(pool)
+                    .await?;
+            if let Some((Some(initiator),)) = existing {
+                if initiator != actor.id {
+                    tracing::debug!(
+                        community_id,
+                        blocked = blocked_id,
+                        "inbound Block ignored: a ban by somebody else is already in force"
+                    );
+                    log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored")
+                        .await?;
+                    return Ok(());
+                }
+            }
+
+            crate::community::ban_user_from_community(
+                pool,
+                blocked_id,
+                community_id,
+                actor.id,
+                reason,
+                banned_until,
+            )
+            .await?;
+            // The moderators' log is the only place a peer's action becomes visible to them, and
+            // `via_ap` is what says an activity did it rather than a person using the panel.
+            crate::modlog::add_modlog_entry(
+                pool,
+                "ban_user",
+                None,
+                None,
+                Some(community_id),
+                Some(actor.id),
+                Some(blocked_id),
+                reason,
+                true,
+            )
+            .await?;
+            tracing::info!(community = %community_name, blocked = blocked_id, "inbound community ban applied");
+        }
+    }
+
+    log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "processed").await?;
+    Ok(())
+}
+
+/// Upstream's `Undo` of a `Block` (`app/activitypub/routes.py:1777`), with the half upstream could
+/// not do: the ban is lifted **only if the signer imposed it**.
+///
+/// `community_ban.initiator_id` is what makes that possible, and upstream's own comment there says
+/// the opposite is a defect they live with — "we'll need to know who banned a user, so this
+/// activity doesn't unban a user that was bannned by a local admin". Here a peer can lift its own
+/// ban and nothing else, and a moderator's ban cannot be undone from outside.
+///
+/// The site half is keyed by instance, so it is exact by construction: the row an instance may
+/// remove is the row that instance created.
+///
+/// Returns whether a ban was lifted, so the caller can log a refusal as a refusal.
+async fn handle_undo_block(
+    pool: &PgPool,
+    undo: &Value,
+    inner: &Value,
+    actor: &RemoteActorRow,
+) -> AppResult<bool> {
+    let blocked_ap_id = inner
+        .get("object")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let blocked_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM \"user\" WHERE LOWER(ap_profile_id) = $1 AND deleted = FALSE",
+    )
+    .bind(&blocked_ap_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(blocked_id) = blocked_id else {
+        return Ok(false);
+    };
+
+    let target = inner
+        .get("target")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let lifted = match target {
+        Some(site) if site.matches('/').count() < 4 => {
+            let Some(instance_id) = actor.instance_id else {
+                return Ok(false);
+            };
+            sqlx::query("DELETE FROM instance_ban WHERE user_id = $1 AND instance_id = $2")
+                .bind(blocked_id)
+                .bind(instance_id)
+                .execute(pool)
+                .await?
+                .rows_affected()
+                > 0
+        }
+        Some(target_url) => {
+            let community_id: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM community WHERE LOWER(ap_profile_id) = LOWER($1)",
+            )
+            .bind(target_url)
+            .fetch_optional(pool)
+            .await?;
+            let Some(community_id) = community_id else {
+                return Ok(false);
+            };
+            let permitted = crate::community::is_community_mod(pool, actor.id, community_id)
+                .await
+                .unwrap_or(false);
+            if !permitted {
+                return Ok(false);
+            }
+            let lifted =
+                crate::community::lift_community_ban(pool, blocked_id, community_id, Some(actor.id))
+                    .await?;
+            if lifted {
+                crate::modlog::add_modlog_entry(
+                    pool,
+                    "unban_user",
+                    None,
+                    None,
+                    Some(community_id),
+                    Some(actor.id),
+                    Some(blocked_id),
+                    activity_reason(undo, Some(inner)).as_deref(),
+                    true,
+                )
+                .await?;
+            }
+            lifted
+        }
+        // Mastodon's shape: no target, so the personal block is what is being undone.
+        None => {
+            sqlx::query("DELETE FROM user_block WHERE user_id = $1 AND blocked_id = $2")
+                .bind(actor.id)
+                .bind(blocked_id)
+                .execute(pool)
+                .await?
+                .rows_affected()
+                > 0
+        }
+    };
+
+    Ok(lifted)
+}
+
 async fn handle_lock(
     pool: &PgPool,
     activity: &Value,
@@ -5007,6 +5332,11 @@ pub async fn inbox(
         // is and what it does with the other.
         "Move" => {
             handle_move(&pool, &ap_id, &payload, &actor).await?;
+        }
+        // Upstream's `Block` (`routes.py:1566`) — the type it calls a "user ban": a community ban,
+        // a site ban, or Mastodon's personal block, told apart by `target`. See `handle_block`.
+        "Block" => {
+            handle_block(&pool, &ap_id, &payload, &actor).await?;
         }
         // Upstream's `ChooseAnswer` (`routes.py:2426`): the author of a question, a community
         // moderator or an instance admin picks one reply as the answer.

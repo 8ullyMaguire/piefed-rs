@@ -1309,25 +1309,18 @@ async fn community_moderate_ban(
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
-    sqlx::query(
-        r#"
-        INSERT INTO community_ban (user_id, community_id, initiator_id, reason, banned_until)
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (user_id, community_id) DO UPDATE SET reason = EXCLUDED.reason, banned_until = EXCLUDED.banned_until
-        "#,
+    // One definition of the effect: the same function the inbound `Block` calls. `initiator_id` is
+    // written here too, so the ban list can name who did it and a remote `Undo` can tell whether
+    // the ban it is being asked to lift is its own.
+    crate::community::ban_user_from_community(
+        &pool,
+        person_id,
+        community_id,
+        auth.user_id,
+        body.reason.as_deref(),
+        body.expires_at,
     )
-    .bind(person_id)
-    .bind(community_id)
-    .bind(auth.user_id)
-    .bind(&body.reason)
-    .bind(body.expires_at)
-    .execute(&pool)
     .await?;
-    sqlx::query("DELETE FROM community_member WHERE user_id = $1 AND community_id = $2")
-        .bind(person_id)
-        .bind(community_id)
-        .execute(&pool)
-        .await?;
     Ok(Json(json!({"banned": true})))
 }
 
@@ -1345,11 +1338,9 @@ async fn community_moderate_unban(
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
-    sqlx::query("DELETE FROM community_ban WHERE user_id = $1 AND community_id = $2")
-        .bind(person_id)
-        .bind(community_id)
-        .execute(&pool)
-        .await?;
+    // A moderator of this community may lift any ban in it, whoever imposed it (`None`), which is
+    // what the local route has always done; only the remote `Undo` is restricted to its own ban.
+    crate::community::lift_community_ban(&pool, person_id, community_id, None).await?;
     Ok(Json(json!({"banned": false})))
 }
 
