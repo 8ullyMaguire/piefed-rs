@@ -853,33 +853,17 @@ pub async fn lock_comment(
         }
     };
 
-    // The whole branch, not just this comment — the rule is shared with the inbox, so a
-    // lock applied here and one applied by a remote moderator mean the same thing.
-    let affected = crate::post::lock_reply_subtree(&pool, comment_id, enable).await?;
-    if affected == 0 {
-        return Err(AppError::NotFound(format!(
-            "Comment {} not found",
-            comment_id
-        )));
-    }
-
-    crate::modlog::add_modlog_entry(
+    // The branch, the log entry and one `Update` per affected Note are one shared effect — the
+    // same one the alpha surface calls, and deliberately not the one the inbox calls: a peer's own
+    // lock is not this instance's to announce.
+    crate::post::set_reply_state(
         &pool,
-        if enable {
-            "unlock_post_reply"
-        } else {
-            "lock_post_reply"
-        },
-        None,
-        Some(comment_id),
+        comment_id,
+        enable,
+        auth.user_id,
         Some(existing.community_id),
-        Some(auth.user_id),
-        Some(existing.user_id),
-        None,
-        false,
     )
-    .await
-    .map_err(AppError::Database)?;
+    .await?;
 
     Ok(Json(SuccessResponse {
         success: true,

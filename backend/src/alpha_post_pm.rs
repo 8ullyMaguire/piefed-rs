@@ -859,11 +859,10 @@ async fn lock_post(
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
     let enabled: bool = row.get("comments_enabled");
-    sqlx::query("UPDATE post SET comments_enabled = $1 WHERE id = $2")
-        .bind(!enabled)
-        .bind(post_id)
-        .execute(&pool)
-        .await?;
+    // The shared effect, not a private UPDATE: the same state, the same log entry, the same
+    // announcement. Until this pass this surface toggled the column and wrote nothing down, so one
+    // click was a recorded moderation on the community screen and an invisible one here.
+    crate::post::set_post_reply_state(&pool, post_id, !enabled, auth.user_id).await?;
     Ok(Json(json!({ "ok": "ok" })))
 }
 

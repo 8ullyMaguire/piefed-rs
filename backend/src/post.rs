@@ -296,14 +296,119 @@ pub(crate) async fn lock_reply_subtree(
     pool: &PgPool,
     comment_id: i64,
     enabled: bool,
-) -> AppResult<u64> {
-    let rows = sqlx::query("UPDATE post_reply SET replies_enabled = $1 WHERE id = $2 OR path @> ARRAY[$2::integer]")
+) -> AppResult<Vec<(i64, Option<i64>)>> {
+    // `RETURNING id, user_id` rather than a count: the caller has to tell a peer about every reply
+    // whose state it just changed, and a count cannot name them. The author comes along because
+    // the announcement fans out to *that* reply's author's followers, not the locker's.
+    let affected: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "UPDATE post_reply SET replies_enabled = $1 WHERE id = $2 OR path @> ARRAY[$2::integer] \
+         RETURNING id, user_id",
+    )
+    .bind(enabled)
+    .bind(comment_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(affected)
+}
+
+/// Set a post's reply state, record it in the moderators' log, and tell the peers that mirror it.
+///
+/// One definition for both local doors. The alpha PM surface wrote the column itself and logged
+/// nothing, so the same click was a recorded moderation on one screen and an invisible one on the
+/// other. The incoming `Lock` does **not** come through here: a peer's lock is already that peer's
+/// decision, and announcing it again would hand it straight back to the instance it came from.
+///
+/// The announcement is an `Update` carrying the same Page the `Create` posted, so a peer replaces
+/// the document it holds. Upstream has no outbound `Lock` at all — its `Lock` handling is inbound
+/// Lemmy interop — and this port's Page already publishes `commentsEnabled`, so an `Update` is the
+/// whole of it.
+pub(crate) async fn set_post_reply_state(
+    pool: &PgPool,
+    post_id: i64,
+    enabled: bool,
+    actor_id: i64,
+) -> AppResult<()> {
+    let Some(post) = crate::activitypub::post_row_by_id(pool, post_id).await? else {
+        return Err(AppError::NotFound(format!("Post {} not found", post_id)));
+    };
+    sqlx::query("UPDATE post SET comments_enabled = $1 WHERE id = $2 AND deleted = FALSE")
         .bind(enabled)
-        .bind(comment_id)
+        .bind(post_id)
         .execute(pool)
-        .await?
-        .rows_affected();
-    Ok(rows)
+        .await?;
+
+    crate::modlog::add_modlog_entry(
+        pool,
+        if enabled { "unlock_post" } else { "lock_post" },
+        Some(post_id),
+        None,
+        Some(post.community_id),
+        Some(actor_id),
+        post.user_id,
+        None,
+        false,
+    )
+    .await
+    .map_err(AppError::Database)?;
+
+    crate::activitypub::enqueue_post_update(pool, post_id).await
+}
+
+/// The local door for a *reply* lock: the whole branch's state, one log entry, and one `Update`
+/// per affected Note.
+///
+/// The branch is upstream's rule (`routes.py:1363`, shared with the inbox), and the announcement
+/// follows it rather than the click: a peer holding a reply *under* the locked one has to hear
+/// that its own replies closed too, or "locked" means one thing here and another on every mirror.
+/// The fan-out is therefore proportional to the branch — the honest cost of the effect being
+/// branch-wide — and deliberately not capped, because a cap would be a silent lie about which
+/// peers were told.
+pub(crate) async fn set_reply_state(
+    pool: &PgPool,
+    comment_id: i64,
+    enabled: bool,
+    actor_id: i64,
+    community_id: Option<i64>,
+) -> AppResult<()> {
+    let affected = lock_reply_subtree(pool, comment_id, enabled).await?;
+    if affected.is_empty() {
+        return Err(AppError::NotFound(format!(
+            "Comment {} not found",
+            comment_id
+        )));
+    }
+
+    // The log names the reply the moderator acted on; its author is already in the branch the
+    // effect just read, so the callers do not have to look it up and pass it.
+    let reply_author_id = affected
+        .iter()
+        .find(|(id, _)| *id == comment_id)
+        .and_then(|(_, author_id)| *author_id);
+
+    crate::modlog::add_modlog_entry(
+        pool,
+        if enabled {
+            "unlock_post_reply"
+        } else {
+            "lock_post_reply"
+        },
+        None,
+        Some(comment_id),
+        community_id,
+        Some(actor_id),
+        reply_author_id,
+        None,
+        false,
+    )
+    .await
+    .map_err(AppError::Database)?;
+
+    for (reply_id, author_id) in affected {
+        if let Some(author_id) = author_id {
+            crate::activitypub::enqueue_comment_update(pool, author_id, reply_id).await?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,35 +1417,9 @@ pub async fn lock_post(
         }
     };
 
-    let rows =
-        sqlx::query("UPDATE post SET comments_enabled = $1 WHERE id = $2 AND deleted = FALSE")
-            .bind(enabled)
-            .bind(post_id)
-            .execute(&pool)
-            .await?
-            .rows_affected();
-
-    if rows == 0 {
-        return Err(AppError::NotFound(format!("Post {} not found", post_id)));
-    }
-
-    // The moderators' log. The table, its API (`GET /api/modlog`) and the insert helper all
-    // existed and nothing had ever written an entry: the log answered "no moderation has
-    // happened" no matter what had happened. Upstream writes one for this action
-    // (`add_to_modlog('lock_post', …)`, `app/activitypub/routes.py:1349`).
-    crate::modlog::add_modlog_entry(
-        &pool,
-        if enabled { "unlock_post" } else { "lock_post" },
-        Some(post_id),
-        None,
-        Some(existing.community_id),
-        Some(auth.user_id),
-        existing.user_id,
-        None,
-        false,
-    )
-    .await
-    .map_err(AppError::Database)?;
+    // The state, the moderators' log and the announcement are one shared effect, so this route
+    // and the alpha surface cannot drift apart.
+    set_post_reply_state(&pool, post_id, enabled, auth.user_id).await?;
 
     Ok(Json(MessageResponse {
         message: format!("Comments {}", if enabled { "unlocked" } else { "locked" }),

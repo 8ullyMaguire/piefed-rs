@@ -29,6 +29,10 @@
 //! | `a_deleted_reply_reaches_the_authors_remote_followers` | a reply deletion reaches the author's remote followers, naming the Note | that a mentioned non-follower is reached — a deleted reply's body is gone from the listing, so its mentions are not recomputed |
 //! | `an_edited_community_reaches_its_remote_followers_signed_as_itself` | a community edit arrives as an `Update` signed as the community, carrying the same Group document `GET /c/{name}` serves | that a peer applies a Group it only partly understands |
 //! | `a_deleted_community_tells_its_remote_followers` | a community deletion arrives as a `Delete` naming the id its followers hold | that a peer removes the mirror rather than tombstoning it |
+//! | `a_locked_post_reaches_the_communities_remote_followers` | a moderator's lock arrives as an `Update` of the same Page carrying `commentsEnabled: false`, signed as the author | that a peer *refuses* a reply on seeing it — the document says so, and nothing here posts one |
+//! | `an_unlocked_post_carries_the_open_state_back` | lock then unlock arrive as two `Update`s, `false` then `true` — the second separates "reports the state it wrote" from "reports a value" | that a peer re-opens on the second (asserted as a document, not as behaviour) |
+//! | `a_locked_reply_announces_the_whole_branch_it_closed` | locking a reply announces the locked Note *and* the reply under it, both `repliesEnabled: false` | that a peer refuses a reply to either one |
+//! | `the_alpha_lock_surface_announces_it_too` | the *other* local door onto the same action — `/api/alpha/post/lock` — announces the same `Update`, because both doors now call one effect | that the alpha door's permission rule matches the community door's (not asserted here) |
 //!
 //! Run with:
 //!   PIEFED_TEST_URL=http://localhost:8099 PORT=8099 SEND_QUEUE_TICK_SECONDS=0 \
@@ -1583,4 +1587,206 @@ async fn a_deleted_community_tells_its_remote_followers() {
         "the Delete names the community by the id its followers hold"
     );
     assert_eq!(delete["actor"], s.community_actor);
+}
+
+// ---------------------------------------------------------------------------
+// 16. A lock a moderator applies here
+// ---------------------------------------------------------------------------
+//
+// Upstream has no outbound `Lock` at all — its `Lock` handling is inbound Lemmy interop — so the
+// question this pass had to answer was what a *local* lock should send. The answer is an `Update`
+// of the document the peer already holds: this port's Page publishes `commentsEnabled` and its
+// Note publishes `repliesEnabled`, so the state was already in the document and only the delivery
+// was missing. What these tests assert is that the peer learns the new state — and, for a reply,
+// that it learns about *every* Note the local effect closed, because the port closes a branch.
+
+/// Post a reply through the API and return its id. `parent` makes it a child of that reply.
+async fn post_comment(
+    client: &reqwest::Client,
+    s: &Stage,
+    parent: Option<i64>,
+    body_text: &str,
+) -> i64 {
+    let mut payload = json!({"post_id": s.post_id, "body": body_text});
+    if let Some(parent_id) = parent {
+        payload["parent_id"] = json!(parent_id);
+    }
+    let resp = client
+        .post(&format!("{}/api/comments", base_url()))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .json(&payload)
+        .send()
+        .await
+        .expect("comment failed");
+    assert!(
+        resp.status().is_success(),
+        "comment failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+    resp.json::<Value>().await.unwrap()["id"].as_i64().unwrap()
+}
+
+/// Every request the peer received whose activity is of this type.
+async fn delivered_all(peer: &Peer, kind: &str) -> Vec<Value> {
+    drain().await;
+    (0..peer.count())
+        .map(|i| peer.body(i))
+        .filter(|body| body["type"] == kind)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_post_reaches_the_communities_remote_followers() {
+    let pool = pool().await;
+    let peer = Peer::start(48).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_lock").await;
+    drain().await;
+
+    let resp = client
+        .post(&format!("{}/api/posts/{}/lock/lock", base_url(), s.post_id))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .send()
+        .await
+        .expect("lock failed");
+    assert!(
+        resp.status().is_success(),
+        "lock failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    let (i, update) = delivered(&peer, "Update").await;
+    assert_eq!(
+        update["object"]["id"],
+        format!("https://localhost/post/{}", s.post_id),
+        "the Page keeps the id the Create carried"
+    );
+    assert_eq!(
+        update["object"]["commentsEnabled"], false,
+        "a peer replacing the Page must see the lock: {update}"
+    );
+    let key_id = verify_signature(&peer.request(i), &client)
+        .await
+        .expect("the Update must be signed");
+    assert_eq!(key_id, format!("{}#main-key", s.author_actor));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlocked_post_carries_the_open_state_back() {
+    let pool = pool().await;
+    let peer = Peer::start(49).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_unlock").await;
+
+    for mode in ["lock", "unlock"] {
+        let resp = client
+            .post(&format!("{}/api/posts/{}/lock/{mode}", base_url(), s.post_id))
+            .header("Authorization", format!("Bearer {}", s.token))
+            .send()
+            .await
+            .expect("the lock route failed");
+        assert!(resp.status().is_success(), "{mode} failed: {}", resp.status());
+        drain().await;
+    }
+
+    // The second announcement is the one that matters: an implementation that reported the state
+    // it wrote would pass the lock case alone, and this is the case that separates them.
+    let updates = delivered_all(&peer, "Update").await;
+    assert_eq!(updates.len(), 2, "one announcement per change: {updates:?}");
+    assert_eq!(updates[0]["object"]["commentsEnabled"], false);
+    assert_eq!(
+        updates[1]["object"]["commentsEnabled"], true,
+        "unlocking tells the peer the replies are open again: {}",
+        updates[1]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_reply_announces_the_whole_branch_it_closed() {
+    let pool = pool().await;
+    let peer = Peer::start(50).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_rlock").await;
+
+    let parent_id = post_comment(&client, &s, None, "the branch's top").await;
+    let child_id = post_comment(&client, &s, Some(parent_id), "a reply under it").await;
+    // A reply's `Create` fans out to its *author's* followers, not the community's (Round 64's
+    // rule, and the reason a reply edit reaches a different set than a post edit). The peer has to
+    // hold the Notes before it can be told they closed.
+    follow_the_author(&pool, &s).await;
+    drain().await;
+
+    let resp = client
+        .post(&format!("{}/api/comments/{}/lock/lock", base_url(), parent_id))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .send()
+        .await
+        .expect("lock failed");
+    assert!(
+        resp.status().is_success(),
+        "lock failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    let updates = delivered_all(&peer, "Update").await;
+    for (what, id) in [
+        ("the reply the moderator locked", parent_id),
+        ("the reply under it, which the branch rule closed too", child_id),
+    ] {
+        let note = updates
+            .iter()
+            .find(|body| body["object"]["id"] == format!("https://localhost/comment/{id}"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no Update carried {what} ({id}); the peer received {} Update(s): {updates:?}",
+                    updates.len()
+                )
+            });
+        assert_eq!(
+            note["object"]["type"], "Note",
+            "{what} arrives as the Note the Create carried"
+        );
+        assert_eq!(
+            note["object"]["repliesEnabled"], false,
+            "{what} arrives closed — otherwise \"locked\" means one thing here and another on \
+             every mirror"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_alpha_lock_surface_announces_it_too() {
+    let pool = pool().await;
+    let peer = Peer::start(51).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_alock").await;
+    drain().await;
+
+    // The alpha surface toggles rather than taking a mode, and the stage's post starts open, so
+    // this click closes it. It is a separate door onto the same action: until this pass it wrote
+    // the column itself, logged nothing and told nobody.
+    let resp = client
+        .post(&format!("{}/api/alpha/post/lock", base_url()))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .json(&json!({"post_id": s.post_id}))
+        .send()
+        .await
+        .expect("alpha lock failed");
+    assert!(
+        resp.status().is_success(),
+        "alpha lock failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    let updates = delivered_all(&peer, "Update").await;
+    assert_eq!(
+        updates.len(),
+        1,
+        "the alpha door announces as the community door does: {updates:?}"
+    );
+    assert_eq!(updates[0]["object"]["commentsEnabled"], false);
 }

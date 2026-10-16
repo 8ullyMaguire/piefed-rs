@@ -1711,10 +1711,9 @@ async fn comment_lock(
     if !is_mod && !is_admin_user(&pool, auth.user_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
-    sqlx::query("UPDATE post_reply SET replies_enabled = FALSE WHERE id = $1")
-        .bind(comment_id)
-        .execute(&pool)
-        .await?;
+    // The shared branch effect: this surface used to close only the one reply it was aimed at,
+    // leaving its children accepting replies — the same defect Round 54 fixed for the other door.
+    crate::post::set_reply_state(&pool, comment_id, false, auth.user_id, community_id).await?;
     Ok(Json(json!({"ok": "ok"})))
 }
 
