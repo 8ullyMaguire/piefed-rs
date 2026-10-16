@@ -24,14 +24,25 @@
 //! not recognise as escaped text (its `escape_non_html_angle_brackets`), and
 //! post-processes blockquotes, lists, spoilers and video embeds with a dozen
 //! regex passes. This port renders CommonMark + tables + footnotes +
-//! strikethrough + task lists and then applies the same *allowlist*. The
-//! sanitizer is the security boundary in both, and that is what is matched.
-//! The presentation-shaping passes are not yet ported and are recorded as such
-//! in the checklist rather than silently approximated.
+//! strikethrough and then applies the same *allowlist*. The sanitizer is the
+//! security boundary in both, and that is what is matched.
+//!
+//! Three of upstream's presentation passes are ported (reddit spoilers, the
+//! media rewrites, the `www.` link repair). What is not ported is named here
+//! rather than silently approximated:
+//!
+//! | upstream pass | why it is not ported |
+//! |---|---|
+//! | `handle_indented_codeblocks` (`:912`) | a markdown2 workaround — CommonMark *defines* indented code blocks, and the two tests below are the evidence for leaving it alone |
+//! | `handle_better_lists` (`:864`) | inserts blank lines before list runs, changing Markdown behaviour *away* from CommonMark: an owner decision, not a port |
+//! | `handle_blockquotes`, `handle_bold_em`, `handle_lemmy_autocomplete`, `handle_naked_spoilers`, `handle_spoiler_spacing` | markdown2-shaped pre-passes for syntax CommonMark already parses; each wants its own reading before it is ported |
+//! | `handle_video_embeds` (`:683`) | the rich shape it gives a *markdown-syntax* embed — a download link and the alt text as a description — is not reproduced; this port emits the player (see [`rewrite_embedded_media`]) |
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag, TagEnd};
+use regex::Regex;
 
 /// The tag allowlist, verbatim from pyfedi `app/utils.py::allowed_tags`.
 const ALLOWED_TAGS: &[&str] = &[
@@ -54,6 +65,7 @@ const ALLOWED_TAGS: &[&str] = &[
     "pre",
     "div",
     "video",
+    "audio", // NOT upstream's (see rewrite_embedded_media): its own allowlist drops what its mp3 pass emits
     "source",
     "code",
     "img",
@@ -108,6 +120,9 @@ fn tag_attributes() -> HashMap<&'static str, HashSet<&'static str>> {
                     "disablepictureinpicture",
                 ]),
                 "source" => attrs.extend(["type"]),
+                // Upstream extends `video`'s attributes and never reaches
+                // `audio`'s, because its allowlist has no `audio` tag at all.
+                "audio" => attrs.extend(["controls", "preload", "loop"]),
                 _ => {}
             }
             (*tag, attrs)
@@ -154,9 +169,18 @@ pub fn to_html(source: &str) -> String {
         return String::new();
     }
 
-    let parser = Parser::new_ext(source, options()).map(upstream_tag_names);
+    let source = &handle_reddit_spoilers(source);
+    let events = Parser::new_ext(source, options()).map(upstream_tag_names);
     let mut rendered = String::with_capacity(source.len() * 2);
-    html::push_html(&mut rendered, parser);
+    html::push_html(&mut rendered, events);
+
+    // Upstream's remaining two passes work on the CONVERTED document, and both
+    // run before the allowlist there -- `fix_www_links` at `app/utils.py:1042`
+    // before the `allowlist_html` call, the media rewrites at `:368-380` inside
+    // it. So they run before the sanitizer here as well, and what they emit is
+    // filtered like anything else a body can contain.
+    let rendered = fix_www_links(&rendered);
+    let rendered = rewrite_embedded_media(&rendered);
 
     sanitizer().clean(&rendered).to_string()
 }
@@ -174,6 +198,136 @@ fn upstream_tag_names(event: Event<'_>) -> Event<'_> {
         Event::End(TagEnd::Strikethrough) => Event::InlineHtml(CowStr::Borrowed("</s>")),
         other => other,
     }
+}
+
+/// A stash marker that cannot occur in the text it protects.
+///
+/// Upstream draws ten random characters (`gibberish`, `app/utils.py:226`) so a
+/// collision is astronomically unlikely. This is deterministic instead —
+/// extended until it does not occur in the source — which makes a collision
+/// impossible rather than unlikely, and a failing test reproducible.
+fn stash_placeholder(text: &str) -> String {
+    let mut candidate = String::from("CODESTASH");
+    while text.contains(&candidate) {
+        candidate.push('X');
+    }
+    candidate
+}
+
+/// Upstream's stash (`app/utils.py:1274`): indented blocks, fenced blocks and
+/// inline spans are replaced by `{placeholder}{n}$`, so a pass that rewrites
+/// the source cannot see inside code — where the reader is meant to see the
+/// text as typed. `pop_code` (`:1292`) puts them back.
+///
+/// The three patterns are upstream's, and they are the reason a spoiler inside
+/// a fence survives: the fence is not text by the time the regex runs, it is a
+/// marker.
+fn stash_code_md(text: &str, placeholder: &str) -> (Vec<String>, String) {
+    static INDENTED: OnceLock<Regex> = OnceLock::new();
+    static FENCED: OnceLock<Regex> = OnceLock::new();
+    static INLINE: OnceLock<Regex> = OnceLock::new();
+
+    // `app/utils.py:1285`, `:1287`, `:1289` — verbatim, `(?m)` for their `re.M`.
+    let indented = INDENTED.get_or_init(|| {
+        Regex::new(r"(?m)(^(?: {4,}|\t)[^\r\n]*(?:\r?\n|$))+").expect("indented code regex")
+    });
+    let fenced = FENCED.get_or_init(|| Regex::new(r"```[\s\S]*?```").expect("fenced code regex"));
+    let inline = INLINE.get_or_init(|| Regex::new(r"`[^`\n]+`").expect("inline code regex"));
+
+    let mut snippets: Vec<String> = Vec::new();
+    let mut out = text.to_string();
+    for re in [indented, fenced, inline] {
+        let next = re
+            .replace_all(&out, |caps: &regex::Captures| {
+                snippets.push(caps.get(0).expect("group 0").as_str().to_string());
+                format!("{placeholder}{}$", snippets.len() - 1)
+            })
+            .to_string();
+        out = next;
+    }
+    (snippets, out)
+}
+
+fn pop_code(snippets: &[String], text: &str, placeholder: &str) -> String {
+    let mut out = text.to_string();
+    for (i, code) in snippets.iter().enumerate() {
+        out = out.replace(&format!("{placeholder}{i}$"), code);
+    }
+    out
+}
+
+/// Upstream's spoiler pattern, character for character (`app/utils.py:766`).
+fn spoiler_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r">!\s?(.+?)\s?!<").expect("upstream's spoiler regex"))
+}
+
+/// Upstream's reddit-style spoiler: `>!hidden!<` renders as `<tg-spoiler>`
+/// (`app/utils.py:757`, `>!\s?(.+?)\s?!<`, `re.M`).
+///
+/// This one has to be a pass over the *source*, not over the block events: the
+/// marker can wrap inline markup — `>!see **this**!<` — which arrives as three
+/// separate events, so a pass that only sees text runs would miss the shape
+/// people actually write. Code is stashed first, for the same reason upstream
+/// stashes it.
+fn handle_reddit_spoilers(source: &str) -> String {
+    let placeholder = stash_placeholder(source);
+    let (snippets, stashed) = stash_code_md(source, &placeholder);
+    let replaced = spoiler_regex()
+        .replace_all(&stashed, "<tg-spoiler>$1</tg-spoiler>")
+        .to_string();
+    pop_code(&snippets, &replaced, &placeholder)
+}
+
+/// `fix_www_links` (`app/utils.py:850`): BeautifulSoup walks every anchor and
+/// puts `https://` in front of an `href` that starts with `www.`.
+///
+/// Cosmetic upstream; load-bearing here. `ammonia` checks an url's scheme, and a
+/// bare `www.example.org` href has none to accept, so without this pass
+/// `[text](www.example.org)` is de-linked entirely. The rewrite is upstream's —
+/// what changed is that it is now the reason the link survives at all.
+fn fix_www_links(html: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"href="www\.([^"]+)""#).expect("www link regex"));
+    re.replace_all(html, r#"href="https://www.$1""#).to_string()
+}
+
+/// The media rewrites, which upstream runs on the converted document
+/// (`app/utils.py:368-380`): an `<img>` whose `src` ends `.mp4` or `.webm`
+/// becomes a `<video>` player — *"treat them like a GIF (autoplay, but
+/// initially muted)"* — and a `.mp3` becomes an `<audio>`.
+///
+/// Two of upstream's choices are kept rather than repaired, and one is named:
+///
+/// * the patterns require `https://`, so a plain-http media url stays an image;
+/// * `handle_video_embeds` (`:683`) gives a *markdown-syntax* embed a download
+///   link and the alt text as a description. That richer shape is not
+///   reproduced; an embed gets the player (see the module docs);
+/// * `audio` is in this port's allowlist and not in upstream's. pyfedi emits
+///   `<audio controls>` and then extracts the tag, because its own
+///   `allowed_tags` (`:298-302`) does not list it — taking the `<source>` with
+///   it, so an mp3 embed renders as *nothing* there. Rendering nothing is not
+///   worth matching.
+fn rewrite_embedded_media(html: &str) -> String {
+    static MP4: OnceLock<Regex> = OnceLock::new();
+    static WEBM: OnceLock<Regex> = OnceLock::new();
+    static MP3: OnceLock<Regex> = OnceLock::new();
+
+    // Upstream's three regexes (`app/utils.py:368`, `:375`, `:379`) verbatim.
+    let mp4 = MP4.get_or_init(|| Regex::new(r#"<img .*?src="(https://.*?\.mp4)".*?/>"#).expect("mp4 regex"));
+    let webm = WEBM.get_or_init(|| Regex::new(r#"<img .*?src="(https://.*?\.webm)".*?/>"#).expect("webm regex"));
+    let mp3 = MP3.get_or_init(|| Regex::new(r#"<img .*?src="(https://.*?\.mp3)".*?/>"#).expect("mp3 regex"));
+
+    let out = mp4.replace_all(
+        html,
+        r#"<video class="responsive-video" controls preload="auto" autoplay muted loop playsinline disablepictureinpicture><source src="$1" type="video/mp4"></video>"#,
+    );
+    let out = webm.replace_all(
+        &out,
+        r#"<video class="responsive-video" controls preload="auto" autoplay muted loop playsinline disablepictureinpicture><source src="$1" type="video/webm"></video>"#,
+    );
+    mp3.replace_all(&out, r#"<audio controls><source src="$1" type="audio/mp3"></audio>"#)
+        .to_string()
 }
 
 /// `Option`-preserving wrapper for the many nullable `body` columns. An absent
@@ -352,5 +506,174 @@ mod tests {
         let twice = to_html(&once);
         assert!(once.contains("just some words"), "{once}");
         assert!(twice.contains("just some words"), "{twice}");
+    }
+
+    // ---- the ported presentation passes (upstream `app/utils.py`) -------------
+    //
+    // Each test names the upstream function it pins. The two that assert a
+    // *negative* (code is untouched, an http url is not rewritten) are there
+    // because the positive case passes either way.
+
+    #[test]
+    fn reddit_spoilers_become_tg_spoiler() {
+        // `handle_reddit_spoilers`, `app/utils.py:757` — mid-sentence, which is
+        // how the syntax is actually used.
+        let out = to_html("careful: >!the butler did it!< honestly");
+        assert!(
+            out.contains("<tg-spoiler>the butler did it</tg-spoiler>"),
+            "{out}"
+        );
+        assert!(out.contains("careful:"), "text before was lost: {out}");
+        assert!(out.contains("honestly"), "text after was lost: {out}");
+    }
+
+    #[test]
+    fn a_spoiler_parses_the_markup_inside_it() {
+        // The reason this pass runs on the SOURCE and not on the event stream:
+        // the marker wraps inline markup, which arrives as three separate
+        // events (`>!`, `**`, `!<`). An event-level pass sees no match here.
+        let out = to_html(">!**loud** secret!<");
+        assert!(out.contains("<tg-spoiler>"), "{out}");
+        assert!(
+            out.contains("<strong>loud</strong>"),
+            "inner markup was not parsed: {out}"
+        );
+    }
+
+    #[test]
+    fn a_spoiler_inside_code_is_left_as_typed() {
+        // Upstream stashes code first (`stash_code_md`, `:1274`), and without
+        // the stash this is exactly what breaks: the marker inside a fence
+        // becomes a tag.
+        //
+        // Asserting on the TAG would not catch that -- the injected tag lands
+        // inside a code block and the renderer escapes it, so the output still
+        // contains no `<tg-spoiler>`. Caught by the mutation gate (M1
+        // survived). The assertion that bites is on the text as typed.
+        let fenced = to_html("```\n>!not a spoiler!<\n```");
+        assert!(
+            fenced.contains("&gt;!not a spoiler!&lt;"),
+            "the fence no longer shows the text as typed: {fenced}"
+        );
+        assert!(
+            !fenced.contains("tg-spoiler"),
+            "the fence was rewritten: {fenced}"
+        );
+
+        let inline = to_html("`>!not a spoiler!<`");
+        assert!(
+            inline.contains("&gt;!not a spoiler!&lt;"),
+            "inline code no longer shows the text as typed: {inline}"
+        );
+
+        let indented = to_html("    >!not a spoiler!<");
+        assert!(
+            indented.contains("&gt;!not a spoiler!&lt;"),
+            "an indented block no longer shows the text as typed: {indented}"
+        );
+    }
+
+    #[test]
+    fn spoiler_padding_is_trimmed_like_upstream() {
+        // The `\s?` on each side of the capture (`app/utils.py:766`): the marker
+        // is usually written tight, but the padding is not part of the secret.
+        // Caught by the mutation gate (M5 survived without this test).
+        let out = to_html(">! padded secret !<");
+        assert!(
+            out.contains("<tg-spoiler>padded secret</tg-spoiler>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn text_that_looks_like_the_stash_marker_is_not_swallowed() {
+        // The stash marker is an implementation detail, so a body containing one
+        // must come back unchanged. Upstream draws a random marker for this
+        // reason; this port's marker is deterministic AND checked against the
+        // source it protects. Caught by the mutation gate (M6 survived without
+        // this test) -- and the failure it prevents is a post being silently
+        // edited by the renderer.
+        let out = to_html("see CODESTASH0$ and `code` and >!x!<");
+        assert!(
+            out.contains("CODESTASH0$"),
+            "the literal text was rewritten: {out}"
+        );
+        assert!(out.contains("<code>code</code>"), "{out}");
+        assert!(out.contains("<tg-spoiler>x</tg-spoiler>"), "{out}");
+    }
+
+    #[test]
+    fn an_unclosed_spoiler_marker_is_left_alone() {
+        let out = to_html("a >!stray marker");
+        assert!(!out.contains("<tg-spoiler>"), "{out}");
+        assert!(out.contains("&gt;!stray marker"), "{out}");
+    }
+
+    #[test]
+    fn an_mp4_embed_becomes_a_video_player() {
+        // `rewrite_embedded_media`, `app/utils.py:368-380` on the converted
+        // document: `<img src="…mp4">` -> `<video>`.
+        let out = to_html("![clip](https://cdn.example.org/a.mp4)");
+        assert!(out.contains("<video"), "no player: {out}");
+        assert!(
+            out.contains("src=\"https://cdn.example.org/a.mp4\""),
+            "{out}"
+        );
+        assert!(out.contains("type=\"video/mp4\""), "{out}");
+        assert!(!out.contains("<img"), "the image survived: {out}");
+        assert!(
+            out.contains("controls"),
+            "the player cannot be controlled: {out}"
+        );
+    }
+
+    #[test]
+    fn an_webm_embed_becomes_a_video_player_and_an_mp3_an_audio_one() {
+        let webm = to_html("![clip](https://cdn.example.org/a.webm)");
+        assert!(webm.contains("type=\"video/webm\""), "{webm}");
+
+        // The one place this port knowingly differs from upstream's tag list:
+        // upstream emits `<audio>` and its own allowlist has no `audio`, so it
+        // renders nothing at all. `controls` surviving is the assertion that
+        // the allowlist extension is doing its job.
+        let mp3 = to_html("![song](https://cdn.example.org/a.mp3)");
+        assert!(mp3.contains("<audio"), "no player: {mp3}");
+        assert!(mp3.contains("type=\"audio/mp3\""), "{mp3}");
+        assert!(mp3.contains("controls"), "{mp3}");
+        assert!(!mp3.contains("<img"), "{mp3}");
+    }
+
+    #[test]
+    fn media_rewrites_leave_ordinary_images_alone() {
+        // The negative half: a `.png` is an image, and a media url over plain
+        // http is left alone because upstream's patterns require `https://`.
+        let png = to_html("![pic](https://cdn.example.org/a.png)");
+        assert!(png.contains("<img"), "{png}");
+        assert!(!png.contains("<video"), "{png}");
+
+        let http = to_html("![clip](http://cdn.example.org/a.mp4)");
+        assert!(
+            !http.contains("<video"),
+            "http media url was rewritten: {http}"
+        );
+    }
+
+    #[test]
+    fn a_www_link_is_given_a_scheme_so_it_survives() {
+        // `fix_www_links`, `app/utils.py:850`. Cosmetic upstream, load-bearing
+        // here: ammonia has no scheme to accept on `www.`, so without the pass
+        // this link comes out de-linked.
+        let out = to_html("[site](www.example.org)");
+        assert!(
+            out.contains("href=\"https://www.example.org\""),
+            "the link did not survive: {out}"
+        );
+    }
+
+    #[test]
+    fn an_https_www_link_is_not_prefixed_twice() {
+        let out = to_html("[site](https://www.example.org)");
+        assert!(!out.contains("https://https://"), "{out}");
+        assert!(out.contains("href=\"https://www.example.org\""), "{out}");
     }
 }
