@@ -49,9 +49,23 @@ cd "$REPO" || exit 1
 nohup cargo run -p ferrisfeed-backend --bin ferrisfeed-backend > /tmp/piefed-backend.log 2>&1 &
 BACK_PID=$!
 
+# The build must finish BEFORE the readiness budget starts.
+#
+# `cargo run` compiles first, and a change to the backend makes that a ~2 minute debug rebuild.
+# The loop below used to be 45 x 2 s = 90 s, so any pass that touched the backend timed out and
+# was reported as "-- / returned 000, but the SPA must be served ..." -- a false diagnosis whose
+# suggested cause (the SPA path) was not the cause, and which cost a re-run to see through. The
+# window is now wide (300 s) and the compile happens here, where its own log is separate from the
+# server's so that the failure text at the bottom of this file is the server's own.
+if ! cargo build -p ferrisfeed-backend --bin ferrisfeed-backend > /tmp/piefed-lane-build.log 2>&1; then
+  grep -E "^error" -A12 /tmp/piefed-lane-build.log | head -40
+  echo "-- the lane's build failed; full log /tmp/piefed-lane-build.log --"
+  exit 1
+fi
+
 ready=0
 code=none
-for _ in $(seq 1 45); do
+for _ in $(seq 1 150); do
   code="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8099/ 2>/dev/null)"
   # 200, or nothing. 404 here means the SPA is not being served at all -- and a
   # readiness check whose failure mode is a plausible-looking "ready" is worse than no

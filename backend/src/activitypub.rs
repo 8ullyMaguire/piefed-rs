@@ -8,6 +8,8 @@
 //!   - host-meta, nodeinfo variants, webfinger
 //!   - inbox processing with HTTP-signature verification
 
+use std::collections::HashMap;
+
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
@@ -434,8 +436,86 @@ pub async fn find_local_actor_by_url(
 // Object rendering (pyfedi util.py post_to_page / comment_model_to_json)
 // ---------------------------------------------------------------------------
 
-/// Render a post as an ActivityStreams Page (pyfedi's `post_to_page`).
-pub fn post_to_page(post: &OutboxPostRow, author_ap_url: &str, community_ap_url: &str) -> Value {
+/// A poll as a peer needs it. Loaded by the caller so the renderer stays pure, and so the two
+/// list callers (the outbox and a community's featured collection) can load every post's poll in
+/// two queries rather than two per post.
+///
+/// Upstream renders this inline on the Question (`app/activitypub/util.py:184-202`) and keys the
+/// branch on `post.type == POST_TYPE_POLL`. This schema has no post-type column: a poll *is* the
+/// `poll` row attached to the post, so "the row exists" is the same question asked by another
+/// route.
+#[derive(Debug, Clone)]
+pub struct PollForActivity {
+    /// `single` or `multiple` (`poll.mode`, TEXT since `migrations/015_poll_mode_text.sql`):
+    /// upstream's `oneOf` is the single case and everything else is `anyOf`.
+    pub mode: String,
+    pub end_poll: Option<DateTime<Utc>>,
+    /// Upstream's `Poll.total_votes()` (`models.py:3738`): the SUM of the choices' counts. For a
+    /// multi-choice poll that is votes, not distinct voters — upstream's meaning, kept.
+    pub voters_count: i64,
+    pub choices: Vec<PollChoiceForActivity>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PollChoiceForActivity {
+    pub body: String,
+    /// `poll_choice.vote_count`, which `poll::cast_votes` recomputes from `poll_choice_vote` on
+    /// every vote, local or inbound — one writer, one invariant, and it is also what the poll's
+    /// own read API returns.
+    pub vote_count: i64,
+}
+
+/// Every post's poll, keyed by post id: one query for the polls, one for their choices.
+///
+/// Upstream orders choices by `sort_order`; this schema has no such column (see
+/// `migrations/000_clean_schema.sql:996`), and `id` is the insertion order, which is the order
+/// the creator gave — the same sequence by another name.
+pub async fn polls_for_posts(pool: &PgPool, post_ids: &[i64]) -> AppResult<HashMap<i64, PollForActivity>> {
+    if post_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let polls: Vec<(i64, String, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT post_id, mode, end_poll FROM poll WHERE post_id = ANY($1)")
+            .bind(post_ids)
+            .fetch_all(pool)
+            .await?;
+    if polls.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let choices: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT post_id, body, vote_count::bigint AS vote_count FROM poll_choice WHERE post_id = ANY($1) ORDER BY post_id, id",
+    )
+    .bind(post_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut polls_by_post: HashMap<i64, PollForActivity> = HashMap::new();
+    for (post_id, mode, end_poll) in polls {
+        let mine: Vec<PollChoiceForActivity> = choices
+            .iter()
+            .filter(|(pid, _, _)| *pid == post_id)
+            .map(|(_, body, vote_count)| PollChoiceForActivity {
+                body: body.clone(),
+                vote_count: *vote_count,
+            })
+            .collect();
+        let voters_count = mine.iter().map(|choice| choice.vote_count).sum();
+        polls_by_post.insert(
+            post_id,
+            PollForActivity { mode, end_poll, voters_count, choices: mine },
+        );
+    }
+    Ok(polls_by_post)
+}
+
+/// Render a post as an ActivityStreams Page (pyfedi's `post_to_page`), or — when the post has a
+/// poll — as the Question upstream renders for one (`app/activitypub/util.py:184-202`).
+pub fn post_to_page(
+    post: &OutboxPostRow,
+    author_ap_url: &str,
+    community_ap_url: &str,
+    poll: Option<&PollForActivity>,
+) -> Value {
     let base = base_url();
     let content = post.body_html.clone().unwrap_or_default();
     let mut page = json!({
@@ -467,6 +547,8 @@ pub fn post_to_page(post: &OutboxPostRow, author_ap_url: &str, community_ap_url:
                 "automaticApproval": [PUBLIC_COLLECTION]
             }
         },
+        // Upstream mutates the built dict for a poll (`util.py:184-202`), and so does this: the
+        // Question keeps every other field a Page carries, including the `replies` collection.
         "url": format!("{}/post/{}", base, post.id),
     });
     if let Some(edited) = post.edited_at {
@@ -478,6 +560,37 @@ pub fn post_to_page(post: &OutboxPostRow, author_ap_url: &str, community_ap_url:
     if let Some(url) = &post.url {
         page["attachment"] = json!([{"href": url, "type": "Link"}]);
     }
+    if let Some(poll) = poll {
+        // A Question's content is the title and then the body, and its `name` is *removed*
+        // (`util.py:187`) — upstream's choice, kept as-is.
+        page["type"] = json!("Question");
+        if let Some(object) = page.as_object_mut() {
+            object.remove("name");
+        }
+        page["content"] = json!(format!("<p>{}</p>{}", post.title, content));
+        if let Some(end_poll) = &poll.end_poll {
+            page["endTime"] = json!(ap_datetime(end_poll));
+        }
+        page["votersCount"] = json!(poll.voters_count);
+        // The vote count lives in `replies.totalItems` of each choice (`util.py:192-199`): the
+        // shape Lemmy and Mastodon read a vote from.
+        let choices = poll
+            .choices
+            .iter()
+            .map(|choice| {
+                json!({
+                    "type": "Note",
+                    "name": choice.body,
+                    "replies": {"type": "Collection", "totalItems": choice.vote_count}
+                })
+            })
+            .collect::<Vec<_>>();
+        if poll.mode == "single" {
+            page["oneOf"] = json!(choices);
+        } else {
+            page["anyOf"] = json!(choices);
+        }
+    }
     page
 }
 
@@ -487,6 +600,7 @@ pub fn post_to_activity(
     post: &OutboxPostRow,
     community_ap_url: &str,
     author_ap_url: &str,
+    poll: Option<&PollForActivity>,
 ) -> Value {
     let base = base_url();
     let create_id = post
@@ -498,7 +612,7 @@ pub fn post_to_activity(
         .clone()
         .unwrap_or_else(|| format!("{}/activities/announce/{}", base, gibberish(15)));
 
-    let page = post_to_page(post, author_ap_url, community_ap_url);
+    let page = post_to_page(post, author_ap_url, community_ap_url, poll);
 
     json!({
         "@context": activitystreams_context(),
@@ -533,15 +647,23 @@ pub fn reply_to_note(reply: &OutboxReplyRow, mentions: &[MentionRecipient]) -> V
         .community_ap_profile_id
         .clone()
         .unwrap_or_else(|| format!("{}/c/{}", base, reply.community_name));
-    // A top-level reply answers the post, and a local post's `ap_id` column is NULL until
-    // something sets it — so this falls back to the id `post_to_page` publishes
-    // (`document_id`), which is what makes `inReplyTo` name a document this instance serves.
-    // Measured on the live instance before this: `"inReplyTo": ""`, on both replies of the
-    // first thread.
-    let in_reply_to = reply
-        .parent_ap_id
-        .clone()
-        .unwrap_or_else(|| document_id(reply.post_ap_id.as_deref(), reply.post_id, "post", &base));
+    // Where this Note belongs in the tree, in the order that answers what a peer asks:
+    //
+    //   * a parent that has a published id — a remote reply — is named by that id;
+    //   * a *local* parent has no `ap_id` column (nothing sets one for a local reply), so it is
+    //     named by the id this file publishes for it, `{base}/comment/{parent_id}` — through the
+    //     same `document_id` that writes this Note's own id, so the two cannot disagree;
+    //   * no parent at all means a top-level reply, and it answers the post.
+    //
+    // Before this the middle case fell through to the post, so every nested reply reached the
+    // network as a child of the post: a peer nesting by `inReplyTo` flattened the thread to one
+    // level however deep it was here. Measured on the live instance earlier: `"inReplyTo": ""`,
+    // on both replies of the first thread.
+    let in_reply_to = match (reply.parent_ap_id.as_deref(), reply.parent_id) {
+        (Some(parent_ap_id), _) => parent_ap_id.to_string(),
+        (None, Some(parent_id)) => document_id(None, parent_id, "comment", &base),
+        (None, None) => document_id(reply.post_ap_id.as_deref(), reply.post_id, "post", &base),
+    };
     let to = reply
         .parent_author_ap_public_url
         .clone()
@@ -672,7 +794,11 @@ pub async fn post_row_by_id(pool: &PgPool, post_id: i64) -> AppResult<Option<Out
 /// One definition, for the delivery path, the outbox and `GET /post/{id}`: the document a peer
 /// receives must be byte-identical to the document it can fetch, and the only way to keep that
 /// true is for both to render the same row through the same function.
-pub fn post_page_for(post: &OutboxPostRow, fallback_author_id: i64) -> Value {
+pub fn post_page_for(
+    post: &OutboxPostRow,
+    fallback_author_id: i64,
+    poll: Option<&PollForActivity>,
+) -> Value {
     let base = base_url();
     // The author's canonical actor URL, then the id form: `{base}/u/{id}` is a last resort
     // that a live post cannot reach (a local author always has `ap_profile_id`).
@@ -685,7 +811,7 @@ pub fn post_page_for(post: &OutboxPostRow, fallback_author_id: i64) -> Value {
         .community_ap_profile_id
         .clone()
         .unwrap_or_else(|| format!("{}/c/{}", base, post.community_name));
-    post_to_page(post, &author_ap_url, &community_ap_url)
+    post_to_page(post, &author_ap_url, &community_ap_url, poll)
 }
 
 /// Enqueue a Create/Announce activity for a newly-created post. The activity
@@ -708,7 +834,8 @@ pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) ->
 
     // Deliver to the community's remote followers (posting into a community
     // announces to the community's followers, matching pyfedi).
-    let activity = post_to_activity(&post, &community_ap_url, &author_ap_url);
+    let polls = polls_for_posts(pool, &[post.id]).await?;
+    let activity = post_to_activity(&post, &community_ap_url, &author_ap_url, polls.get(&post.id));
     enqueue_to_community_followers(pool, post.community_id, &activity).await?;
     Ok(())
 }
@@ -1422,10 +1549,13 @@ pub async fn post_document(
     let Some(post) = post_row_by_id(&pool, id).await? else {
         return Err(AppError::NotFound(format!("Post {} not found", id)));
     };
+    // A poll makes this a Question, and the vote counts in it are the current ones: the document
+    // a peer fetches must agree with the document it was delivered (one renderer, one row).
+    let polls = polls_for_posts(&pool, &[post.id]).await?;
     Ok((
         StatusCode::OK,
         [("content-type", "application/activity+json; charset=utf-8")],
-        Json(post_page_for(&post, post.user_id.unwrap_or_default())),
+        Json(post_page_for(&post, post.user_id.unwrap_or_default(), polls.get(&post.id))),
     ))
 }
 
@@ -1666,13 +1796,15 @@ pub async fn community_outbox(
     .fetch_all(&pool)
     .await?;
 
+    // Two queries for the whole page's polls, not two per post: this renders up to fifty.
+    let polls = polls_for_posts(&pool, &posts.iter().map(|post| post.id).collect::<Vec<_>>()).await?;
     let mut ordered_items = Vec::new();
     for post in &posts {
         let author_ap_url = post
             .author_ap_public_url
             .clone()
             .unwrap_or_else(|| format!("{}/u/unknown", base));
-        ordered_items.push(post_to_activity(post, &community_ap_url, &author_ap_url));
+        ordered_items.push(post_to_activity(post, &community_ap_url, &author_ap_url, polls.get(&post.id)));
     }
 
     let outbox = json!({
@@ -1939,13 +2071,14 @@ pub async fn community_featured(
     .fetch_all(&pool)
     .await?;
 
+    let polls = polls_for_posts(&pool, &posts.iter().map(|post| post.id).collect::<Vec<_>>()).await?;
     let mut items: Vec<Value> = Vec::new();
     for post in &posts {
         let author_ap_url = post
             .author_ap_public_url
             .clone()
             .unwrap_or_else(|| format!("{}/u/unknown", base));
-        items.push(post_to_page(post, &author_ap_url, &community_ap_url));
+        items.push(post_to_page(post, &author_ap_url, &community_ap_url, polls.get(&post.id)));
     }
     let total = items.len() as i64;
     let body = ordered_collection(
@@ -4437,7 +4570,9 @@ mod tests {
             &post,
             "https://localhost/u/alice",
             "https://localhost/c/test",
+            None,
         );
+        // No poll: still a Page, with its `name`.
         assert_eq!(page["type"], "Page");
         assert_eq!(page["name"], "Hello");
         // A local tag becomes a federated one in this array and nowhere else: the
@@ -4488,6 +4623,7 @@ mod tests {
             &post,
             "https://localhost/c/test",
             "https://localhost/u/alice",
+            None,
         );
         assert_eq!(activity["type"], "Announce");
         assert_eq!(activity["object"]["type"], "Create");

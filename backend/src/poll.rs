@@ -106,7 +106,12 @@ pub async fn create(
     let mut choices = Vec::new();
     for choice_text in &req.choices {
         let row = sqlx::query_as::<_, PollChoiceRow>(
-            "INSERT INTO poll_choice (post_id, body, vote_count) VALUES ($1, $2, 0) RETURNING id, body, vote_count",
+            // `vote_count` is INTEGER (INT4) in the schema and the API's shape is i64 (INT8):
+            // without the cast sqlx refuses the row with `ColumnDecode ... INT4`, which surfaced
+            // as `500 {"error":"Database error"}` on every poll creation. Cast here rather than
+            // changing the column or the public shape.
+            "INSERT INTO poll_choice (post_id, body, vote_count) VALUES ($1, $2, 0) \
+             RETURNING id, body, vote_count::bigint AS vote_count",
         )
         .bind(req.post_id)
         .bind(choice_text)
@@ -270,7 +275,7 @@ async fn get_poll_results_inner(pool: &PgPool, post_id: i64) -> AppResult<Json<P
     let (end_poll, mode) = poll_info;
 
     let choices_raw = sqlx::query_as::<_, PollChoiceRow>(
-        "SELECT id, body, vote_count FROM poll_choice WHERE post_id = $1 ORDER BY id",
+        "SELECT id, body, vote_count::bigint AS vote_count FROM poll_choice WHERE post_id = $1 ORDER BY id",
     )
     .bind(post_id)
     .fetch_all(pool)
