@@ -533,11 +533,15 @@ pub fn reply_to_note(reply: &OutboxReplyRow, mentions: &[MentionRecipient]) -> V
         .community_ap_profile_id
         .clone()
         .unwrap_or_else(|| format!("{}/c/{}", base, reply.community_name));
+    // A top-level reply answers the post, and a local post's `ap_id` column is NULL until
+    // something sets it — so this falls back to the id `post_to_page` publishes
+    // (`document_id`), which is what makes `inReplyTo` name a document this instance serves.
+    // Measured on the live instance before this: `"inReplyTo": ""`, on both replies of the
+    // first thread.
     let in_reply_to = reply
         .parent_ap_id
         .clone()
-        .or_else(|| reply.post_ap_id.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| document_id(reply.post_ap_id.as_deref(), reply.post_id, "post", &base));
     let to = reply
         .parent_author_ap_public_url
         .clone()
@@ -546,11 +550,24 @@ pub fn reply_to_note(reply: &OutboxReplyRow, mentions: &[MentionRecipient]) -> V
     // The community and the author's followers are this port's own addressing
     // (upstream's reply Note carries `[community] + recipients`); the mentioned
     // recipients are appended to whichever set is already here.
-    let mut cc: Vec<String> = vec![
-        community_ap_url.clone(),
-        reply.author_ap_followers_url.clone().unwrap_or_default(),
-    ];
+    //
+    // `ap_followers_url` is nullable and local users do not carry it, so it is derived the way
+    // the four actor/collection builders in this file already derive it
+    // (`:1145`, `:1789`, `:1773`): `{public_url}/followers`. Empty entries are dropped rather
+    // than left in `cc`, where an unknown actor used to appear as `""`.
+    let author_followers_url = reply
+        .author_ap_followers_url
+        .clone()
+        .or_else(|| {
+            reply
+                .author_ap_public_url
+                .as_ref()
+                .map(|url| format!("{url}/followers"))
+        })
+        .unwrap_or_default();
+    let mut cc: Vec<String> = vec![community_ap_url.clone(), author_followers_url];
     cc.extend(mentions.iter().map(|m| m.href.clone()));
+    cc.retain(|url| !url.is_empty());
 
     let mention_tags: Vec<Value> = mentions
         .iter()
@@ -565,7 +582,15 @@ pub fn reply_to_note(reply: &OutboxReplyRow, mentions: &[MentionRecipient]) -> V
         "type": "Note",
         "id": document_id(reply.ap_id.as_deref(), reply.id, "comment", &base),
         "context": format!("{}/post/{}/context", base, reply.post_id),
-        "attributedTo": reply.author_ap_public_url.clone().unwrap_or_default(),
+        // Same chain `post_page_for` uses for a post's author, and for the same reason: a
+        // document that names nobody is worse than one naming a URL that may not resolve.
+        "attributedTo": reply
+            .author_ap_profile_id
+            .clone()
+            .or_else(|| reply.author_ap_public_url.clone())
+            .unwrap_or_else(|| {
+                format!("{}/u/{}", base, reply.author_id.unwrap_or_default())
+            }),
         "inReplyTo": in_reply_to,
         "to": [PUBLIC_COLLECTION, to],
         "cc": cc,

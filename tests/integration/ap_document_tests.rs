@@ -553,3 +553,152 @@ async fn test_a_non_federated_community_has_no_thread_collection() {
         );
     }
 }
+
+/// Measured on the live instance before this was fixed: both replies of the first thread carried
+/// `"inReplyTo": ""` — a local post's `ap_id` column is NULL, and the Note fell back to the empty
+/// string. A peer that cannot see what a reply answers has a comment with no context.
+#[tokio::test]
+async fn test_a_top_level_reply_names_the_post_it_answers() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "bare1").await;
+    let (community_id, _) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let reply_id = create_reply(&client, &token, post_id).await;
+    let base = self_base(&client, &username).await;
+
+    let (status, _, note) = fetch_document(&client, &format!("/comment/{reply_id}")).await;
+    assert!(status.is_success(), "the reply document: {status}");
+    let in_reply_to = note["inReplyTo"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the Note names no parent: {note}"));
+    assert_eq!(
+        in_reply_to,
+        format!("{base}/post/{post_id}"),
+        "a top-level reply answers the post, by the id the post is served under"
+    );
+    // And that id is fetchable, which is the point of using the published form.
+    let (status, _, _) = fetch_document(&client, in_reply_to.trim_start_matches(&base)).await;
+    assert!(status.is_success(), "{in_reply_to} is named but not served");
+}
+
+/// No URL-shaped field of any document this instance serves may be an empty string.
+///
+/// `cc` carried one on the live instance (`["…/c/meta", "", "…/u/demo"]`) because a local user
+/// has no `ap_followers_url`; the same shape would appear in `attributedTo` for a row whose actor
+/// has no public URL at all. The fixture below is that second case, made reachable by clearing the
+/// actor's URLs — the API cannot produce it, so the test writes it where it lives.
+#[tokio::test]
+async fn test_no_served_document_carries_an_empty_url() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "bare2").await;
+    let (community_id, _) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let reply_id = create_reply(&client, &token, post_id).await;
+
+    // The actor behind both documents loses every URL it has: a row the instance cannot address
+    // by anything the API would set. `attributedTo` must still be a URL, and `cc` must not carry
+    // an empty entry — which is exactly what the live instance did for a local user whose
+    // `ap_followers_url` is NULL.
+    sqlx::query(
+        r#"UPDATE "user" SET ap_public_url = NULL, ap_followers_url = NULL, ap_profile_id = NULL
+           WHERE LOWER(user_name) = LOWER($1)"#,
+    )
+    .bind(&username)
+    .execute(&db)
+    .await
+    .expect("clear the actor's URLs");
+
+    /// Every URL-shaped value in a document, found by key name.
+    fn url_values(value: &Value, found: &mut Vec<(String, String)>) {
+        const URL_KEYS: [&str; 10] = [
+            "id",
+            "attributedTo",
+            "inReplyTo",
+            "to",
+            "cc",
+            "audience",
+            "context",
+            "replies",
+            "followers",
+            "following",
+        ];
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if URL_KEYS.contains(&key.as_str()) {
+                        match child {
+                            Value::String(s) => found.push((key.clone(), s.clone())),
+                            Value::Array(items) => {
+                                for item in items {
+                                    if let Value::String(s) = item {
+                                        found.push((key.clone(), s.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    url_values(child, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| url_values(v, found)),
+            _ => {}
+        }
+    }
+
+    let (status, _, note) = fetch_document(&client, &format!("/comment/{reply_id}")).await;
+    assert!(status.is_success(), "the reply document: {status}");
+    let (status, _, page) = fetch_document(&client, &format!("/post/{post_id}")).await;
+    assert!(status.is_success(), "the post document: {status}");
+
+    for (label, doc) in [("the Note", &note), ("the Page", &page)] {
+        let mut values = Vec::new();
+        url_values(doc, &mut values);
+        assert!(!values.is_empty(), "{label} carries no URL-shaped field: {doc}");
+        let empty: Vec<String> = values
+            .iter()
+            .filter(|(_, value)| value.is_empty())
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert!(
+            empty.is_empty(),
+            "{label} carries empty URLs in {empty:?}: {doc}"
+        );
+    }
+}
+
+/// The mutant that survived the first gate run: the Note derived the author's followers
+/// collection, and nothing checked that the value was *there* — only that no entry was empty.
+/// Every local user has `ap_followers_url` NULL, so this URL exists only because the Note derives
+/// it, and a peer addressing the thread's participants needs it.
+#[tokio::test]
+async fn test_a_reply_names_the_authors_followers_collection() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "followers1").await;
+    let (community_id, _) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let reply_id = create_reply(&client, &token, post_id).await;
+    let base = self_base(&client, &username).await;
+
+    let (status, _, note) = fetch_document(&client, &format!("/comment/{reply_id}")).await;
+    assert!(status.is_success(), "the reply document: {status}");
+    let cc: Vec<String> = note["cc"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    let expected = format!("{base}/u/{username}/followers");
+    assert!(
+        cc.contains(&expected),
+        "the Note's cc omits the author's followers collection ({expected}): {cc:?}"
+    );
+
+    // And it is a collection this instance serves, which is what makes it worth naming.
+    let (status, _, followers) =
+        fetch_document(&client, &format!("/u/{username}/followers")).await;
+    assert!(status.is_success(), "{expected} is named but answers {status}");
+    assert_eq!(followers["type"], "Collection");
+}
