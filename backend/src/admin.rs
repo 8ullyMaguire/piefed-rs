@@ -740,7 +740,7 @@ pub async fn list_communities(
     let where_sql = where_clauses.join(" ");
 
     let count_sql = format!(
-        "SELECT COUNT(*) FROM community c WHERE c.deleted = false {}",
+        "SELECT COUNT(*) FROM community c WHERE c.ap_deleted_at IS NULL {}",
         where_sql
     );
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -756,11 +756,11 @@ pub async fn list_communities(
 
     let data_sql = format!(
         r#"
-        SELECT c.id, c.name, c.title, c.banned, c.deleted,
+        SELECT c.id, c.name, c.title, c.banned, (c.ap_deleted_at IS NOT NULL) AS deleted,
                c.post_count, c.post_reply_count, c.subscriptions_count,
                c.created_at, c.last_active
         FROM community c
-        WHERE c.deleted = false {}
+        WHERE c.ap_deleted_at IS NULL {}
         ORDER BY c.created_at DESC
         LIMIT ${} OFFSET ${}
         "#,

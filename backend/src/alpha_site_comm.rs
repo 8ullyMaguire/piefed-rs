@@ -1267,12 +1267,12 @@ async fn community_moderate_bans(
     }
     let items: Vec<Value> = sqlx::query(
         r#"
-        SELECT cb.id, cb.reason, cb.created_at, cb.banned_until,
+        SELECT cb.reason, cb.created_at, cb.banned_until,
                u.id AS banned_user_id, u.user_name AS banned_user_name,
                m.id AS banned_by_id, m.user_name AS banned_by_name
         FROM community_ban cb
         JOIN "user" u ON u.id = cb.user_id
-        JOIN "user" m ON m.id = cb.banned_by_id
+        JOIN "user" m ON m.id = cb.initiator_id
         WHERE cb.community_id = $1
         ORDER BY cb.created_at DESC
         "#,
@@ -1311,7 +1311,7 @@ async fn community_moderate_ban(
     }
     sqlx::query(
         r#"
-        INSERT INTO community_ban (user_id, community_id, banned_by_id, reason, banned_until)
+        INSERT INTO community_ban (user_id, community_id, initiator_id, reason, banned_until)
         VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (user_id, community_id) DO UPDATE SET reason = EXCLUDED.reason, banned_until = EXCLUDED.banned_until
         "#,

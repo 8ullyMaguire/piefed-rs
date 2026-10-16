@@ -292,3 +292,403 @@ fn every_table_named_in_sql_exists() {
         broken
     );
 }
+
+// ---------------------------------------------------------------------------
+// The same agreement one level down: columns
+// ---------------------------------------------------------------------------
+//
+// The check above shipped a fix for five handlers writing to tables that did not exist. This is
+// that failure one level lower, and it is live: the community ban panel selected `cb.id` and
+// `cb.banned_by_id` from `community_ban` — a table whose key is `(user_id, community_id)` and
+// whose actor column is `initiator_id`, so it has neither — and inserted `banned_by_id`. Both of
+// its verbs answered `500 Database error` to a moderator. Nothing noticed, for the same reason as
+// before: the tests exercised other surfaces, and a column name is not a table name.
+//
+// Deliberately narrow, so that only what it can prove is reported:
+//
+//  * `alias.column` is judged only when the SAME string literal aliases that table with
+//    `FROM`/`JOIN`/`UPDATE`, so a word like `u.id` in another context is not a finding.
+//  * Bare column names are judged only in `INSERT INTO t (…)` and in `UPDATE t SET c = …`,
+//    where the table is explicit and the names are not ambiguous.
+//  * A name is skipped when the table is not one the schema declares (a CTE, a `VALUES`
+//    list, a function returning a set).
+
+/// Every column the migrations declare, per table.
+fn schema_columns() -> std::collections::BTreeMap<String, BTreeSet<String>> {
+    let dir = repo_root().join("migrations");
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", dir.display(), e))
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "sql").unwrap_or(false))
+        .collect();
+    entries.sort();
+
+    let constraints = [
+        "PRIMARY", "FOREIGN", "UNIQUE", "CONSTRAINT", "CHECK", "EXCLUDE", "LIKE",
+    ];
+    let mut out: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
+    for path in entries {
+        let text = std::fs::read_to_string(&path).expect("read migration");
+        let mut open: Option<String> = None;
+        let mut altered: Option<String> = None;
+        for line in text.lines() {
+            let l = line.trim();
+            let mut created = None;
+            for prefix in ["CREATE TABLE IF NOT EXISTS ", "CREATE TABLE "] {
+                if let Some(rest) = l.strip_prefix(prefix) {
+                    created = Some(table_name_at(rest));
+                    break;
+                }
+            }
+            if let Some(name) = created {
+                out.entry(name.clone()).or_default();
+                open = Some(name);
+                continue;
+            }
+            if let Some(table) = open.clone() {
+                if l.starts_with(')') {
+                    open = None;
+                    continue;
+                }
+                if l.is_empty() {
+                    continue;
+                }
+                let head = l.split_whitespace().next().unwrap_or("");
+                if head.is_empty() || constraints.contains(&head.to_ascii_uppercase().as_str()) {
+                    continue;
+                }
+                let col = head
+                    .trim_matches(|c| c == '"' || c == ',' || c == '(')
+                    .to_ascii_lowercase();
+                if !col.is_empty() {
+                    out.get_mut(&table).expect("entry").insert(col);
+                }
+            }
+            // `ALTER TABLE t` … `ADD COLUMN [IF NOT EXISTS] c` — the migration file writes the
+            // table and its added columns on separate lines, so the ALTER has to stay open until
+            // the statement ends. Without this, every column a later migration adds reads as
+            // missing, and the check cries wolf on working code.
+            let low = l.to_ascii_lowercase();
+            if let Some(pos) = low.find("alter table ") {
+                let after = &l[pos + "alter table ".len()..];
+                let table = after
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                altered = Some(table);
+            }
+            if let Some(table) = altered.clone() {
+                if let Some(apos) = low.find("add column ") {
+                    let mut rest = &l[apos + "add column ".len()..];
+                    if rest.to_ascii_lowercase().starts_with("if not exists ") {
+                        rest = &rest["if not exists ".len()..];
+                    }
+                    let col = rest
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')')
+                        .to_ascii_lowercase();
+                    if !col.is_empty() {
+                        out.entry(table.clone()).or_default().insert(col);
+                    }
+                }
+                // A later migration can RENAME a column the base schema declared — the live
+                // `read_posts` column is `read_post_id` because migration 013 renamed it — so the
+                // net schema is not the base file's, and a check that reads only the base file
+                // reports working code as broken.
+                if let Some(rpos) = low.find("rename column ") {
+                    let after = &l[rpos + "rename column ".len()..];
+                    let mut parts = after.split_whitespace();
+                    let from = parts
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches('"')
+                        .to_ascii_lowercase();
+                    let to = parts
+                        .nth(1)
+                        .unwrap_or("")
+                        .trim_matches(|c| c == '"' || c == ';' || c == ',')
+                        .to_ascii_lowercase();
+                    if !from.is_empty() && !to.is_empty() {
+                        if let Some(set) = out.get_mut(&table) {
+                            set.remove(&from);
+                            set.insert(to);
+                        }
+                    }
+                }
+                if l.ends_with(';') {
+                    altered = None;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The SQL string literals in a file: one statement's worth of text, scoped to itself.
+fn sql_strings(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == 'r' && i + 1 < chars.len() && (chars[i + 1] == '"' || chars[i + 1] == '#') {
+            let mut hashes = 0;
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '"' {
+                let mut k = j + 1;
+                let mut body = String::new();
+                loop {
+                    if k >= chars.len() {
+                        break;
+                    }
+                    if chars[k] == '"'
+                        && k + hashes < chars.len()
+                        && chars[k + 1..k + 1 + hashes].iter().all(|c| *c == '#')
+                    {
+                        break;
+                    }
+                    body.push(chars[k]);
+                    k += 1;
+                }
+                out.push(body);
+                i = k + 1 + hashes;
+                continue;
+            }
+        }
+        if chars[i] == '"' {
+            let mut k = i + 1;
+            let mut body = String::new();
+            while k < chars.len() {
+                if chars[k] == '\\' && k + 1 < chars.len() {
+                    body.push(chars[k + 1]);
+                    k += 2;
+                    continue;
+                }
+                if chars[k] == '"' {
+                    break;
+                }
+                body.push(chars[k]);
+                k += 1;
+            }
+            out.push(body);
+            i = k + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The identifier words of a fragment, keeping `alias.column` as one word.
+fn sql_words(sql: &str) -> Vec<String> {
+    sql.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .filter(|w| !w.is_empty() && *w != ".")
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+const NOT_AN_ALIAS: [&str; 26] = [
+    "where", "set", "on", "using", "and", "or", "order", "group", "limit", "as", "join", "left",
+    "right", "inner", "outer", "cross", "values", "returning", "select", "offset", "union", "do",
+    "only", "lateral", "if", "not",
+];
+
+/// `alias.column`, where the same literal declares the alias, must exist on that table.
+#[test]
+fn every_alias_qualified_column_exists_on_its_table() {
+    let columns = schema_columns();
+    let mut broken: Vec<String> = Vec::new();
+    for (file, text) in rust_sources() {
+        for sql in sql_strings(&text) {
+            let words = sql_words(&sql);
+            let mut aliases: std::collections::BTreeMap<String, String> = Default::default();
+            for (i, w) in words.iter().enumerate() {
+                if !(w == "from" || w == "join" || w == "update") {
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < words.len() && NOT_AN_ALIAS.contains(&words[j].as_str()) {
+                    j += 1;
+                }
+                let table = match words.get(j) {
+                    Some(t) => t.clone(),
+                    None => continue,
+                };
+                if !columns.contains_key(&table) {
+                    continue; // a CTE, a set-returning call, a `VALUES` list
+                }
+                let k = j + 1;
+                let alias = match words.get(k) {
+                    Some(c) if c == "as" => words.get(k + 1).cloned(),
+                    Some(c) => Some(c.clone()),
+                    None => None,
+                };
+                if let Some(a) = alias {
+                    if !NOT_AN_ALIAS.contains(&a.as_str()) && !a.starts_with('$') {
+                        aliases.insert(a, table);
+                    }
+                }
+            }
+            if aliases.is_empty() {
+                continue;
+            }
+            for w in &words {
+                let (a, c) = match w.split_once('.') {
+                    Some(pair) => pair,
+                    None => continue,
+                };
+                let table = match aliases.get(a) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                if c.is_empty() {
+                    continue;
+                }
+                let known = columns.get(table).expect("table came from the map");
+                if !known.contains(c) {
+                    broken.push(format!(
+                        "{}: `{}.{}` — {} has no column `{}`",
+                        file, a, c, table, c
+                    ));
+                }
+            }
+        }
+    }
+    broken.sort();
+    broken.dedup();
+    assert!(
+        broken.is_empty(),
+        "SQL reads columns these tables do not have, so every call to these statements fails \
+         against the real database: {:#?}",
+        broken
+    );
+}
+
+/// Bare column names in `INSERT INTO t (…)` and `UPDATE t SET c = …` must exist on `t`.
+#[test]
+fn every_column_written_by_an_insert_or_update_exists_on_its_table() {
+    let columns = schema_columns();
+    let mut broken: Vec<String> = Vec::new();
+    for (file, text) in rust_sources() {
+        for sql in sql_strings(&text) {
+            let low = sql.to_ascii_lowercase();
+            for (verb, key) in [("insert into ", "insert into "), ("update ", "update ")] {
+                let _ = verb;
+                let mut from = 0usize;
+                while let Some(pos) = low[from..].find(key) {
+                    let at = from + pos;
+                    let tail = &sql[at + key.len()..];
+                    let tail_low = &low[at + key.len()..];
+                    let name_end = tail_low
+                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .unwrap_or(tail.len());
+                    let table = tail[..name_end].to_ascii_lowercase();
+                    from = at + key.len() + name_end.max(1);
+                    let known = match columns.get(&table) {
+                        Some(k) => k,
+                        None => continue,
+                    };
+                    let rest = &tail[name_end..];
+                    if key.starts_with("insert") {
+                        // The parenthesised column list, if this INSERT has one.
+                        let open = match rest.find('(') {
+                            Some(p) => p,
+                            None => continue,
+                        };
+                        let close = match rest[open..].find(')') {
+                            Some(p) => open + p,
+                            None => continue,
+                        };
+                        for raw in rest[open + 1..close].split(',') {
+                            let col = raw
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .trim_matches('"')
+                                .to_ascii_lowercase();
+                            if !col.is_empty() && !known.contains(&col) {
+                                broken.push(format!(
+                                    "{}: INSERT INTO {} names column `{}`",
+                                    file, table, col
+                                ));
+                            }
+                        }
+                    } else {
+                        // `UPDATE t SET a = …, b = …` — the assignment targets, up to WHERE or
+                        // RETURNING. Commas inside parentheses belong to an expression, not to the
+                        // assignment list, and only a plain identifier can be a column name.
+                        let rest_low = rest.to_ascii_lowercase();
+                        let set_at = match rest_low.find(" set ") {
+                            Some(p) => p + 5,
+                            None => continue,
+                        };
+                        let body: Vec<char> = rest[set_at..].chars().collect();
+                        let mut pieces: Vec<String> = Vec::new();
+                        let mut cur = String::new();
+                        let mut depth = 0i32;
+                        let mut i2 = 0usize;
+                        while i2 < body.len() {
+                            let c = body[i2];
+                            if c == '(' {
+                                depth += 1;
+                            } else if c == ')' {
+                                depth -= 1;
+                            } else if depth == 0 && c == ',' {
+                                pieces.push(std::mem::take(&mut cur));
+                                i2 += 1;
+                                continue;
+                            }
+                            if depth == 0 {
+                                let tail: String = body[i2..(i2 + 9).min(body.len())]
+                                    .iter()
+                                    .collect();
+                                let tail = tail.to_ascii_lowercase();
+                                if tail.starts_with("where") || tail.starts_with("returning") {
+                                    break;
+                                }
+                            }
+                            cur.push(c);
+                            i2 += 1;
+                        }
+                        pieces.push(cur);
+                        for p in pieces {
+                            let name = p
+                                .split('=')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .trim_matches('"')
+                                .to_ascii_lowercase();
+                            let name = name.split_whitespace().next().unwrap_or("").to_string();
+                            let plain = !name.is_empty()
+                                && name
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                            if plain && !known.contains(&name) {
+                                broken.push(format!(
+                                    "{}: UPDATE {} sets column `{}`",
+                                    file, table, name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    broken.sort();
+    broken.dedup();
+    assert!(
+        broken.is_empty(),
+        "SQL writes columns these tables do not have — every call fails against the real \
+         database: {:#?}",
+        broken
+    );
+}

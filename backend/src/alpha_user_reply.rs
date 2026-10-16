@@ -897,15 +897,22 @@ async fn set_flair(
             .execute(&pool)
             .await?;
     } else {
+        // `user_flair` carries no `community_id` (it links a user to a *community flair* row via
+        // `community_flair_id`) and has no unique key to conflict on; the free-text `flair`
+        // column exists because this API needs one (migration 002 added it for exactly that).
+        // So this branch writes the free-text column and keeps itself idempotent by replacing
+        // the user's un-linked flair rows rather than upserting on a key the table does not have.
+        sqlx::query("DELETE FROM user_flair WHERE user_id = $1 AND community_flair_id IS NULL")
+            .bind(auth.user_id)
+            .execute(&pool)
+            .await?;
         sqlx::query(
             r#"
-            INSERT INTO user_flair (user_id, community_id, flair, created_at)
-            VALUES ($1, $2, $3, NOW())
-            ON CONFLICT (user_id, community_id) DO UPDATE SET flair = $3
+            INSERT INTO user_flair (user_id, flair, created_at)
+            VALUES ($1, $2, NOW())
             "#,
         )
         .bind(auth.user_id)
-        .bind(body.community_id)
         .bind(&flair)
         .execute(&pool)
         .await?;
@@ -1495,7 +1502,10 @@ async fn comment_report_resolve(
     if !is_admin_user(&pool, auth.user_id).await? {
         return Err(AppError::Forbidden("Admin privileges required".into()));
     }
-    sqlx::query("UPDATE report SET resolved = $1 WHERE id = $2")
+    // `report.status` is the column; `resolved` is not one the table has. The reader of this
+    // table (and the alpha report list) derives "resolved" from `status != 0`, so the flag is
+    // stored as that integer and the read side keeps its one definition.
+    sqlx::query("UPDATE report SET status = CASE WHEN $1 THEN 1 ELSE 0 END WHERE id = $2")
         .bind(resolved)
         .bind(report_id)
         .execute(&pool)
@@ -1584,7 +1594,10 @@ async fn comment_mark_as_answer(
             "Only the post author can mark the answer".into(),
         ));
     }
-    sqlx::query("UPDATE post_reply SET is_answer = TRUE WHERE id = $1")
+    // `post_reply.answer` is the column (the reader below already reads `"answer"`); the write
+    // named `is_answer`, which the table has never had — so marking an answer failed at the
+    // database and the read it feeds could never be true.
+    sqlx::query("UPDATE post_reply SET answer = TRUE WHERE id = $1")
         .bind(comment_id)
         .execute(&pool)
         .await?;
