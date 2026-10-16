@@ -3415,6 +3415,324 @@ async fn handle_flag_user(
     Ok(true)
 }
 
+
+// ---------------------------------------------------------------------------
+// Add / Remove: who is a moderator here, and what is stuck at the top
+// ---------------------------------------------------------------------------
+//
+// Upstream (`app/activitypub/routes.py:1372`, `:1445`) reads one activity type with three
+// targets each: a community's **featured** collection (a sticky post), its **moderators**
+// collection (a moderator), or a **feed**. This port handled none of them — both types fell to
+// the "ignored" arm — which had a consequence two rounds deep: a remote moderator appointed by
+// their own instance could never satisfy the `Lock` permission check written in Round 56, so
+// remote moderation could not work however correct the check was.
+//
+// What this port can express, and what it cannot, named rather than approximated:
+//
+// * **featured** → `post.sticky`, which the port already publishes (`GET /c/{name}/featured`
+//   serves sticky posts, and the outbox orders them first). Portable.
+// * **moderators** → a `community_member` row with `role >= 2`, the same predicate as the
+//   crate's one moderator check. Portable — and it is what makes a remote moderator able to
+//   moderate here.
+// * **a feed** → `feed_item` rows exist, but this port has no federated feed *actor*: a peer
+//   cannot name one of its feeds in an `Add` because there is no local row it could match, and
+//   upstream's feed branch also auto-subscribes and auto-unsubscribes `FeedMember`s, a table
+//   this schema does not have (`feed.rs`'s own note). Not expressed, and not pretended.
+//
+// Permission is upstream's rule (`:1403`): the sender must already be a moderator of that
+// community here, or an instance admin. An unknown target is logged as a failure rather than
+// silently accepted.
+
+/// What an `Add`/`Remove` names: the collection it points at, and the community that owns it.
+struct CollectionTarget {
+    community_id: i64,
+    community_name: String,
+    /// `true` for the community's featured collection, `false` for its moderators.
+    featured: bool,
+}
+
+/// Resolve the community a collection URL belongs to, and which collection it is.
+///
+/// Upstream resolves the community from the activity's context and then compares the target
+/// against `{ap_profile_id}/featured` and `ap_moderators_url` (`routes.py:1403-1414`). The
+/// port does the same comparison and works out the community from the URL the same way, which
+/// covers both a community here (`/c/{name}/…`) and a mirrored one (whose `ap_profile_id` is
+/// the remote's base). Compared case-insensitively: upstream lowercases one side of the
+/// featured comparison and not the moderators one, which is a coin toss, not a rule.
+async fn collection_change_target(
+    pool: &PgPool,
+    target: &str,
+) -> Result<Option<CollectionTarget>, sqlx::Error> {
+    let target = target.trim();
+    // Suffix first: `/featured` or `/moderators` is what decides what the collection IS.
+    let lowered = target.to_lowercase();
+    let featured = if lowered.ends_with("/featured") {
+        true
+    } else if lowered.ends_with("/moderators") {
+        false
+    } else {
+        // A feed, an unknown collection, or something else entirely.
+        return Ok(None);
+    };
+    let owner_url = target[..target.len() - "/featured".len()].trim_end_matches('/');
+
+    // A community here, by the URL this instance publishes for it.
+    let local = base_url();
+    if let Some(rest) = owner_url.strip_prefix(&format!("{local}/c/")) {
+        let name = rest.split('/').next().unwrap_or("");
+        if !name.is_empty() {
+            let found: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, name FROM community WHERE name = $1 AND ap_id IS NULL AND banned = FALSE",
+            )
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+            if let Some((community_id, community_name)) = found {
+                return Ok(Some(CollectionTarget {
+                    community_id,
+                    community_name,
+                    featured,
+                }));
+            }
+        }
+    }
+
+    // A community mirrored here from a peer: the URL it publishes is its `ap_profile_id`.
+    let mirrored: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, name FROM community WHERE LOWER(ap_profile_id) = LOWER($1) AND banned = FALSE",
+    )
+    .bind(owner_url)
+    .fetch_optional(pool)
+    .await?;
+    Ok(mirrored.map(|(community_id, community_name)| CollectionTarget {
+        community_id,
+        community_name,
+        featured,
+    }))
+}
+
+/// The object of an `Add`/`Remove` that names a post, resolved among posts this instance knows.
+///
+/// Upstream resolves the post by `ap_id` (`routes.py:1414`); a post this instance has never
+/// seen cannot be stickied here, and this port does not fetch unknown objects inside an inbox
+/// handler (the rule `mentions` states for actors).
+async fn post_id_from_object(pool: &PgPool, object: &str) -> Result<Option<i64>, sqlx::Error> {
+    let ap_id = object.trim();
+    sqlx::query_scalar("SELECT id FROM post WHERE ap_id = $1 OR id = $2 AND ap_id IS NULL")
+        .bind(ap_id)
+        .bind(local_id_from(ap_id, "/post/"))
+        .fetch_optional(pool)
+        .await
+}
+
+/// The `Add`/`Remove` handler: one decision per target, upstream's permission rule, and a log
+/// line that says which of the three it was.
+async fn handle_collection_change(
+    pool: &PgPool,
+    activity_id: &str,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+    add: bool,
+) -> AppResult<()> {
+    let verb = if add { "Add" } else { "Remove" };
+    // `target` may be a bare URL or an object with an id, as everywhere else here.
+    let target = url_of(activity, "target");
+    let object = url_of(activity, "object");
+
+    let Some(collection) = collection_change_target(pool, &target).await? else {
+        log_activity(pool, activity_id, verb, remote_actor.instance_id, false, Some(activity),
+                     "ignored").await?;
+        return Ok(());
+    };
+
+    // Upstream's permission rule (`routes.py:1403`): a moderator of that community here, or an
+    // instance admin. `is_community_mod` is the crate's ONE moderator check.
+    let allowed = crate::community::is_community_mod(pool, remote_actor.id, collection.community_id)
+        .await?
+        || crate::post::is_admin_or_staff(pool, remote_actor.id).await?;
+    if !allowed {
+        tracing::debug!(
+            community = %collection.community_name,
+            actor = %remote_actor.user_name,
+            "inbound {verb} refused: not a moderator here"
+        );
+        log_activity(pool, activity_id, verb, remote_actor.instance_id, false, Some(activity),
+                     "ignored").await?;
+        return Ok(());
+    }
+
+    if collection.featured {
+        let Some(post_id) = post_id_from_object(pool, &object).await? else {
+            log_activity(pool, activity_id, verb, remote_actor.instance_id, false, Some(activity),
+                         "ignored").await?;
+            return Ok(());
+        };
+        sqlx::query("UPDATE post SET sticky = $1 WHERE id = $2")
+            .bind(add)
+            .bind(post_id)
+            .execute(pool)
+            .await?;
+        // Upstream logs nothing for a sticky (`routes.py:1416-1425`), but the mod log is the
+        // only place a peer's action becomes visible to this instance's moderators, and the
+        // table has a `via_ap` column for exactly this.
+        crate::modlog::add_modlog_entry(
+            pool,
+            if add { "sticky_post" } else { "unstick_post" },
+            Some(post_id),
+            None,
+            Some(collection.community_id),
+            Some(remote_actor.id),
+            None,
+            None,
+            true,
+        )
+        .await?;
+        log_activity(pool, activity_id, verb, remote_actor.instance_id, false, Some(activity),
+                     "processed").await?;
+        return Ok(());
+    }
+
+    // The moderators collection: the object is the actor being (un)made a moderator here.
+    let Some(target_user) = user_id_by_actor_url(pool, &object).await? else {
+        log_activity(pool, activity_id, verb, remote_actor.instance_id, false, Some(activity),
+                     "ignored").await?;
+        return Ok(());
+    };
+
+    if add {
+        sqlx::query(
+            r#"
+            INSERT INTO community_member (user_id, community_id, role, joined)
+            VALUES ($1, $2, 2, NOW())
+            ON CONFLICT (user_id, community_id) DO UPDATE SET role = GREATEST(community_member.role, 2)
+            "#,
+        )
+        .bind(target_user)
+        .bind(collection.community_id)
+        .execute(pool)
+        .await?;
+    } else {
+        // Never the owner: the local route refuses that too (`community.rs::remove_moderator`).
+        sqlx::query(
+            "UPDATE community_member SET role = 1 \
+             WHERE user_id = $1 AND community_id = $2 AND role = 2",
+        )
+        .bind(target_user)
+        .bind(collection.community_id)
+        .execute(pool)
+        .await?;
+    }
+    crate::modlog::add_modlog_entry(
+        pool,
+        if add { "add_mod" } else { "remove_mod" },
+        None,
+        None,
+        Some(collection.community_id),
+        Some(remote_actor.id),
+        Some(target_user),
+        None,
+        true,
+    )
+    .await?;
+    log_activity(pool, activity_id, verb, remote_actor.instance_id, false, Some(activity),
+                 "processed").await?;
+    Ok(())
+}
+
+/// The `ChooseAnswer` handler: mark one reply as the answer to a question.
+///
+/// Upstream `process_question_answer` (`routes.py:2426`): the object is the *reply*, and the
+/// sender must be the question's author, a moderator of the community, or an instance admin.
+/// The replier is told when they are local (`NOTIF_ANSWER = 12`).
+async fn handle_choose_answer(
+    pool: &PgPool,
+    activity_id: &str,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let object = url_of(activity, "object");
+    // The object is the *reply*: by the id a peer publishes, or by the id this instance
+    // publishes for it (a local reply has no `ap_id`).
+    let reply = sqlx::query_as::<_, (i64, i64, i64, Option<i64>, i64)>(
+        "SELECT pr.id, pr.post_id, pr.user_id, p.community_id, p.user_id \
+         FROM post_reply pr JOIN post p ON p.id = pr.post_id \
+         WHERE pr.ap_id = $1 OR pr.id = $2",
+    )
+    .bind(&object)
+    .bind(local_id_from(&object, "/comment/"))
+    .fetch_optional(pool)
+    .await?;
+    let Some((reply_id, post_id, answerer_id, community_id, question_author_id)) = reply else {
+        log_activity(pool, activity_id, "ChooseAnswer", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    };
+    let allowed = remote_actor.id == question_author_id
+        || match community_id {
+            Some(cid) => {
+                crate::community::is_community_mod(pool, remote_actor.id, cid).await?
+            }
+            None => false,
+        }
+        || crate::post::is_admin_or_staff(pool, remote_actor.id).await?;
+    if !allowed {
+        log_activity(pool, activity_id, "ChooseAnswer", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    }
+
+    sqlx::query("UPDATE post_reply SET answer = TRUE WHERE id = $1")
+        .bind(reply_id)
+        .execute(pool)
+        .await?;
+
+    // Nobody to notify if the replier is elsewhere: this instance only writes local rows.
+    let answerer_is_local: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM \"user\" WHERE id = $1 AND ap_id IS NULL)")
+            .bind(answerer_id)
+            .fetch_one(pool)
+            .await?;
+    if answerer_is_local && answerer_id != remote_actor.id {
+        let targets = json!({
+            "gen": "0",
+            "post_id": post_id,
+            "reply_id": reply_id,
+            "requestor_id": remote_actor.id,
+        });
+        sqlx::query(
+            r#"
+            INSERT INTO notification (user_id, author_id, title, url, notif_type, subtype, targets, read)
+            VALUES ($1, $2, 'Answer was chosen', $3, 12, 'answer_chosen', $4, FALSE)
+            "#,
+        )
+        .bind(answerer_id)
+        .bind(remote_actor.id)
+        .bind(format!("{}/post/{}", base_url(), post_id))
+        .bind(&targets)
+        .execute(pool)
+        .await?;
+        sqlx::query("UPDATE \"user\" SET unread_notifications = unread_notifications + 1 WHERE id = $1")
+            .bind(answerer_id)
+            .execute(pool)
+            .await?;
+    }
+
+    log_activity(pool, activity_id, "ChooseAnswer", remote_actor.instance_id, false,
+                 Some(activity), "processed").await?;
+    Ok(())
+}
+
+/// A user this instance knows, by the actor URL they publish.
+async fn user_id_by_actor_url(pool: &PgPool, actor_url: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM \"user\" WHERE (ap_profile_id = $1 OR ap_profile_id = LOWER($1)) \
+         AND deleted = FALSE",
+    )
+    .bind(actor_url.trim())
+    .fetch_optional(pool)
+    .await
+}
+
 /// The post or reply a `Lock`/`Undo(Lock)` names, with what the permission check and the log need.
 struct LockTarget {
     is_post: bool,
@@ -3661,6 +3979,21 @@ fn local_id_from(url: &str, prefix: &str) -> Option<i64> {
     rest.trim_end_matches('/').split('/').next()?.parse::<i64>().ok()
 }
 
+
+/// The URL a field holds, whether it is a bare string or an object with an `id` — the shape
+/// `object` and `target` both take on the wire.
+fn url_of(activity: &Value, key: &str) -> String {
+    let value = activity.get(key).unwrap_or(&Value::Null);
+    let direct = first_string(value).unwrap_or_default();
+    if !direct.is_empty() {
+        return direct;
+    }
+    value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
 
 fn object_ap_id(activity: &Value) -> String {
     let direct =
@@ -4495,6 +4828,20 @@ pub async fn inbox(
         }
         "Lock" => {
             handle_lock(&pool, &payload, &actor).await?;
+        }
+        // Upstream: "Add mods, sticky a post, or add a community to a feed" (`routes.py:1372`)
+        // and its mirror (`:1445`). Two of the three targets are expressible here; see
+        // `collection_change_target`.
+        "Add" => {
+            handle_collection_change(&pool, &ap_id, &payload, &actor, true).await?;
+        }
+        "Remove" => {
+            handle_collection_change(&pool, &ap_id, &payload, &actor, false).await?;
+        }
+        // Upstream's `ChooseAnswer` (`routes.py:2426`): the author of a question, a community
+        // moderator or an instance admin picks one reply as the answer.
+        "ChooseAnswer" => {
+            handle_choose_answer(&pool, &ap_id, &payload, &actor).await?;
         }
         "Announce" => {
             handle_announce(&pool, &payload, &actor).await?;

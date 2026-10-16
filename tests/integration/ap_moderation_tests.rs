@@ -1678,3 +1678,528 @@ async fn test_the_reports_tab_splits_local_from_remote() {
         "the remote tab shows what arrived from a peer: {remote:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Add / Remove: who is a moderator here, and what is stuck at the top
+// ---------------------------------------------------------------------------
+//
+// Upstream reads one activity type with three targets each (`routes.py:1372`, `:1445`): a
+// community's featured collection (a sticky post), its moderators collection (a moderator), or
+// a feed. This port handled none of them — both fell to the "ignored" arm — so a remote
+// moderator appointed by their own instance could never pass the Lock permission check written
+// in Round 56. These tests are as much about that permission as about the two collections.
+
+/// Make a remote actor a moderator of a community here, with SQL: the state a previous `Add`
+/// (or an admin's own repair) would have left.
+async fn make_remote_mod(db: &PgPool, actor_user_id: i64, community_id: i64) {
+    sqlx::query(
+        "INSERT INTO community_member (user_id, community_id, role, joined) VALUES ($1, $2, 2, NOW()) \
+         ON CONFLICT (user_id, community_id) DO UPDATE SET role = 2",
+    )
+    .bind(actor_user_id)
+    .bind(community_id)
+    .execute(db)
+    .await
+    .expect("insert the moderator row");
+}
+
+async fn role_of(db: &PgPool, user_id: i64, community_id: i64) -> Option<i32> {
+    sqlx::query_scalar("SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2")
+        .bind(user_id)
+        .bind(community_id)
+        .fetch_optional(db)
+        .await
+        .expect("read the role")
+        .flatten()
+}
+
+async fn modlog_actions(db: &PgPool, community_id: i64) -> Vec<(String, bool)> {
+    sqlx::query_as("SELECT action, via_ap FROM mod_log WHERE community_id = $1 ORDER BY id")
+        .bind(community_id)
+        .fetch_all(db)
+        .await
+        .expect("read the mod log")
+}
+
+/// The community's own name (there is no `GET /api/communities/{id}`; the name is this
+/// instance's identifier for it, and the collection URLs below are taken from the document the
+/// instance publishes rather than assembled here).
+async fn community_name_of(db: &PgPool, community_id: i64) -> String {
+    sqlx::query_scalar("SELECT name FROM community WHERE id = $1")
+        .bind(community_id)
+        .fetch_one(db)
+        .await
+        .expect("read the community's name")
+}
+
+/// The collection URL **as the community's own document advertises it** — what a peer reads
+/// before sending an `Add`, rather than a URL this test invented. Asserts the field exists.
+async fn advertised_collection(
+    client: &reqwest::Client,
+    name: &str,
+    field: &str,
+) -> String {
+    let doc: Value = client
+        .get(format!("{}/c/{}", base_url(), name))
+        .header("Accept", "application/activity+json")
+        .send()
+        .await
+        .expect("fetch the community document")
+        .json()
+        .await
+        .unwrap_or(Value::Null);
+    doc[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("the community document advertises no `{field}`: {doc}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn test_a_remote_add_appoints_a_moderator_here_and_their_lock_then_works() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "addmodowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let name = community_name_of(&db, community_id).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let base = self_base(&client, &owner).await;
+
+    // The appointing peer must already moderate here (upstream's permission rule); the
+    // appointed peer must not.
+    let appointer = register_remote(&db, "addmodkeeper").await;
+    let appointed = register_remote(&db, "addmodnew").await;
+    make_remote_mod(&db, appointer.user_id, community_id).await;
+    assert_eq!(role_of(&db, appointed.user_id, community_id).await, None);
+
+    let status = deliver(
+        &client,
+        &appointer,
+        json!({
+            "id": format!("{}/activities/add-mod/{}", appointer.url, unique("a")),
+            "type": "Add",
+            "actor": appointer.url,
+            "target": advertised_collection(&client, &name, "moderators").await,
+            "object": appointed.url,
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "Add delivered: {status}");
+
+    assert!(
+        role_of(&db, appointed.user_id, community_id).await.unwrap_or(0) >= 2,
+        "the appointed peer is a moderator here now"
+    );
+    let log = modlog_actions(&db, community_id).await;
+    assert!(
+        log.iter().any(|(action, via_ap)| action == "add_mod" && *via_ap),
+        "the appointment is in the mod log, marked as arriving over ActivityPub: {log:?}"
+    );
+
+    // The payoff, and the reason this round matters: the permission check written in Round 56
+    // can now pass for a moderator appointed from elsewhere.
+    let lock = deliver(
+        &client,
+        &appointed,
+        json!({
+            "id": format!("{}/activities/lock/{}", appointed.url, unique("l")),
+            "type": "Lock",
+            "actor": appointed.url,
+            "object": format!("{base}/post/{post_id}"),
+            "summary": "closing this thread",
+        }),
+    )
+    .await;
+    assert!(lock.is_success(), "Lock delivered: {lock}");
+    let comments_enabled: bool =
+        sqlx::query_scalar("SELECT comments_enabled FROM post WHERE id = $1")
+            .bind(post_id)
+            .fetch_one(&db)
+            .await
+            .expect("read the post");
+    assert!(
+        !comments_enabled,
+        "a peer appointed as a moderator here can lock this community's posts"
+    );
+}
+
+#[tokio::test]
+async fn test_a_stranger_cannot_appoint_a_moderator() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "addstranger").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let name = community_name_of(&db, community_id).await;
+    let base = self_base(&client, &owner).await;
+    let stranger = register_remote(&db, "addstrangerpeer").await;
+    let victim = register_remote(&db, "addstrangertarget").await;
+    assert!(role_of(&db, stranger.user_id, community_id).await.is_none());
+
+    deliver(
+        &client,
+        &stranger,
+        json!({
+            "id": format!("{}/activities/add-mod/{}", stranger.url, unique("a")),
+            "type": "Add",
+            "actor": stranger.url,
+            "target": advertised_collection(&client, &name, "moderators").await,
+            "object": victim.url,
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        role_of(&db, victim.user_id, community_id).await,
+        None,
+        "someone who does not moderate here cannot appoint a moderator"
+    );
+    assert!(
+        !modlog_actions(&db, community_id).await.iter().any(|(a, _)| a == "add_mod"),
+        "and nothing is recorded as if they had"
+    );
+}
+
+#[tokio::test]
+async fn test_a_remote_remove_takes_the_moderator_away_and_their_lock_stops_working() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "remmodowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let name = community_name_of(&db, community_id).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let base = self_base(&client, &owner).await;
+    let appointer = register_remote(&db, "remmodkeeper").await;
+    let moderator = register_remote(&db, "remmodgone").await;
+    make_remote_mod(&db, appointer.user_id, community_id).await;
+    make_remote_mod(&db, moderator.user_id, community_id).await;
+
+    let status = deliver(
+        &client,
+        &appointer,
+        json!({
+            "id": format!("{}/activities/remove-mod/{}", appointer.url, unique("r")),
+            "type": "Remove",
+            "actor": appointer.url,
+            "target": advertised_collection(&client, &name, "moderators").await,
+            "object": moderator.url,
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "Remove delivered: {status}");
+    assert_eq!(
+        role_of(&db, moderator.user_id, community_id).await,
+        Some(1),
+        "the removed peer is an ordinary member, not a moderator"
+    );
+    let log = modlog_actions(&db, community_id).await;
+    assert!(
+        log.iter().any(|(action, via_ap)| action == "remove_mod" && *via_ap),
+        "the removal is in the mod log for the moderators to read: {log:?}"
+    );
+
+    // The community's own owner cannot be removed this way either: the local route refuses it
+    // (`community.rs::remove_moderator`), and one rule about "who is a moderator" is the point.
+    let owner_actor = format!("{base}/u/{owner}");
+    deliver(
+        &client,
+        &appointer,
+        json!({
+            "id": format!("{}/activities/remove-mod/{}", appointer.url, unique("r")),
+            "type": "Remove",
+            "actor": appointer.url,
+            "target": advertised_collection(&client, &name, "moderators").await,
+            "object": owner_actor,
+        }),
+    )
+    .await;
+    let owner_id = user_id_of(&db, &owner).await;
+    assert_eq!(
+        role_of(&db, owner_id, community_id).await,
+        Some(3),
+        "the owner keeps their role however a peer asks"
+    );
+
+    deliver(
+        &client,
+        &moderator,
+        json!({
+            "id": format!("{}/activities/lock/{}", moderator.url, unique("l")),
+            "type": "Lock",
+            "actor": moderator.url,
+            "object": format!("{base}/post/{post_id}"),
+            "summary": "not mine to close",
+        }),
+    )
+    .await;
+    let comments_enabled: bool =
+        sqlx::query_scalar("SELECT comments_enabled FROM post WHERE id = $1")
+            .bind(post_id)
+            .fetch_one(&db)
+            .await
+            .expect("read the post");
+    assert!(
+        comments_enabled,
+        "a peer who is no longer a moderator here cannot lock this community's posts"
+    );
+}
+
+#[tokio::test]
+async fn test_a_remote_add_stickies_a_post_and_the_featured_collection_shows_it() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "stickyowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let name = community_name_of(&db, community_id).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let base = self_base(&client, &owner).await;
+    let peer = register_remote(&db, "stickypeer").await;
+    make_remote_mod(&db, peer.user_id, community_id).await;
+
+    let status = deliver(
+        &client,
+        &peer,
+        json!({
+            "id": format!("{}/activities/add-featured/{}", peer.url, unique("s")),
+            "type": "Add",
+            "actor": peer.url,
+            "target": advertised_collection(&client, &name, "featured").await,
+            "object": format!("{base}/post/{post_id}"),
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "Add delivered: {status}");
+
+    let sticky: bool = sqlx::query_scalar("SELECT sticky FROM post WHERE id = $1")
+        .bind(post_id)
+        .fetch_one(&db)
+        .await
+        .expect("read the post");
+    assert!(sticky, "the peer's sticky is recorded");
+
+    // And a peer reading the collection this instance publishes sees it — the half that makes
+    // the first half mean anything.
+    let doc: Value = client
+        .get(format!("{}/c/{}/featured", base_url(), name))
+        .header("Accept", "application/activity+json")
+        .send()
+        .await
+        .expect("fetch the featured collection")
+        .json()
+        .await
+        .unwrap_or(Value::Null);
+    let listed = doc["orderedItems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .any(|item| {
+            item["id"].as_str() == Some(format!("{base}/post/{post_id}").as_str())
+                || item["id"].as_str() == Some(format!("{}/post/{post_id}", base_url()).as_str())
+        });
+    assert!(listed, "the stickied post is in the featured collection: {doc}");
+
+    // Remove it again: the collection this instance publishes must follow.
+    deliver(
+        &client,
+        &peer,
+        json!({
+            "id": format!("{}/activities/remove-featured/{}", peer.url, unique("s")),
+            "type": "Remove",
+            "actor": peer.url,
+            "target": advertised_collection(&client, &name, "featured").await,
+            "object": format!("{base}/post/{post_id}"),
+        }),
+    )
+    .await;
+    let sticky: bool = sqlx::query_scalar("SELECT sticky FROM post WHERE id = $1")
+        .bind(post_id)
+        .fetch_one(&db)
+        .await
+        .expect("read the post");
+    assert!(!sticky, "and unstickied when the peer removes it");
+    let doc: Value = client
+        .get(format!("{}/c/{}/featured", base_url(), name))
+        .header("Accept", "application/activity+json")
+        .send()
+        .await
+        .expect("fetch the featured collection again")
+        .json()
+        .await
+        .unwrap_or(Value::Null);
+    let listed = doc["orderedItems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .any(|item| item["id"].as_str().map(|s| s.ends_with(&format!("/post/{post_id}"))).unwrap_or(false));
+    assert!(!listed, "the post is gone from the collection: {doc}");
+}
+
+#[tokio::test]
+async fn test_a_stranger_cannot_sticky_a_post() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "strainstickowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let name = community_name_of(&db, community_id).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let base = self_base(&client, &owner).await;
+    let stranger = register_remote(&db, "strainstickpeer").await;
+
+    deliver(
+        &client,
+        &stranger,
+        json!({
+            "id": format!("{}/activities/add-featured/{}", stranger.url, unique("s")),
+            "type": "Add",
+            "actor": stranger.url,
+            "target": advertised_collection(&client, &name, "featured").await,
+            "object": format!("{base}/post/{post_id}"),
+        }),
+    )
+    .await;
+    let sticky: bool = sqlx::query_scalar("SELECT sticky FROM post WHERE id = $1")
+        .bind(post_id)
+        .fetch_one(&db)
+        .await
+        .expect("read the post");
+    assert!(!sticky, "someone who does not moderate here cannot pin a post");
+}
+
+#[tokio::test]
+async fn test_choose_answer_marks_the_reply_and_tells_its_author() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "answerowner").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    // A local user answers; a peer moderator chooses the answer.
+    let (answerer, answerer_token) = register(&client, "answerer").await;
+    let answerer_id = user_id_of(&db, &answerer).await;
+    let reply_id = create_reply(&client, &answerer_token, post_id, None).await;
+    let base = self_base(&client, &owner).await;
+    let peer = register_remote(&db, "answerpeer").await;
+    make_remote_mod(&db, peer.user_id, community_id).await;
+
+    let status = deliver(
+        &client,
+        &peer,
+        json!({
+            "id": format!("{}/activities/choose-answer/{}", peer.url, unique("c")),
+            "type": "ChooseAnswer",
+            "actor": peer.url,
+            "object": format!("{base}/comment/{reply_id}"),
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "ChooseAnswer delivered: {status}");
+
+    let answer: bool = sqlx::query_scalar("SELECT answer FROM post_reply WHERE id = $1")
+        .bind(reply_id)
+        .fetch_one(&db)
+        .await
+        .expect("read the reply");
+    assert!(answer, "the reply is marked as the answer");
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND notif_type = 12",
+    )
+    .bind(answerer_id)
+    .fetch_one(&db)
+    .await
+    .expect("count answer notifications");
+    assert_eq!(told, 1, "the chosen answerer is told (upstream NOTIF_ANSWER = 12)");
+}
+
+#[tokio::test]
+async fn test_choose_answer_by_a_stranger_changes_nothing() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "answernone").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let (answerer, answerer_token) = register(&client, "answernoneer").await;
+    let answerer_id = user_id_of(&db, &answerer).await;
+    let reply_id = create_reply(&client, &answerer_token, post_id, None).await;
+    let base = self_base(&client, &owner).await;
+    let stranger = register_remote(&db, "answernonepeer").await;
+
+    deliver(
+        &client,
+        &stranger,
+        json!({
+            "id": format!("{}/activities/choose-answer/{}", stranger.url, unique("c")),
+            "type": "ChooseAnswer",
+            "actor": stranger.url,
+            "object": format!("{base}/comment/{reply_id}"),
+        }),
+    )
+    .await;
+
+    let answer: bool = sqlx::query_scalar("SELECT answer FROM post_reply WHERE id = $1")
+        .bind(reply_id)
+        .fetch_one(&db)
+        .await
+        .expect("read the reply");
+    assert!(!answer, "neither the question's author nor a moderator: nothing is chosen");
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM notification WHERE user_id = $1 AND notif_type = 12",
+    )
+    .bind(answerer_id)
+    .fetch_one(&db)
+    .await
+    .expect("count answer notifications");
+    assert_eq!(told, 0, "and nobody is told anything was chosen");
+}
+
+/// A collection this instance does not have is ignored — which is also upstream's third target,
+/// a **feed**: this port has no federated feed actor for a peer to name, so an `Add` naming one
+/// must change nothing rather than be read as something else.
+#[tokio::test]
+async fn test_a_collection_this_instance_does_not_have_changes_nothing() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (owner, owner_token) = register(&client, "unknowncoll").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let name = community_name_of(&db, community_id).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+    let base = self_base(&client, &owner).await;
+    let peer = register_remote(&db, "unknowncollpeer").await;
+    make_remote_mod(&db, peer.user_id, community_id).await;
+    let appointed = register_remote(&db, "unknowncolltarget").await;
+
+    for target in [
+        format!("{base}/c/{name}/feed"),
+        format!("{base}/f/the-peers-feed"),
+    ] {
+        deliver(
+            &client,
+            &peer,
+            json!({
+                "id": format!("{}/activities/add/{}", peer.url, unique("u")),
+                "type": "Add",
+                "actor": peer.url,
+                "target": target,
+                "object": appointed.url,
+            }),
+        )
+        .await;
+    }
+
+    assert_eq!(
+        role_of(&db, appointed.user_id, community_id).await,
+        None,
+        "a target that is neither the featured nor the moderators collection appoints nobody"
+    );
+    let sticky: bool = sqlx::query_scalar("SELECT sticky FROM post WHERE id = $1")
+        .bind(post_id)
+        .fetch_one(&db)
+        .await
+        .expect("read the post");
+    assert!(!sticky, "and stickies nothing");
+    assert!(
+        !modlog_actions(&db, community_id)
+            .await
+            .iter()
+            .any(|(a, _)| a == "add_mod"),
+        "and is not recorded as if it had done either"
+    );
+}
