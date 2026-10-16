@@ -671,6 +671,56 @@ pub async fn create(
 // ---------------------------------------------------------------------------
 // 4. PUT /api/communities/:id — Edit community (REQUIRES AUTH, owner or mod)
 // ---------------------------------------------------------------------------
+/// The width of `community.default_hashtag` (`VARCHAR(75)`), shared with the inbound
+/// ActivityPub path so the two write directions cannot drift apart.
+pub const DEFAULT_HASHTAG_MAX: usize = 75;
+
+/// The three length-constrained columns this route writes, checked the way upstream's form
+/// for **this** surface checks them.
+///
+/// The port has two community write routes and upstream has two forms, and the two disagree
+/// in the same way — which is why this route accepts an empty `posting_warning` and
+/// `/settings` refuses one shorter than three characters:
+///
+/// * `community/forms.py:27` (create) and `:88` (edit): `posting_warning` with
+///   `Length(max=512)` alone, and `:119` with `default_hashtag` as
+///   `Optional(), Length(max=75)`.
+/// * `admin/forms.py:183-184`: `posting_warning` and `posting_warning_override` with
+///   `Optional(), Length(min=3, max=512)` / `Length(min=0, max=512)`.
+///
+/// Counted in CHARACTERS, not bytes: the columns are `VARCHAR(n)`, which counts characters,
+/// so a 500-character warning with accents fits the column and must not be refused here.
+///
+/// Reproduced before this existed: a 76-character `default_hashtag` POSTed to this route came
+/// back `HTTP 500 {"error":"Database error"}` — Postgres refusing
+/// `value too long for type character varying(75)` — so a moderator who pasted a long tag got
+/// a server error where upstream's form shows them a message.
+fn check_edit_limits(req: &EditCommunityRequest) -> AppResult<()> {
+    if let Some(tag) = req.default_hashtag.as_deref() {
+        if tag.chars().count() > DEFAULT_HASHTAG_MAX {
+            return Err(AppError::Validation(format!(
+                "default_hashtag must be at most {} characters",
+                DEFAULT_HASHTAG_MAX
+            )));
+        }
+    }
+    if let Some(warning) = req.posting_warning.as_deref() {
+        if warning.chars().count() > 512 {
+            return Err(AppError::Validation(
+                "posting_warning must be at most 512 characters".to_string(),
+            ));
+        }
+    }
+    if let Some(override_text) = req.posting_warning_override.as_deref() {
+        if override_text.chars().count() > 512 {
+            return Err(AppError::Validation(
+                "posting_warning_override must be at most 512 characters".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn edit(
     auth_user: AuthUser,
     State(pool): State<PgPool>,
@@ -678,6 +728,9 @@ pub async fn edit(
     Json(req): Json<EditCommunityRequest>,
 ) -> AppResult<Json<CommunityResponse>> {
     require_mod_or_owner(&pool, auth_user.user_id, id).await?;
+    // After authorisation, not before: a validation message is information about the request
+    // and should not reach a caller who is not allowed to make it.
+    check_edit_limits(&req)?;
 
     // Build dynamic UPDATE using COALESCE to preserve existing values
     let row = sqlx::query_as::<_, CommunityRow>(

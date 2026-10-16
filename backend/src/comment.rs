@@ -71,7 +71,7 @@ pub struct CommentResponse {
     /// Whether *this* viewer moderates the community this reply is in — the same
     /// single check the moderation endpoints use, resolved for the thread being
     /// read. It is what lets the client offer the collapse control exactly where
-    /// `POST /comment/collapsible` would accept it, instead of offering it to
+    /// `POST /api/comments/:id/collapsible/:mode` would accept it, instead of offering it to
     /// every reader and letting the request fail.
     pub can_moderate: bool,
     pub edited_at: Option<DateTime<Utc>>,
@@ -1098,6 +1098,72 @@ pub async fn report_comment(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 11. POST /api/comments/:id/collapsible/:mode — Moderator: exempt a reply from collapse
+// ---------------------------------------------------------------------------
+
+/// The moderator's control over whether a reply may be auto-collapsed. Upstream renders it as
+/// the reply's only two mod-menu options, "Exempt from auto-collapse" and "Allow
+/// auto-collapse" (`app/templates/post/post_reply_options.html:156-169`), offered only when the
+/// reply is `collapsible` to begin with.
+///
+/// The rule is `app/shared/reply.py:514-536`: a moderator of the reply's community may set
+/// `post_reply.collapsible` in either direction. The flag is *local* — nothing in upstream's
+/// `app/activitypub/` mentions `collapsible`, so no peer is told — and it is load-bearing in
+/// this port, because the thread's hide rule reads it (`score > threshold OR collapsible =
+/// false`), which is why every reply payload here has carried the field with nothing that
+/// could write it after the insert.
+///
+/// Two deliberate divergences, named rather than silent. Upstream also permits an instance
+/// admin or a staff member; this port has no instance-role table, so it is moderator-only —
+/// the same narrowing the thread viewer filter already records. And upstream silently does
+/// nothing when the caller is not permitted (its function returns the reply unchanged, so the
+/// web route flashes nothing and the API answers 200), where every moderation endpoint here
+/// answers 403; this follows the port rather than the upstream silence.
+pub async fn set_comment_collapsible(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path((comment_id, mode)): Path<(i64, String)>,
+) -> AppResult<Json<SuccessResponse>> {
+    let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
+
+    // Must be moderator of the community the reply is in — the same check `lock_comment`,
+    // `distinguish_comment` and the thread's own `can_moderate` use.
+    if !is_community_mod_by_post(&pool, auth.user_id, existing.post_id).await? {
+        return Err(AppError::Forbidden(
+            "Only moderators can change whether a comment is collapsible".to_string(),
+        ));
+    }
+
+    let collapsible = match mode.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => {
+            return Err(AppError::Validation(
+                "Mode must be 'on' or 'off'".to_string(),
+            ));
+        }
+    };
+
+    sqlx::query("UPDATE post_reply SET collapsible = $1 WHERE id = $2")
+        .bind(collapsible)
+        .bind(comment_id)
+        .execute(&pool)
+        .await?;
+
+    // Upstream's own two messages (`app/shared/reply.py:528,531`), kept verbatim so the same
+    // action reads the same way on both platforms.
+    Ok(Json(SuccessResponse {
+        success: true,
+        message: if collapsible {
+            "Comment is collapsible.".to_string()
+        } else {
+            "Comment will not be collapsed when loading the post.".to_string()
+        },
+    }))
+}
+
 
 #[cfg(test)]
 mod tests {

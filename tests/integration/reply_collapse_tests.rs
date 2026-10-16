@@ -561,3 +561,132 @@ async fn an_instance_admin_with_no_standing_sees_the_thread_open_on_both_surface
         "and it still collapses for an ordinary reader: {alpha_viewer}"
     );
 }
+
+/// The moderator's override, and the consequence that makes it worth having: exempting a
+/// reply from auto-collapse is what *un-hides* a buried one.
+///
+/// `app/shared/reply.py:514-536` is the rule — a moderator of the reply's community sets
+/// `post_reply.collapsible`, either way — and `post_reply_options.html:156-169` is what it
+/// looks like ("Exempt from auto-collapse" / "Allow auto-collapse"). It is not a cosmetic
+/// flag: the hide filter only ever hides a reply that *can* be collapsed, so a moderator who
+/// exempts a low-scoring reply has pulled it back into every reader's thread. That is the
+/// assertion this test exists for — the flag changing is easy, the reader seeing it is the
+/// feature — and it is why the payload's `collapsible` and `can_moderate` (whose only writer
+/// was missing until this endpoint) are asserted on the same read.
+#[tokio::test]
+async fn a_moderator_can_exempt_a_reply_and_the_readers_thread_shows_it() {
+    let client = reqwest::Client::new();
+    let (_owner, owner_token) = register(&client, "cxowner").await;
+    let (_writer, writer_token) = register(&client, "cxwriter").await;
+    let (_viewer, viewer_token) = register(&client, "cxviewer").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let post_id = create_post(&client, &owner_token, community_id).await;
+
+    let by_writer = reply(&client, &writer_token, post_id, "a buried answer").await;
+
+    // The viewer wants replies scoring at or below 5 hidden; both replies score 0.
+    set_thresholds(&client, &viewer_token, Some(5), None).await;
+
+    let listing = |token: &str| {
+        let client = client.clone();
+        let token = token.to_string();
+        async move { core_comments(&client, post_id, Some(&token)).await }
+    };
+
+    let before = listing(&viewer_token).await;
+    assert!(
+        core_of_opt(&before, by_writer).is_none(),
+        "the premise: a score-0 reply by a stranger is hidden from this viewer: {before}"
+    );
+
+    // A reader with no standing cannot change it, and the answer is a refusal rather than
+    // upstream's silence — the port's other moderation endpoints all speak.
+    let resp = client
+        .post(format!(
+            "{}/api/comments/{}/collapsible/off",
+            base_url(),
+            by_writer
+        ))
+        .header("Authorization", format!("Bearer {}", writer_token))
+        .send()
+        .await
+        .expect("collapse request failed");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "only a moderator of the community may exempt a reply"
+    );
+
+    // An unknown mode is a validation error, not a silent default.
+    let resp = client
+        .post(format!(
+            "{}/api/comments/{}/collapsible/maybe",
+            base_url(),
+            by_writer
+        ))
+        .header("Authorization", format!("Bearer {}", owner_token))
+        .send()
+        .await
+        .expect("collapse request failed");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "the mode is 'on' or 'off'"
+    );
+
+    // The moderator exempts it.
+    let resp = client
+        .post(format!(
+            "{}/api/comments/{}/collapsible/off",
+            base_url(),
+            by_writer
+        ))
+        .header("Authorization", format!("Bearer {}", owner_token))
+        .send()
+        .await
+        .expect("collapse request failed");
+    assert!(
+        resp.status().is_success(),
+        "the community's moderator may exempt a reply (got {})",
+        resp.status()
+    );
+
+    let after = listing(&viewer_token).await;
+    let shown = core_of_opt(&after, by_writer).unwrap_or_else(|| {
+        panic!("exempting a reply from collapse must un-hide it for the reader: {after}")
+    });
+    assert_eq!(
+        shown["collapsible"], false,
+        "the stored fact is what the moderator just set: {shown}"
+    );
+    assert_eq!(
+        shown["can_moderate"], false,
+        "and the flag the client gates its control on is about the *viewer*, not the reply: \
+         a reader with no standing must not be offered the control: {shown}"
+    );
+
+    // The moderator's own read offers the control they just used.
+    let as_mod = listing(&owner_token).await;
+    assert_eq!(
+        core_of(&as_mod, by_writer)["can_moderate"], true,
+        "the community's owner is offered the control on the reply they exempted: {as_mod}"
+    );
+
+    // The control is two-way, and putting it back restores the hiding.
+    let resp = client
+        .post(format!(
+            "{}/api/comments/{}/collapsible/on",
+            base_url(),
+            by_writer
+        ))
+        .header("Authorization", format!("Bearer {}", owner_token))
+        .send()
+        .await
+        .expect("collapse request failed");
+    assert!(resp.status().is_success(), "and it may be put back");
+    let restored = listing(&viewer_token).await;
+    assert!(
+        core_of_opt(&restored, by_writer).is_none(),
+        "allowing collapse again hides the buried reply, exactly as before: {restored}"
+    );
+}

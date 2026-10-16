@@ -142,6 +142,10 @@ async fn main() {
         .route("/{id}/lock/{mode}", axum_post(comment::lock_comment))
         .route("/{id}/distinguish", axum_post(comment::distinguish_comment))
         .route("/{id}/answer/{mode}", axum_post(comment::mark_answer))
+        .route(
+            "/{id}/collapsible/{mode}",
+            axum_post(comment::set_comment_collapsible),
+        )
         .route("/{id}/bookmark", axum_post(comment::toggle_bookmark))
         .route("/{id}/report", axum_post(comment::report_comment))
         .with_state(pool.clone());

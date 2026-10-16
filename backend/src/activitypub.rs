@@ -2048,11 +2048,19 @@ pub async fn upsert_remote_actor(
     // (`app/activitypub/util.py:761`) — the absent case **clears** the stored value
     // rather than preserving it. That is not the usual upsert shape and it is easy to
     // write the other way round, so it is what the test below pins.
-    let default_hashtag = actor_json
+    // Clamped by characters, not rejected, and this is a DELIBERATE DIVERGENCE from
+    // upstream, which stores it unchecked. The column is `VARCHAR(75)`, so a remote actor
+    // whose `defaultHashtag` is longer than that makes the *receiving* instance fail the
+    // whole actor update — a cosmetic field taking a federation handler down. Truncating
+    // keeps the row consistent and never fails for a hashtag; the same limit is enforced on
+    // the local edit route (`community::DEFAULT_HASHTAG_MAX`), so the two directions agree.
+    let default_hashtag: String = actor_json
         .get("defaultHashtag")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
-        .to_string();
+        .chars()
+        .take(crate::community::DEFAULT_HASHTAG_MAX)
+        .collect();
 
     if actor_type == "Group" {
         // remote community
@@ -3675,6 +3683,64 @@ mod tests {
             Some(""),
             "an actor that does not send defaultHashtag CLEARS the stored value — upstream \
              writes '' for the absent case rather than preserving what was there"
+        );
+    }
+
+    /// A remote `defaultHashtag` wider than the column is clamped, and the actor still lands.
+    ///
+    /// Upstream stores this field unchecked (`app/activitypub/util.py:761`) into a
+    /// `VARCHAR(75)`, so an over-long value from a remote instance makes the receiving
+    /// instance fail the whole actor update — a cosmetic field taking down a federation
+    /// handler, on the input path where the sender is not ours to correct. Clamping is a
+    /// deliberate divergence, recorded as such; the other half of the assertion is what makes
+    /// it meaningful: the update must still create the community, so the clamp cannot have
+    /// been achieved by discarding the actor.
+    #[tokio::test]
+    async fn a_remote_default_hashtag_wider_than_the_column_is_clamped_and_the_update_lands() {
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://piefed@localhost/piefed".to_string());
+        let pool = match sqlx::PgPool::connect(&db_url).await {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("SKIP: no database at {}", db_url);
+                return;
+            }
+        };
+
+        let remote = format!("{}/c/remote_{}", "https://remote.example", gibberish(8));
+        let preferred = format!("wide_comm_{}", gibberish(8));
+        let doc = json!({
+            "id": remote,
+            "type": "Group",
+            "preferredUsername": preferred,
+            "inbox": format!("{remote}/inbox"),
+            "outbox": format!("{remote}/outbox"),
+            "endpoints": {"sharedInbox": format!("{remote}/inbox")},
+            "publicKey": {"publicKeyPem": "-----BEGIN PUBLIC KEY-----"},
+            "defaultHashtag": "h".repeat(120),
+        });
+
+        let (kind, id, _) = upsert_remote_actor(&pool, &doc).await.unwrap();
+        assert_eq!(
+            kind, "community",
+            "an over-long hashtag must not stop the actor landing"
+        );
+
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT default_hashtag FROM community WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let stored = stored.unwrap_or_default();
+        assert_eq!(
+            stored.chars().count(),
+            crate::community::DEFAULT_HASHTAG_MAX,
+            "the stored hashtag must be clamped to the column's width, not left to Postgres: {stored:?}"
+        );
+        assert!(
+            stored.chars().all(|c| c == 'h'),
+            "clamping must keep the value's own characters, not substitute something else"
         );
     }
 

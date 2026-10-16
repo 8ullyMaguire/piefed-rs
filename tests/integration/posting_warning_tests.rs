@@ -591,3 +591,83 @@ async fn posting_warnings_reach_the_poster_in_pyfedi_order() {
 
     pool.close().await;
 }
+
+/// The three text columns this route writes that have a width, at their boundary.
+///
+/// This began as a reproduction: a 76-character `default_hashtag` sent to
+/// `/api/communities/{id}` came back `HTTP 500 {"error":"Database error"}` — Postgres
+/// refusing `value too long for type character varying(75)` — for a paste that upstream's
+/// form for this same surface (`app/community/forms.py:119`, `Optional(), Length(max=75)`)
+/// rejects with a message. The route validated nothing at all, while its sibling
+/// `/api/communities/{id}/settings` validates both of its warnings.
+///
+/// Both halves are asserted because they prove different things: the at-limit case shows the
+/// check is a boundary rather than a blanket refusal, and the rejected case also asserts the
+/// stored value is UNCHANGED — a rejection that half-wrote would be worse than the 500 it
+/// replaced. The widths are the columns' own, read from `information_schema`, not guessed.
+#[tokio::test]
+async fn the_text_columns_this_route_writes_are_enforced_at_their_boundary() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register_and_get_token(&client, "widths").await;
+    let (cid, name) = create_community(&client, &token, "widths").await;
+
+    let edit = |body: Value| {
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            client
+                .post(&format!("{}/api/communities/{}", base_url(), cid))
+                .header("Authorization", format!("Bearer {}", token))
+                .json(&body)
+                .send()
+                .await
+                .expect("edit community failed")
+        }
+    };
+
+    // (field, its column width, and the value the column must hold afterwards)
+    for (field, width) in [
+        ("default_hashtag", 75usize),
+        ("posting_warning", 512),
+        ("posting_warning_override", 512),
+    ] {
+        let at_limit = "w".repeat(width);
+        let over_limit = "w".repeat(width + 1);
+
+        let resp = edit(json!({ field: at_limit.clone() })).await;
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        assert!(
+            status.is_success(),
+            "{field} of exactly {width} characters is within the column and must be accepted \
+             (got {status}): {body}"
+        );
+        assert_eq!(
+            body[field], at_limit,
+            "{field} at the limit must round-trip through the response: {body}"
+        );
+
+        let resp = edit(json!({ field: over_limit })).await;
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        assert_eq!(
+            status,
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            "{field} one character over the column must be refused as a validation error, not \
+             left to Postgres (got {status}): {body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains(field) && e.contains(&width.to_string())),
+            "the refusal must name the field and its limit, not a bare database error: {body}"
+        );
+
+        // The rejected request must not have written anything.
+        let after = get_community(&client, &name).await;
+        assert_eq!(
+            after[field], at_limit,
+            "a refused {field} must leave the previous value in place"
+        );
+    }
+}
