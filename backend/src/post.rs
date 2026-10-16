@@ -1245,6 +1245,9 @@ pub async fn edit_post(
             .await?;
     }
 
+    // ── ActivityPub: the community's remote followers hold a copy of this post ──
+    crate::activitypub::enqueue_post_update(&pool, post_id).await?;
+
     let post = fetch_post(&pool, post_id).await?;
     Ok(Json(post))
 }
@@ -1264,6 +1267,10 @@ pub async fn delete_post(
     if existing.user_id != Some(auth.user_id) {
         require_admin(&pool, auth.user_id).await?;
     }
+
+    // ── ActivityPub: tell the community's remote followers it is gone. Before the soft delete,
+    // which is what lets the builder read the row through the same query the Create used. ──
+    crate::activitypub::enqueue_post_delete(&pool, post_id).await?;
 
     let rows = sqlx::query(
         "UPDATE post SET deleted = TRUE, deleted_by = $1 WHERE id = $2 AND deleted = FALSE",

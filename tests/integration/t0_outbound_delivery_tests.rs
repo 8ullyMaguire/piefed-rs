@@ -23,6 +23,12 @@
 //! | `a_row_with_no_signing_key_is_recorded_not_retried` | an unsignable row is dropped with its reason, not retried forever | — |
 //! | `delivered_rows_are_cleaned_after_retention_and_pending_ones_are_not` | retention applies to delivered rows only | — |
 //! | `a_post_reaches_a_remote_follower_signed_as_the_community` | the real pipeline: a post enqueues a delivery to a remote follower and it arrives SIGNED as the community actor, verifiably | that a peer accepts the Announce semantics |
+//! | `an_edited_post_reaches_the_communities_remote_followers` | an edit arrives as an `Update` naming the id the `Create` carried, carrying the edited text, signed as the author | that a peer replaces rather than duplicates on seeing that id |
+//! | `a_deleted_post_reaches_the_communities_remote_followers` | a deletion arrives as a `Delete` naming the published id, signed as the author | that a peer purges a cached copy on receipt |
+//! | `an_edited_reply_reaches_the_authors_remote_followers` | a reply edit reaches the author's remote followers carrying the Note's own id | that a mentioned non-follower is reached by the edit |
+//! | `a_deleted_reply_reaches_the_authors_remote_followers` | a reply deletion reaches the author's remote followers, naming the Note | that a mentioned non-follower is reached — a deleted reply's body is gone from the listing, so its mentions are not recomputed |
+//! | `an_edited_community_reaches_its_remote_followers_signed_as_itself` | a community edit arrives as an `Update` signed as the community, carrying the same Group document `GET /c/{name}` serves | that a peer applies a Group it only partly understands |
+//! | `a_deleted_community_tells_its_remote_followers` | a community deletion arrives as a `Delete` naming the id its followers hold | that a peer removes the mirror rather than tombstoning it |
 //!
 //! Run with:
 //!   PIEFED_TEST_URL=http://localhost:8099 PORT=8099 SEND_QUEUE_TICK_SECONDS=0 \
@@ -1180,4 +1186,401 @@ async fn a_row_aimed_at_this_instance_is_finished_not_posted() {
         "the reason must name the cause: {reason:?}"
     );
     assert_eq!(retries, 0, "nothing was attempted, so no attempt may be counted");
+}
+
+// ---------------------------------------------------------------------------
+// 15. A local change a peer has to hear about
+// ---------------------------------------------------------------------------
+//
+// Until this pass the outbound half carried creations and votes only. A post or a reply that was
+// edited or deleted, and a community edited or deleted, changed nothing anywhere else: every
+// instance mirroring this one kept the old copy — and kept *serving* it, for a deletion, which is
+// the part a reader notices. What these tests assert is the delivered activity, not the queue row:
+// the queue is this instance's bookkeeping, and a row is not a peer.
+//
+// The ids asserted are the ones this instance publishes (`https://localhost/…`, the configured
+// domain), not `PIEFED_TEST_URL` — the same distinction the pipeline test above makes.
+
+/// A local author with a community and a post in it, plus a remote follower of the community whose
+/// inbox is the test's peer.
+struct Stage {
+    community_id: i64,
+    community_actor: String,
+    post_id: i64,
+    author: String,
+    author_actor: String,
+    token: String,
+    follower_id: i64,
+}
+
+async fn stage(client: &reqwest::Client, pool: &PgPool, peer: &Peer, suffix: &str) -> Stage {
+    let (author, token) = register(client, &format!("{suffix}au")).await;
+
+    let community_name = unique(&format!("{suffix}c"));
+    let resp = client
+        .post(&format!("{}/api/communities", base_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "name": &community_name,
+            "title": "outbound changes",
+            "description": "a local change a peer has to hear about"
+        }))
+        .send()
+        .await
+        .expect("create community failed");
+    assert!(
+        resp.status().is_success(),
+        "create community failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+    let community_id = resp.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+
+    let follower = unique(&format!("{suffix}rf"));
+    let follower_url = format!("https://{}/u/{follower}", peer.domain);
+    let follower_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO "user" (user_name, ap_public_url, ap_inbox_url, ap_id)
+        VALUES ($1, $2, $3, $4)
+        RETURNING id
+        "#,
+    )
+    .bind(&follower)
+    .bind(&follower_url)
+    .bind(&peer.inbox)
+    .bind(&follower_url)
+    .fetch_one(pool)
+    .await
+    .expect("insert the remote follower");
+    sqlx::query(
+        "INSERT INTO community_member (user_id, community_id, role, joined) VALUES ($1, $2, 1, NOW())",
+    )
+    .bind(follower_id)
+    .bind(community_id)
+    .execute(pool)
+    .await
+    .expect("make the remote user a member");
+
+    let resp = client
+        .post(&format!("{}/api/posts", base_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "title": unique(&format!("{suffix}p")),
+            "body": "before the change",
+            "community_id": community_id
+        }))
+        .send()
+        .await
+        .expect("create post failed");
+    assert!(
+        resp.status().is_success(),
+        "create post failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+    let post_id = resp.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+
+    Stage {
+        community_id,
+        community_actor: format!("https://localhost/c/{community_name}"),
+        post_id,
+        author: author.clone(),
+        author_actor: format!("https://localhost/u/{author}"),
+        token,
+        follower_id,
+    }
+}
+
+/// What the route queued for one inbox, as (signer, activity type). Read before any drain, so a
+/// test can tell "the route never enqueued" from "the drain never delivered".
+async fn queued_for(pool: &PgPool, inbox: &str) -> Vec<(Option<String>, Option<String>)> {
+    sqlx::query_as(
+        "SELECT actor_url, payload->'body'->>'type' FROM send_queue \
+         WHERE payload->>'url' = $1 AND sent = FALSE",
+    )
+    .bind(inbox)
+    .fetch_all(pool)
+    .await
+    .expect("read the queue")
+}
+
+/// The first request the peer received whose activity is of this type, after one drain, with its
+/// index so the signature can be verified the way a peer verifies it.
+async fn delivered(peer: &Peer, kind: &str) -> (usize, Value) {
+    drain().await;
+    match (0..peer.count()).find(|i| peer.body(*i)["type"] == kind) {
+        Some(i) => (i, peer.body(i)),
+        None => panic!(
+            "no {kind} delivered; the peer received {} request(s)",
+            peer.count()
+        ),
+    }
+}
+
+/// The remote follower becomes a follower of the author as well, so the reply paths — which fan out
+/// to the author's followers, not the community's — have somebody to reach.
+async fn follow_the_author(pool: &PgPool, s: &Stage) {
+    let author_id: i64 = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE user_name = $1"#)
+        .bind(&s.author)
+        .fetch_one(pool)
+        .await
+        .expect("find the author");
+    sqlx::query("INSERT INTO user_follower (user_id, follower_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(author_id)
+        .bind(s.follower_id)
+        .execute(pool)
+        .await
+        .expect("make the remote user a follower of the author");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edited_post_reaches_the_communities_remote_followers() {
+    let pool = pool().await;
+    let peer = Peer::start(42).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_upd").await;
+
+    // The stage's own Create is in the queue: drain it so the assertions below are about the edit,
+    // and so "one edit, one delivery" is a statement about the edit rather than about the total.
+    drain().await;
+
+    let resp = client
+        .post(&format!("{}/api/posts/{}", base_url(), s.post_id))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .json(&json!({"title": "edited after delivery", "body": "after the change"}))
+        .send()
+        .await
+        .expect("edit failed");
+    assert!(
+        resp.status().is_success(),
+        "edit failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    let queued = queued_for(&pool, &peer.inbox).await;
+    assert_eq!(queued.len(), 1, "one edit, one delivery: {queued:?}");
+    assert_eq!(queued[0].1.as_deref(), Some("Update"));
+    assert_eq!(
+        queued[0].0.as_deref(),
+        Some(s.author_actor.as_str()),
+        "an edited post is the author's activity — the community announced the original"
+    );
+
+    let (i, update) = delivered(&peer, "Update").await;
+    assert_eq!(update["object"]["type"], "Page");
+    assert_eq!(
+        update["object"]["id"],
+        format!("https://localhost/post/{}", s.post_id),
+        "the Update must name the id the Create carried, or a peer keeps the old copy and gains a \
+         second one"
+    );
+    assert!(
+        update["object"].to_string().contains("after the change"),
+        "the delivered document carries the edited text: {update}"
+    );
+    let key_id = verify_signature(&peer.request(i), &client)
+        .await
+        .expect("the Update must be signed so a peer can verify it");
+    assert_eq!(
+        key_id,
+        format!("{}#main-key", s.author_actor),
+        "and signed as the post's author"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_post_reaches_the_communities_remote_followers() {
+    let pool = pool().await;
+    let peer = Peer::start(43).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_del").await;
+
+    // Drain the stage's own Create, so "one deletion, one delivery" is a statement about the
+    // deletion rather than about the total left in the queue.
+    drain().await;
+
+    let resp = client
+        .delete(&format!("{}/api/posts/{}", base_url(), s.post_id))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .send()
+        .await
+        .expect("delete failed");
+    assert!(
+        resp.status().is_success(),
+        "delete failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    let queued = queued_for(&pool, &peer.inbox).await;
+    assert_eq!(queued.len(), 1, "one deletion, one delivery: {queued:?}");
+    assert_eq!(queued[0].1.as_deref(), Some("Delete"));
+
+    let (i, delete) = delivered(&peer, "Delete").await;
+    assert_eq!(
+        delete["object"],
+        format!("https://localhost/post/{}", s.post_id),
+        "the Delete names the id the peer holds, not an internal one"
+    );
+    assert_eq!(
+        delete["actor"], s.author_actor,
+        "the author removes their own post"
+    );
+    verify_signature(&peer.request(i), &client)
+        .await
+        .expect("the Delete must be signed too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edited_reply_reaches_the_authors_remote_followers() {
+    let pool = pool().await;
+    let peer = Peer::start(44).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_rep").await;
+    follow_the_author(&pool, &s).await;
+
+    let resp = client
+        .post(&format!("{}/api/comments", base_url()))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .json(&json!({"post_id": s.post_id, "body": "a reply before the edit"}))
+        .send()
+        .await
+        .expect("comment failed");
+    assert!(resp.status().is_success(), "comment failed: {}", resp.status());
+    let reply_id = resp.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+
+    // The create went out too; drain it away so the assertions below are about the edit alone.
+    drain().await;
+
+    let resp = client
+        .post(&format!("{}/api/comments/{}", base_url(), reply_id))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .json(&json!({"body": "a reply after the edit"}))
+        .send()
+        .await
+        .expect("edit failed");
+    assert!(
+        resp.status().is_success(),
+        "edit failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    let (i, update) = delivered(&peer, "Update").await;
+    assert_eq!(
+        update["object"]["id"],
+        format!("https://localhost/comment/{reply_id}"),
+        "the Note keeps the id its Create carried"
+    );
+    assert!(
+        update["object"].to_string().contains("after the edit"),
+        "the delivered Note carries the edited text: {update}"
+    );
+    let key_id = verify_signature(&peer.request(i), &client)
+        .await
+        .expect("the Update must be signed");
+    assert_eq!(key_id, format!("{}#main-key", s.author_actor));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_reply_reaches_the_authors_remote_followers() {
+    let pool = pool().await;
+    let peer = Peer::start(45).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_repdel").await;
+    follow_the_author(&pool, &s).await;
+
+    let resp = client
+        .post(&format!("{}/api/comments", base_url()))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .json(&json!({"post_id": s.post_id, "body": "a reply to remove"}))
+        .send()
+        .await
+        .expect("comment failed");
+    assert!(resp.status().is_success(), "comment failed: {}", resp.status());
+    let reply_id = resp.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+    drain().await;
+
+    let resp = client
+        .delete(&format!("{}/api/comments/{}", base_url(), reply_id))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .send()
+        .await
+        .expect("delete failed");
+    assert!(resp.status().is_success(), "delete failed: {}", resp.status());
+
+    let (_, delete) = delivered(&peer, "Delete").await;
+    assert_eq!(
+        delete["object"],
+        format!("https://localhost/comment/{reply_id}"),
+        "the Note's own id, so a peer removes the reply it holds"
+    );
+    assert_eq!(delete["actor"], s.author_actor);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edited_community_reaches_its_remote_followers_signed_as_itself() {
+    let pool = pool().await;
+    let peer = Peer::start(46).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_cedit").await;
+
+    let resp = client
+        .post(&format!("{}/api/communities/{}", base_url(), s.community_id))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .json(&json!({"title": "renamed after the mirror"}))
+        .send()
+        .await
+        .expect("community edit failed");
+    assert!(
+        resp.status().is_success(),
+        "community edit failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    let (i, update) = delivered(&peer, "Update").await;
+    assert_eq!(update["object"]["type"], "Group");
+    assert_eq!(
+        update["object"]["id"], s.community_actor,
+        "the Group document keeps the id its followers hold it under"
+    );
+    assert_eq!(update["object"]["name"], "renamed after the mirror");
+    let key_id = verify_signature(&peer.request(i), &client)
+        .await
+        .expect("an edited community must be signed");
+    assert_eq!(
+        key_id,
+        format!("{}#main-key", s.community_actor),
+        "and signed as the community itself — the actor a peer follows"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_community_tells_its_remote_followers() {
+    let pool = pool().await;
+    let peer = Peer::start(47).await;
+    let client = reqwest::Client::new();
+    let s = stage(&client, &pool, &peer, "t0out_cdel").await;
+
+    let resp = client
+        .delete(&format!("{}/api/communities/{}", base_url(), s.community_id))
+        .header("Authorization", format!("Bearer {}", s.token))
+        .send()
+        .await
+        .expect("community delete failed");
+    assert!(
+        resp.status().is_success(),
+        "community delete failed ({}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    let (_, delete) = delivered(&peer, "Delete").await;
+    assert_eq!(
+        delete["object"], s.community_actor,
+        "the Delete names the community by the id its followers hold"
+    );
+    assert_eq!(delete["actor"], s.community_actor);
 }

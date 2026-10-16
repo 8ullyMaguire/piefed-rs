@@ -933,18 +933,30 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
     let mentions = resolve_reply_mentions(pool, &reply, author_id).await?;
 
     let activity = reply_to_activity(&reply, &mentions);
-    // Deliver to the author's remote followers
-    enqueue_to_user_followers(pool, author_id, &activity).await?;
+    enqueue_reply_recipients(pool, author_id, &activity, &mentions).await
+}
 
-    // …and a copy to each *remote* mentioned recipient, whose inbox the followers
-    // delivery does not necessarily reach (`notes.py:224-227`: "send copy of the
-    // Create to anyone else Mentioned in reply, but not on an instance that's
-    // already sent to"). Upstream skips instances it has already addressed by
-    // domain; this dedupes by inbox within the call, so a mentioned user who also
-    // follows the author may receive the activity twice. A receiver treats the
-    // repeat as the same object, not as a second comment.
+/// Who holds a reply: the author's remote followers, and a copy to each *remote* mentioned
+/// recipient, whose inbox the followers delivery does not necessarily reach
+/// (`notes.py:224-227`: "send copy of the Create to anyone else Mentioned in reply, but not on
+/// an instance that's already sent to"). Upstream skips instances it has already addressed by
+/// domain; this dedupes by inbox within the call, so a mentioned user who also follows the
+/// author may receive the activity twice. A receiver treats the repeat as the same object, not
+/// as a second comment.
+///
+/// One definition for the create, the edit and the delete: all three must reach exactly the
+/// people who hold the original, or an edited reply is stale on one instance and deleted on
+/// another.
+async fn enqueue_reply_recipients(
+    pool: &PgPool,
+    author_id: i64,
+    activity: &Value,
+    mentions: &[MentionRecipient],
+) -> AppResult<()> {
+    enqueue_to_user_followers(pool, author_id, activity).await?;
+
     let mut delivered: Vec<&str> = Vec::new();
-    for recipient in &mentions {
+    for recipient in mentions {
         if recipient.is_local {
             continue; // a local recipient is notified in-process, never POSTed to
         }
@@ -955,9 +967,179 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
             continue;
         }
         delivered.push(inbox);
-        enqueue_to_inbox(pool, inbox, &activity).await?;
+        enqueue_to_inbox(pool, inbox, activity).await?;
     }
     Ok(())
+}
+
+fn new_activity_id(kind: &str) -> String {
+    format!("{}/activities/{}/{}", base_url(), kind, gibberish(15))
+}
+
+/// `Update` for an edited post. The object is the Page document the original was announced with,
+/// so the object id is unchanged and a peer replaces its copy. The actor is the post's author —
+/// the `Update` is theirs — while the recipients are the community's remote followers, exactly
+/// the set the `Create` reached.
+pub async fn enqueue_post_update(pool: &PgPool, post_id: i64) -> AppResult<()> {
+    let Some(post) = post_row_by_id(pool, post_id).await? else {
+        return Ok(());
+    };
+    let base = base_url();
+    let author_ap_url = post
+        .author_ap_profile_id
+        .clone()
+        .or_else(|| post.author_ap_public_url.clone())
+        .unwrap_or_default();
+    let community_ap_url = post
+        .community_ap_profile_id
+        .clone()
+        .unwrap_or_else(|| format!("{}/c/{}", base, post.community_name));
+
+    let polls = polls_for_posts(pool, &[post.id]).await?;
+    let page = post_to_page(&post, &author_ap_url, &community_ap_url, polls.get(&post.id));
+    let activity = json!({
+        "@context": activitystreams_context(),
+        "id": new_activity_id("update"),
+        "type": "Update",
+        "actor": author_ap_url,
+        "to": [PUBLIC_COLLECTION],
+        "cc": [community_ap_url],
+        "object": page
+    });
+    enqueue_to_community_followers(pool, post.community_id, &activity).await
+}
+
+/// `Delete` for a removed post: the object is the id the peer holds.
+///
+/// Called while the row is still live — `delete_post` soft-deletes after it — because this reads
+/// the post through the same row query the `Create` used. The author's and the community's
+/// published URLs come from that query's joins and are not columns of `post`: a hand-written
+/// SELECT of them is a column that does not exist, and the route answers 500 "Database error".
+pub async fn enqueue_post_delete(pool: &PgPool, post_id: i64) -> AppResult<()> {
+    let Some(post) = post_row_by_id(pool, post_id).await? else {
+        return Ok(());
+    };
+    let base = base_url();
+    let author_ap_url = post
+        .author_ap_profile_id
+        .clone()
+        .or_else(|| post.author_ap_public_url.clone())
+        .unwrap_or_default();
+    let community_ap_url = post
+        .community_ap_profile_id
+        .clone()
+        .unwrap_or_else(|| format!("{}/c/{}", base, post.community_name));
+    let activity = json!({
+        "@context": activitystreams_context(),
+        "id": new_activity_id("delete"),
+        "type": "Delete",
+        "actor": author_ap_url,
+        "to": [PUBLIC_COLLECTION],
+        "cc": [community_ap_url],
+        "object": document_id(post.ap_id.as_deref(), post.id, "post", &base)
+    });
+    enqueue_to_community_followers(pool, post.community_id, &activity).await
+}
+
+/// `Update` for an edited reply, to the same recipients the `Create` reached.
+pub async fn enqueue_comment_update(pool: &PgPool, author_id: i64, reply_id: i64) -> AppResult<()> {
+    let Some(reply) = reply_row_by_id(pool, reply_id).await? else {
+        return Ok(());
+    };
+    let mentions = resolve_reply_mentions(pool, &reply, author_id).await?;
+    let note = reply_to_note(&reply, &mentions);
+    let activity = json!({
+        "@context": activitystreams_context(),
+        "id": new_activity_id("update"),
+        "type": "Update",
+        "actor": reply.author_ap_public_url.clone().unwrap_or_default(),
+        "to": [PUBLIC_COLLECTION],
+        "cc": [reply.community_ap_profile_id.clone().unwrap_or_default()],
+        "object": note
+    });
+    enqueue_reply_recipients(pool, author_id, &activity, &mentions).await
+}
+
+/// `Delete` for a removed reply: the Note's own id goes to the same recipients the `Create`
+/// reached, mentions included — recomputed from the body while it is still there, because
+/// `delete_comment` soft-deletes after this runs. Same reason as `enqueue_post_delete` for reading
+/// through `reply_row_by_id` rather than a hand-written SELECT.
+pub async fn enqueue_comment_delete(pool: &PgPool, author_id: i64, reply_id: i64) -> AppResult<()> {
+    let Some(reply) = reply_row_by_id(pool, reply_id).await? else {
+        return Ok(());
+    };
+    let mentions = resolve_reply_mentions(pool, &reply, author_id).await?;
+    let base = base_url();
+    let activity = json!({
+        "@context": activitystreams_context(),
+        "id": new_activity_id("delete"),
+        "type": "Delete",
+        "actor": reply.author_ap_public_url.clone().unwrap_or_default(),
+        "to": [PUBLIC_COLLECTION],
+        "cc": [reply.community_ap_profile_id.clone().unwrap_or_default()],
+        "object": document_id(reply.ap_id.as_deref(), reply.id, "comment", &base)
+    });
+    enqueue_reply_recipients(pool, author_id, &activity, &mentions).await
+}
+
+/// The local community with this id, or none: a community mirrored from a peer is not ours to
+/// announce changes for, and an edit of one is applied by its own instance.
+pub async fn local_community_by_id(
+    pool: &PgPool,
+    community_id: i64,
+) -> AppResult<Option<CommunityActorRow>> {
+    sqlx::query_as::<_, CommunityActorRow>("SELECT * FROM community WHERE id = $1 AND ap_id IS NULL")
+        .bind(community_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(Into::into)
+}
+
+/// `Update` for an edited community — signed as the community itself, because that is the actor a
+/// peer follows, and carrying the same Group document `GET /c/{name}` serves.
+pub async fn enqueue_community_update(pool: &PgPool, community_id: i64) -> AppResult<()> {
+    let Some(community) = local_community_by_id(pool, community_id).await? else {
+        return Ok(());
+    };
+    let base = base_url();
+    let actor = community
+        .ap_public_url
+        .clone()
+        .unwrap_or_else(|| format!("{}/c/{}", base, community.name));
+    let group = community_actor_document(pool, &community).await?;
+    let activity = json!({
+        "@context": activitystreams_context(),
+        "id": new_activity_id("update"),
+        "type": "Update",
+        "actor": actor,
+        "to": [PUBLIC_COLLECTION],
+        "object": group
+    });
+    enqueue_to_community_followers(pool, community_id, &activity).await
+}
+
+/// `Delete` for a removed community: the object is the id its followers hold it under. No liveness
+/// filter for the reason `enqueue_post_delete` gives — the deletion is why it is being sent.
+pub async fn enqueue_community_delete(pool: &PgPool, community_id: i64) -> AppResult<()> {
+    let row: Option<(Option<String>, String)> =
+        sqlx::query_as("SELECT ap_public_url, name FROM community WHERE id = $1")
+            .bind(community_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((ap_public_url, name)) = row else {
+        return Ok(());
+    };
+    let base = base_url();
+    let object = ap_public_url.unwrap_or_else(|| format!("{}/c/{}", base, name));
+    let activity = json!({
+        "@context": activitystreams_context(),
+        "id": new_activity_id("delete"),
+        "type": "Delete",
+        "actor": object,
+        "to": [PUBLIC_COLLECTION],
+        "object": object
+    });
+    enqueue_to_community_followers(pool, community_id, &activity).await
 }
 
 /// Enqueue a Like or Undo-Like activity for a post vote.
@@ -1363,52 +1545,14 @@ pub async fn actor(
 // 2. GET /c/:name — Community actor endpoint
 // ---------------------------------------------------------------------------
 
-pub async fn community_actor(
-    State(pool): State<PgPool>,
-    Path(name): Path<String>,
-) -> AppResult<impl IntoResponse> {
-    let community = sqlx::query_as::<_, CommunityActorRow>(
-        r#"
-        SELECT
-            id,
-            name,
-            title,
-            description,
-            description_html,
-            public_key,
-            ap_preferred_username,
-            ap_public_url,
-            ap_inbox_url,
-            ap_outbox_url,
-            ap_followers_url,
-            ap_moderators_url,
-            nsfw,
-            nsfl,
-            ai_generated,
-            local_only,
-            private,
-            restricted_to_mods,
-            new_mods_wanted,
-            question_answer,
-            default_post_type,
-            default_hashtag,
-            created_at,
-            last_active,
-            ap_id,
-            banned
-        FROM community
-        WHERE name = $1 AND ap_id IS NULL
-        "#,
-    )
-    .bind(&name)
-    .fetch_optional(&pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("Community '{}' not found", name)))?;
-
-    if community.local_only.unwrap_or(false) || community.private.unwrap_or(false) {
-        return Err(AppError::Forbidden("Community is not federated".into()));
-    }
-
+/// The community's actor document — what a peer holds a copy of.
+///
+/// Shared by `GET /c/{name}` and by the `Update` an edited community sends, so the document a
+/// peer already has and the document it is told to replace it with are the same rendering.
+pub async fn community_actor_document(
+    pool: &PgPool,
+    community: &CommunityActorRow,
+) -> AppResult<Value> {
     let base = base_url();
     let ap_username = community
         .ap_preferred_username
@@ -1416,18 +1560,23 @@ pub async fn community_actor(
         .unwrap_or(&community.name);
     let actor_id = community
         .ap_public_url
+        .clone()
         .unwrap_or_else(|| format!("{}/c/{}", base, community.name));
     let inbox_url = community
         .ap_inbox_url
+        .clone()
         .unwrap_or_else(|| format!("{}/c/{}/inbox", base, community.name));
     let outbox_url = community
         .ap_outbox_url
+        .clone()
         .unwrap_or_else(|| format!("{}/c/{}/outbox", base, community.name));
     let followers_url = community
         .ap_followers_url
+        .clone()
         .unwrap_or_else(|| format!("{}/c/{}/followers", base, community.name));
     let moderators_url = community
         .ap_moderators_url
+        .clone()
         .unwrap_or_else(|| format!("{}/c/{}/moderators", base, community.name));
     let featured_url = format!("{}/c/{}/featured", base, community.name);
     let key_id = format!("{}#main-key", actor_id);
@@ -1436,7 +1585,7 @@ pub async fn community_actor(
         Some(pk) if !pk.is_empty() => pk.clone(),
         _ => {
             let (_priv, pubk) =
-                ensure_actor_keys(&pool, &actor_id, "community", community.id).await?;
+                ensure_actor_keys(pool, &actor_id, "community", community.id).await?;
             pubk
         }
     };
@@ -1489,12 +1638,64 @@ pub async fn community_actor(
         }
     }
 
+    Ok(group)
+}
+
+pub async fn community_actor(
+    State(pool): State<PgPool>,
+    Path(name): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let community = sqlx::query_as::<_, CommunityActorRow>(
+        r#"
+        SELECT
+            id,
+            name,
+            title,
+            description,
+            description_html,
+            public_key,
+            ap_preferred_username,
+            ap_public_url,
+            ap_inbox_url,
+            ap_outbox_url,
+            ap_followers_url,
+            ap_moderators_url,
+            nsfw,
+            nsfl,
+            ai_generated,
+            local_only,
+            private,
+            restricted_to_mods,
+            new_mods_wanted,
+            question_answer,
+            default_post_type,
+            default_hashtag,
+            created_at,
+            last_active,
+            ap_id,
+            banned
+        FROM community
+        WHERE name = $1 AND ap_id IS NULL
+        "#,
+    )
+    .bind(&name)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Community '{}' not found", name)))?;
+
+    if community.local_only.unwrap_or(false) || community.private.unwrap_or(false) {
+        return Err(AppError::Forbidden("Community is not federated".into()));
+    }
+
+    let group = community_actor_document(&pool, &community).await?;
+
     Ok((
         StatusCode::OK,
         [("content-type", "application/activity+json; charset=utf-8")],
         Json(group),
     ))
 }
+
 
 // ---------------------------------------------------------------------------
 // 3. GET /u/:username/outbox — user outbox (pyfedi returns an empty

@@ -796,6 +796,9 @@ pub async fn edit(
     .await?
     .ok_or_else(|| AppError::NotFound("Community not found".into()))?;
 
+    // ── ActivityPub: an edited community must reach the followers that mirror it ──
+    crate::activitypub::enqueue_community_update(&pool, id).await?;
+
     let resp = build_community_response(&pool, &row, Some(&auth_user)).await?;
     Ok(Json(resp))
 }
@@ -822,6 +825,11 @@ pub async fn delete_community(
     .bind(id)
     .fetch_one(&pool)
     .await?;
+
+    // ── ActivityPub: tell the community's remote followers it is gone. Before the local delete,
+    // not after: the hard-delete branch below removes the row, and the builder reads the
+    // community's published id from it. ──
+    crate::activitypub::enqueue_community_delete(&pool, id).await?;
 
     if post_count > 0 {
         // Soft delete: mark as banned/deleted, keep data for archival

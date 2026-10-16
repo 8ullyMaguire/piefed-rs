@@ -741,6 +741,9 @@ pub async fn edit_comment(
     .await?
     .ok_or_else(|| AppError::NotFound("Comment not found".to_string()))?;
 
+    // ── ActivityPub: the reply's edit reaches whoever holds a copy of it ──
+    crate::activitypub::enqueue_comment_update(&pool, auth.user_id, comment_id).await?;
+
     let view = crate::post::ThreadView::for_post(&pool, Some(auth.user_id), row.post_id).await?;
     let response = row_to_response(&row, &auth.username, Some(&view));
 
@@ -778,6 +781,10 @@ pub async fn delete_comment(
             "You can only delete your own comments or must be a moderator".to_string(),
         ));
     }
+
+    // ── ActivityPub: tell whoever holds the reply that it is gone. Before the soft delete, which
+    // lets the builder recompute the Note's recipients from the body. ──
+    crate::activitypub::enqueue_comment_delete(&pool, auth.user_id, comment_id).await?;
 
     // Soft delete
     sqlx::query(
