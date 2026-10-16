@@ -639,6 +639,22 @@ async fn replies_enabled(db: &PgPool, comment_id: i64) -> bool {
         .expect("read replies_enabled")
 }
 
+/// The inbox's own log for one activity, by its exact id.
+///
+/// `handle_undo` writes exactly one row per activity. A nested handler logging its own outcome
+/// produced two rows for the same id — `ignored` and then `processed` — which this reads for.
+/// The id must be unique per run: the log outlives a run, and a fixed id made this count every
+/// earlier run's rows as well.
+async fn activity_log_rows(db: &PgPool, ap_id: &str) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT activity_type, status FROM activity_pub_log WHERE ap_id = $1 ORDER BY id",
+    )
+    .bind(ap_id)
+    .fetch_all(db)
+    .await
+    .expect("read the activity log")
+}
+
 async fn modlog_rows(db: &PgPool, comment_id: i64) -> Vec<(String, bool, Option<i64>)> {
     sqlx::query_as(
         "SELECT action, via_ap, user_id FROM mod_log WHERE post_reply_id = $1 ORDER BY id",
@@ -905,6 +921,7 @@ async fn test_a_remote_undo_lock_reopens_the_whole_branch_and_is_logged() {
     let child = create_reply(&client, &token, post_id, Some(parent)).await;
     let base = self_base(&client, &username).await;
     let remote = register_remote(&db, "remoteunlocker").await;
+    let undos = unique("undo-lock");
     grant_mod(&db, remote.user_id, community_id).await;
 
     // Close it first, through the wire, so the reopen is of something a peer really locked.
@@ -913,7 +930,7 @@ async fn test_a_remote_undo_lock_reopens_the_whole_branch_and_is_logged() {
         &remote,
         json!({
             "@context": "https://www.w3.org/ns/activitystreams",
-            "id": format!("{}/activities/lock/unlock-1", remote.url),
+            "id": format!("{}/activities/{undos}-lock", remote.url),
             "type": "Lock",
             "actor": remote.url,
             "object": comment_url(&base, parent),
@@ -929,11 +946,11 @@ async fn test_a_remote_undo_lock_reopens_the_whole_branch_and_is_logged() {
         &remote,
         json!({
             "@context": "https://www.w3.org/ns/activitystreams",
-            "id": format!("{}/activities/undo-lock/unlock-1", remote.url),
+            "id": format!("{}/activities/{undos}", remote.url),
             "type": "Undo",
             "actor": remote.url,
             "object": {
-                "id": format!("{}/activities/lock/unlock-1", remote.url),
+                "id": format!("{}/activities/{undos}-lock", remote.url),
                 "type": "Lock",
                 "actor": remote.url,
                 "object": comment_url(&base, parent),
@@ -961,6 +978,14 @@ async fn test_a_remote_undo_lock_reopens_the_whole_branch_and_is_logged() {
         .unwrap_or_else(|| panic!("no unlock_post_reply entry in the mod log: {rows:?}"));
     assert!(entry.1, "an inbound unlock must be marked `via_ap`");
     assert_eq!(entry.2, Some(remote.user_id), "the log names who did it");
+
+    // One row for the activity, carrying the status the branch produced.
+    let logged = activity_log_rows(&db, &format!("{}/activities/{undos}", remote.url)).await;
+    assert_eq!(
+        logged,
+        vec![("Undo".to_string(), "processed".to_string())],
+        "an accepted unlock must leave exactly one `processed` row"
+    );
 }
 
 #[tokio::test]
@@ -1040,6 +1065,7 @@ async fn test_a_stranger_cannot_unlock() {
     let moderator = register_remote(&db, "remoteunlocker3").await;
     grant_mod(&db, moderator.user_id, community_id).await;
     let stranger = register_remote(&db, "remotestranger").await;
+    let refused = unique("undo-refused");
 
     deliver(
         &client,
@@ -1060,11 +1086,11 @@ async fn test_a_stranger_cannot_unlock() {
         &stranger,
         json!({
             "@context": "https://www.w3.org/ns/activitystreams",
-            "id": format!("{}/activities/undo-lock/unlock-3", stranger.url),
+            "id": format!("{}/activities/{refused}", stranger.url),
             "type": "Undo",
             "actor": stranger.url,
             "object": {
-                "id": format!("{}/activities/lock/unlock-3", moderator.url),
+                "id": format!("{}/activities/{refused}-lock", moderator.url),
                 "type": "Lock",
                 "actor": moderator.url,
                 "object": comment_url(&base, parent)
@@ -1082,6 +1108,12 @@ async fn test_a_stranger_cannot_unlock() {
     assert!(
         !rows.iter().any(|(action, _, _)| action == "unlock_post_reply"),
         "a refused unlock was recorded as if it had happened: {rows:?}"
+    );
+    let logged = activity_log_rows(&db, &format!("{}/activities/{refused}", stranger.url)).await;
+    assert_eq!(
+        logged,
+        vec![("Undo".to_string(), "ignored".to_string())],
+        "a refused unlock must leave exactly one `ignored` row, not one of each"
     );
 }
 

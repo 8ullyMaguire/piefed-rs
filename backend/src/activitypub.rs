@@ -2777,6 +2777,12 @@ async fn handle_undo(
         .unwrap_or("")
         .to_string();
 
+    // Whether the branch that ran refused. A nested handler must not write its own log row:
+    // `handle_undo` writes one per activity, and a second row for the same id saying
+    // "processed" beside the first saying "ignored" is worse than either. `false` here means
+    // "no branch claimed the activity", which has always been logged as processed.
+    let mut refused = false;
+
     if inner_type == "Follow" {
         let target_ap_id = inner
             .and_then(|o| o.get("object"))
@@ -2812,7 +2818,8 @@ async fn handle_undo(
             }
         }
     } else if inner_type == "Lock" {
-        handle_undo_lock(pool, activity, inner.unwrap_or(&Value::Null), remote_actor).await?;
+        refused = !handle_undo_lock(pool, activity, inner.unwrap_or(&Value::Null), remote_actor)
+            .await?;
     } else if matches!(inner_type, "Like" | "Dislike" | "EmojiReact") {
         // The vote row is only half of a vote: `score`, `up_votes`, `down_votes` and (for a
         // post) the ranking are derived from the rows, and every one of them is read by the
@@ -2843,7 +2850,7 @@ async fn handle_undo(
         remote_actor.instance_id,
         false,
         Some(activity),
-        "processed",
+        if refused { "ignored" } else { "processed" },
     )
     .await?;
     Ok(())
@@ -3329,24 +3336,15 @@ async fn handle_lock(
 ///
 /// An unpermitted unlock is ignored and logged, exactly as an unpermitted Lock is — the sender is
 /// a stranger and the activity is theirs.
-async fn handle_undo_lock(
-    pool: &PgPool,
-    undo: &Value,
-    inner: &Value,
-    remote_actor: &RemoteActorRow,
-) -> AppResult<()> {
-    let activity_id = undo
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+async fn handle_undo_lock(pool: &PgPool, undo: &Value, inner: &Value, remote_actor: &RemoteActorRow) -> AppResult<bool> {
     let ap_id = object_ap_id(inner);
     let reason = activity_reason(undo, Some(inner));
 
     let Some(target) = resolve_lock_target(pool, &ap_id).await? else {
-        log_activity(pool, &activity_id, "Undo", remote_actor.instance_id, false,
-                     Some(undo), "ignored").await?;
-        return Ok(());
+        // Upstream logs this as a failure ('Unlock: post not found'), so it is a refusal, not a
+        // no-op: the sender believes there is something to reopen.
+        tracing::debug!(ap_id = %ap_id, "inbound Undo(Lock) ignored: no such target here");
+        return Ok(false);
     };
 
     let permitted = crate::community::is_community_mod(pool, remote_actor.id, target.community_id)
@@ -3354,16 +3352,11 @@ async fn handle_undo_lock(
         .unwrap_or(false);
     if !permitted {
         tracing::debug!(ap_id = %ap_id, "inbound Undo(Lock) ignored: sender is not a moderator here");
-        log_activity(pool, &activity_id, "Undo", remote_actor.instance_id, false,
-                     Some(undo), "ignored").await?;
-        return Ok(());
+        return Ok(false);
     }
 
     set_lock_state(pool, &target, false, remote_actor.id, reason.as_deref()).await?;
-
-    log_activity(pool, &activity_id, "Undo", remote_actor.instance_id, false,
-                 Some(undo), "processed").await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn remove_like(pool: &PgPool, user_id: i64, ap_id: &str) -> AppResult<Option<(bool, i64)>> {
