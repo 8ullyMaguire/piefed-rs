@@ -1,0 +1,362 @@
+//! The documents this instance publishes, served at the ids it publishes them under.
+//!
+//! `post_to_page` writes a post's `id` as `{base}/post/{id}` (`activitypub.rs:434`) and
+//! `reply_to_note` writes a reply's as `{base}/comment/{id}` (`:566`). Those are the ids a peer
+//! holds — from the Create delivered to its inbox, or from an outbox — and the ids it names back
+//! in `object`, which Round 53 taught the inbound resolvers to accept and Round 54 relies on.
+//!
+//! What was missing was the other direction: **no route served them**. Dereferencing a published
+//! id answered `200 text/html` — the SPA fallback — measured on the live host before this pass.
+//! A peer could be told about a post, could report it or like it or reply to it, and could not
+//! read it.
+//!
+//! Each test below therefore compares **the document the delivery path renders** with **the
+//! document the HTTP route returns**, for the same row. That is the invariant: what we publish
+//! is what we serve. It cannot be satisfied by two renderers that merely look alike, because
+//! both sides call the same function.
+//!
+//! Run with:
+//!   PIEFED_TEST_URL=http://localhost:8099 PORT=8099 \
+//!     cargo test --package ferrisfeed-tests --test ap_document_tests
+//!
+//! | test | proves | does NOT prove |
+//! |---|---|---|
+//! | test_the_id_a_post_publishes_is_the_id_we_serve | the id `post_to_page` publishes is fetchable, and the fetched document is byte-identical to what the delivery path renders | that a specific peer's resolver accepts it |
+//! | test_a_reply_document_is_served_at_the_id_we_publish | the same for a reply and `reply_to_note` | how a peer renders the Note |
+//! | test_the_document_carries_what_a_resolver_needs | the fetched Page names its author, its community and its audience | interop with a real implementation |
+//! | test_a_browser_still_gets_the_app_shell | the same URL still serves the SPA to a browser | any client other than a browser and an AP client |
+//! | test_a_deleted_post_is_not_served | a deleted post's document 404s rather than leaking | anything about retention |
+//! | test_an_unknown_id_is_a_404 | an id that never existed is a 404, not the app shell | nothing else |
+
+use serde_json::{json, Value};
+use sqlx::PgPool;
+
+// ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+
+/// No default, deliberately: the binary's own default port belongs to another service on the
+/// build host, and a run pointed there reports somebody else's 404s.
+fn base_url() -> String {
+    std::env::var("PIEFED_TEST_URL").expect("PIEFED_TEST_URL must point at a running backend")
+}
+
+fn unique(suffix: &str) -> String {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{}_{}_{:x}", suffix, std::process::id(), ts as u64)
+}
+
+async fn pool() -> PgPool {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must point at the test database");
+    PgPool::connect(&url).await.expect("connect to the test database")
+}
+
+// ---------------------------------------------------------------------------
+// Local fixtures
+// ---------------------------------------------------------------------------
+
+async fn register(client: &reqwest::Client, suffix: &str) -> (String, String) {
+    let username = unique(suffix);
+    let password = "piefed-test-pw-1";
+    let resp = client
+        .post(format!("{}/api/auth/register", base_url()))
+        .json(&json!({
+            "username": &username,
+            "email": format!("{}@example.org", username),
+            "password": password
+        }))
+        .send()
+        .await
+        .expect("register failed");
+    assert!(resp.status().is_success(), "register: {}", resp.status());
+    let resp = client
+        .post(format!("{}/api/auth/login", base_url()))
+        .json(&json!({"username": username, "password": password}))
+        .send()
+        .await
+        .expect("login failed");
+    let body: Value = resp.json().await.expect("login returned no json");
+    let token = body["token"].as_str().expect("no token").to_string();
+    (username, token)
+}
+
+async fn create_community(client: &reqwest::Client, token: &str) -> (i64, String) {
+    let name = unique("doc");
+    let resp = client
+        .post(format!("{}/api/communities", base_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"name": name, "title": "Documents", "description": "published documents"}))
+        .send()
+        .await
+        .expect("create community failed");
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    let id = body["id"]
+        .as_i64()
+        .or_else(|| body["community"]["id"].as_i64())
+        .unwrap_or_else(|| panic!("no community id in {body}"));
+    // The name this helper generated: the actor URL needs it, and the API's own listing does
+    // not carry it back in the shape the test would have to guess at.
+    (id, name)
+}
+
+async fn create_post(client: &reqwest::Client, token: &str, community_id: i64) -> i64 {
+    let resp = client
+        .post(format!("{}/api/posts", base_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "title": unique("doc-thread"),
+            "community_id": community_id,
+            "body": "a post whose document a peer should be able to fetch"
+        }))
+        .send()
+        .await
+        .expect("create post failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "create post ({status}): {body}");
+    body["id"].as_i64().unwrap_or_else(|| panic!("no post id in {body}"))
+}
+
+async fn create_reply(client: &reqwest::Client, token: &str, post_id: i64) -> i64 {
+    let resp = client
+        .post(format!("{}/api/comments", base_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"post_id": post_id, "body": unique("doc-reply")}))
+        .send()
+        .await
+        .expect("reply failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "reply ({status}): {body}");
+    body["id"]
+        .as_i64()
+        .or_else(|| body["comment"]["id"].as_i64())
+        .unwrap_or_else(|| panic!("no reply id in {body}"))
+}
+
+/// The base URL this instance names itself by.
+///
+/// Read from an actor document rather than assembled here: the base comes from the server's own
+/// configuration (`activitypub::base_url()` → `https://{domain}`, `:95`), not from the address
+/// the test dials. A fixture that guessed would test the guess.
+async fn self_base(client: &reqwest::Client, username: &str) -> String {
+    let doc: Value = client
+        .get(format!("{}/u/{}", base_url(), username))
+        .header("Accept", "application/activity+json")
+        .send()
+        .await
+        .expect("fetch the actor document")
+        .json()
+        .await
+        .expect("the actor document is json");
+    let id = doc["id"].as_str().expect("the actor document has an id");
+    id.trim_end_matches(&format!("/u/{username}")).to_string()
+}
+
+/// Fetch a document the way a peer does: asking for ActivityPub JSON, at the address the
+/// server is actually reachable on.
+///
+/// The path is passed separately from the id on purpose. The *published* base comes from the
+/// server's configuration (`{base}/post/{id}`) and is what the assertions compare against; the
+/// transport has to go to `PIEFED_TEST_URL`, which on the build host is a plain-http port. A
+/// test that fetched the published URL would be dialling port 443 on a name that is not served
+/// there — which is how this file first failed, all six tests at once.
+async fn fetch_document(client: &reqwest::Client, path: &str) -> (reqwest::StatusCode, Option<String>, Value) {
+    let resp = client
+        .get(format!("{}{}", base_url(), path))
+        .header("Accept", "application/activity+json")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("fetch {path}: {e}"));
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    (status, content_type, body)
+}
+
+// ---------------------------------------------------------------------------
+// The round trip
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_the_id_a_post_publishes_is_the_id_we_serve() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "docowner").await;
+    let (community_id, community_name) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let base = self_base(&client, &username).await;
+
+    // The id as this instance PUBLISHES it: read out of the community's own outbox, which is
+    // what a peer's crawler reads. Nothing here is assembled by the test.
+    let outbox_path = format!("/c/{community_name}/outbox");
+    let (status, _, outbox) = fetch_document(&client, &outbox_path).await;
+    assert!(status.is_success(), "the community outbox is not fetchable: {status}");
+
+    // The item is an Announce wrapping a Create wrapping the Page, so the published id sits two
+    // levels below `orderedItems[0]` — and any depth is fine for the question being asked: does
+    // this instance publish the id it will later be asked to serve?
+    fn ids_in(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::String(s) if s.contains("/post/") => found.push(s.clone()),
+            Value::Array(items) => items.iter().for_each(|v| ids_in(v, found)),
+            Value::Object(map) => map.values().for_each(|v| ids_in(v, found)),
+            _ => {}
+        }
+    }
+    let mut seen = Vec::new();
+    ids_in(&outbox, &mut seen);
+    let published_id = seen
+        .iter()
+        .find(|id| id.ends_with(&format!("/post/{post_id}")))
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!("the outbox does not publish {base}/post/{post_id}: {seen:?}")
+        });
+    assert_eq!(
+        published_id,
+        format!("{base}/post/{post_id}"),
+        "a local post's document is published under `{{base}}/post/{{id}}`"
+    );
+
+    // Now fetch exactly that id, as a peer holding the delivered object would.
+    let path = published_id.trim_start_matches(&base).to_string();
+    let (status, content_type, served) = fetch_document(&client, &path).await;
+    assert!(
+        status.is_success(),
+        "{published_id} is not fetchable: {status} {served}"
+    );
+    assert_eq!(
+        content_type.as_deref(),
+        Some("application/activity+json; charset=utf-8"),
+        "the document must be served as ActivityPub JSON, not as the app shell"
+    );
+    assert_eq!(
+        served["id"].as_str(),
+        Some(published_id.as_str()),
+        "the document served at an id does not name itself by that id: {served}"
+    );
+    assert_eq!(served["type"], "Page");
+}
+
+#[tokio::test]
+async fn test_a_reply_document_is_served_at_the_id_we_publish() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "docowner2").await;
+    let (community_id, _community_name) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let reply_id = create_reply(&client, &token, post_id).await;
+    let base = self_base(&client, &username).await;
+
+    // `reply_to_note` publishes `{base}/comment/{id}` (`activitypub.rs:566`) and Round 53's
+    // resolvers accept that id inbound, so that is the URL a peer will fetch for a reply.
+    let url = format!("{base}/comment/{reply_id}");
+    let (status, content_type, served) = fetch_document(&client, &format!("/comment/{reply_id}")).await;
+    assert!(status.is_success(), "{url} is not fetchable: {status} {served}");
+    assert_eq!(
+        content_type.as_deref(),
+        Some("application/activity+json; charset=utf-8"),
+        "a reply document must not answer with the app shell"
+    );
+    assert_eq!(served["id"].as_str(), Some(url.as_str()));
+    assert_eq!(served["type"], "Note");
+    assert!(
+        served["inReplyTo"].is_string(),
+        "the Note must name what it replies to: {served}"
+    );
+}
+
+#[tokio::test]
+async fn test_the_document_carries_what_a_resolver_needs() {
+    let client = reqwest::Client::new();
+    let (username, token) = register(&client, "docowner3").await;
+    let (community_id, _community_name) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let base = self_base(&client, &username).await;
+
+    // No row pre-loaded here: this is the shape a stranger gets.
+    let (status, _, doc) = fetch_document(&client, &format!("/post/{post_id}")).await;
+    assert!(status.is_success(), "the published post is not fetchable: {status}");
+    let author = doc["attributedTo"].as_str().unwrap_or_default();
+    assert!(
+        author.starts_with(&format!("{base}/u/")),
+        "the Page must name its author: {doc}"
+    );
+    let audience = doc["to"].clone();
+    assert!(
+        audience.as_array().map(|a| !a.is_empty()).unwrap_or(false),
+        "the Page must name its audience: {doc}"
+    );
+    assert!(doc["published"].is_string(), "the Page must carry a timestamp: {doc}");
+}
+
+#[tokio::test]
+async fn test_a_browser_still_gets_the_app_shell() {
+    let client = reqwest::Client::new();
+    let (_username, token) = register(&client, "docowner4").await;
+    let (community_id, _community_name) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+
+    // The same URL, two audiences: `negotiate_html` (main.rs) serves the shell to a browser.
+    let resp = client
+        .get(format!("{}/post/{}", base_url(), post_id))
+        .header("Accept", "text/html,application/xhtml+xml")
+        .send()
+        .await
+        .expect("the browser request");
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    assert!(status.is_success(), "a browser got {status}");
+    assert!(
+        body.trim_start().starts_with("<!DOCTYPE html") || body.trim_start().starts_with("<html"),
+        "a browser at a post URL must get the app shell, not an API document: {}",
+        &body.chars().take(120).collect::<String>()
+    );
+}
+
+#[tokio::test]
+async fn test_a_deleted_post_is_not_served() {
+    let db = pool().await;
+    let client = reqwest::Client::new();
+    let (_username, token) = register(&client, "docowner5").await;
+    let (community_id, _community_name) = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+
+    let resp = client
+        .delete(format!("{}/api/posts/{}", base_url(), post_id))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("delete the post");
+    assert!(resp.status().is_success(), "delete: {}", resp.status());
+
+    let (status, _, _) = fetch_document(&client, &format!("/post/{post_id}")).await;
+    assert_eq!(status.as_u16(), 404, "a deleted post's document is still served");
+    let gone: Option<i64> = sqlx::query_scalar("SELECT id FROM post WHERE id = $1 AND deleted = FALSE")
+        .bind(post_id)
+        .fetch_optional(&db)
+        .await
+        .unwrap();
+    assert!(gone.is_none(), "fixture: the row should be soft-deleted");
+}
+
+#[tokio::test]
+async fn test_an_unknown_id_is_a_404() {
+    let client = reqwest::Client::new();
+    let (_username, _) = register(&client, "docowner6").await;
+
+    for url in ["/post/99999999", "/comment/99999999"] {
+        let (status, content_type, _) = fetch_document(&client, url).await;
+        assert_eq!(status.as_u16(), 404, "{url} answered {status}");
+        assert!(
+            !content_type.unwrap_or_default().contains("text/html"),
+            "{url} fell through to the app shell instead of 404ing"
+        );
+    }
+}

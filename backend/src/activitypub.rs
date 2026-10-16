@@ -191,6 +191,11 @@ pub struct OutboxPostRow {
     pub ap_id: Option<String>,
     pub ap_create_id: Option<String>,
     pub ap_announce_id: Option<String>,
+    /// The post's author, by local id. Selected where a caller needs it (the document
+    /// route, for `post_to_page`'s last-resort author URL); `#[sqlx(default)]` so the
+    /// queries that predate it keep decoding.
+    #[sqlx(default)]
+    pub user_id: Option<i64>,
     /// The post's hashtags, by name. `#[sqlx(default)]` so the three queries that
     /// load this row can opt in: the ones that do select the array, and any other
     /// caller gets an empty list instead of a decode error.
@@ -226,6 +231,10 @@ pub struct OutboxReplyRow {
     pub ap_id: Option<String>,
     pub ap_create_id: Option<String>,
     pub ap_announce_id: Option<String>,
+    /// The reply's author, by local id: the first argument of `mentions::resolve`
+    /// (`app/shared/tasks/notes.py:89`). `#[sqlx(default)]` for the same reason.
+    #[sqlx(default)]
+    pub author_id: Option<i64>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -606,8 +615,8 @@ pub fn reply_to_activity(reply: &OutboxReplyRow, mentions: &[MentionRecipient]) 
 
 /// Enqueue a Create/Announce activity for a newly-created post. The activity
 /// is delivered to all remote followers of the post's community.
-pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) -> AppResult<()> {
-    let post = sqlx::query_as::<_, OutboxPostRow>(
+pub async fn post_row_by_id(pool: &PgPool, post_id: i64) -> AppResult<Option<OutboxPostRow>> {
+    Ok(sqlx::query_as::<_, OutboxPostRow>(
         r#"
         SELECT
             p.id, p.title, p.body, p.body_html, p.url, p.slug,
@@ -617,6 +626,7 @@ pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) ->
             c.ap_profile_id AS community_ap_profile_id,
             u.ap_public_url AS author_ap_public_url,
             u.ap_profile_id AS author_ap_profile_id,
+            p.user_id,
             p.ap_id, p.ap_create_id, p.ap_announce_id,
             COALESCE((SELECT array_agg(t.name ORDER BY t.name)
                       FROM post_tag pt JOIN tag t ON t.id = pt.tag_id
@@ -629,20 +639,47 @@ pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) ->
     )
     .bind(post_id)
     .fetch_optional(pool)
-    .await?;
-    let Some(post) = post else {
-        return Ok(());
-    };
+    .await?)
+}
 
+/// The Page this instance publishes for a post, with the author and community URLs resolved.
+///
+/// One definition, for the delivery path, the outbox and `GET /post/{id}`: the document a peer
+/// receives must be byte-identical to the document it can fetch, and the only way to keep that
+/// true is for both to render the same row through the same function.
+pub fn post_page_for(post: &OutboxPostRow, fallback_author_id: i64) -> Value {
     let base = base_url();
+    // The author's canonical actor URL, then the id form: `{base}/u/{id}` is a last resort
+    // that a live post cannot reach (a local author always has `ap_profile_id`).
     let author_ap_url = post
-        .author_ap_public_url
+        .author_ap_profile_id
         .clone()
-        .unwrap_or_else(|| format!("{}/u/{}", base, author_id));
+        .or_else(|| post.author_ap_public_url.clone())
+        .unwrap_or_else(|| format!("{}/u/{}", base, post.user_id.unwrap_or(fallback_author_id)));
     let community_ap_url = post
         .community_ap_profile_id
         .clone()
         .unwrap_or_else(|| format!("{}/c/{}", base, post.community_name));
+    post_to_page(post, &author_ap_url, &community_ap_url)
+}
+
+/// Enqueue a Create/Announce activity for a newly-created post. The activity
+/// is delivered to all remote followers of the post's community.
+pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) -> AppResult<()> {
+    let Some(post) = post_row_by_id(pool, post_id).await? else {
+        return Ok(());
+    };
+
+    let base = base_url();
+    let community_ap_url = post
+        .community_ap_profile_id
+        .clone()
+        .unwrap_or_else(|| format!("{}/c/{}", base, post.community_name));
+    let author_ap_url = post
+        .author_ap_profile_id
+        .clone()
+        .or_else(|| post.author_ap_public_url.clone())
+        .unwrap_or_else(|| format!("{}/u/{}", base, author_id));
 
     // Deliver to the community's remote followers (posting into a community
     // announces to the community's followers, matching pyfedi).
@@ -653,8 +690,8 @@ pub async fn enqueue_post_create(pool: &PgPool, author_id: i64, post_id: i64) ->
 
 /// Enqueue a Create activity for a newly-created comment to the author's
 /// followers.
-pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64) -> AppResult<()> {
-    let reply = sqlx::query_as::<_, OutboxReplyRow>(
+pub async fn reply_row_by_id(pool: &PgPool, reply_id: i64) -> AppResult<Option<OutboxReplyRow>> {
+    Ok(sqlx::query_as::<_, OutboxReplyRow>(
         r#"
         SELECT
             pr.id, pr.post_id, pr.body, pr.body_html, pr.parent_id,
@@ -668,7 +705,8 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
             u.ap_followers_url AS author_ap_followers_url,
             c.name AS community_name,
             pr.created_at, pr.edited_at, pr.distinguished, pr.replies_enabled,
-            pr.ap_id, pr.ap_create_id, pr.ap_announce_id
+            pr.ap_id, pr.ap_create_id, pr.ap_announce_id,
+            pr.user_id AS author_id
         FROM post_reply pr
         JOIN post p ON p.id = pr.post_id
         JOIN community c ON c.id = pr.community_id
@@ -680,22 +718,37 @@ pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64
     )
     .bind(reply_id)
     .fetch_optional(pool)
-    .await?;
-    let Some(reply) = reply else {
+    .await?)
+}
+
+/// The recipients of a reply, resolved once: the parent's author plus every handle the body
+/// names. pyfedi's `send_reply` resolves them before it renders anything
+/// (`app/shared/tasks/notes.py:89-117`) and then uses the list twice — one `Mention` per
+/// recipient and every recipient in `cc` — so the Note's renderer takes it as an argument.
+pub async fn resolve_reply_mentions(
+    pool: &PgPool,
+    reply: &OutboxReplyRow,
+    fallback_author_id: i64,
+) -> AppResult<Vec<MentionRecipient>> {
+    crate::mentions::resolve(
+        pool,
+        reply.body.as_deref().unwrap_or(""),
+        reply.author_id.unwrap_or(fallback_author_id),
+        reply.parent_author_id,
+    )
+    .await
+}
+
+/// Enqueue a Create activity for a newly-created comment to the author's
+/// followers.
+pub async fn enqueue_comment_create(pool: &PgPool, author_id: i64, reply_id: i64) -> AppResult<()> {
+    let Some(reply) = reply_row_by_id(pool, reply_id).await? else {
         return Ok(());
     };
 
-    // pyfedi's `send_reply` resolves the recipients before it renders anything:
-    // the parent's author, plus every handle the body names
-    // (`app/shared/tasks/notes.py:89-117`). The same list becomes the Note's
-    // `Mention` tags, its `cc` entries, and the extra inboxes below.
-    let mentions = crate::mentions::resolve(
-        pool,
-        reply.body.as_deref().unwrap_or(""),
-        author_id,
-        reply.parent_author_id,
-    )
-    .await?;
+    // Fills the Note's `Mention` tags and its `cc`, and — below — the extra inboxes the
+    // followers delivery does not necessarily reach.
+    let mentions = resolve_reply_mentions(pool, &reply, author_id).await?;
 
     let activity = reply_to_activity(&reply, &mentions);
     // Deliver to the author's remote followers
@@ -1265,6 +1318,62 @@ pub async fn community_actor(
 // 3. GET /u/:username/outbox — user outbox (pyfedi returns an empty
 //    OrderedCollection for users; communities render their posts)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 3b. GET /post/:id and GET /comment/:id — the documents this instance publishes
+// ---------------------------------------------------------------------------
+
+/// The Note this instance publishes for a reply, with its recipients resolved.
+///
+/// `reply_to_note` is pure and takes the mention list as an argument because resolving it
+/// needs the database (`:515-520`); this is the one place a caller gets both.
+pub async fn reply_note_for(
+    pool: &PgPool,
+    reply: &OutboxReplyRow,
+    fallback_author_id: i64,
+) -> AppResult<Value> {
+    let mentions = resolve_reply_mentions(pool, reply, fallback_author_id).await?;
+    Ok(reply_to_note(reply, &mentions))
+}
+
+/// The object a peer finds when it dereferences the id this instance published for a post.
+///
+/// `post_to_page` writes that id itself — `{base}/post/{id}` (`:434`) — so a peer holding one
+/// of our posts, from the outbox or from the Create delivered to its inbox, will fetch exactly
+/// this URL. Until this route existed the SPA fallback answered there with `text/html`: the id
+/// resolved *inbound* (`handle_like` and `handle_flag` accept it) while the document was not
+/// fetchable at all. A browser still gets the app shell — `negotiate_html` in `main.rs` serves
+/// it for this path when the request accepts `text/html`.
+pub async fn post_document(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> AppResult<impl IntoResponse> {
+    let Some(post) = post_row_by_id(&pool, id).await? else {
+        return Err(AppError::NotFound(format!("Post {} not found", id)));
+    };
+    Ok((
+        StatusCode::OK,
+        [("content-type", "application/activity+json; charset=utf-8")],
+        Json(post_page_for(&post, post.user_id.unwrap_or_default())),
+    ))
+}
+
+/// The object a peer finds at `{base}/comment/{id}`, the id `reply_to_note` publishes (`:566`)
+/// and the inbound resolvers accept.
+pub async fn comment_document(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> AppResult<impl IntoResponse> {
+    let Some(reply) = reply_row_by_id(&pool, id).await? else {
+        return Err(AppError::NotFound(format!("Comment {} not found", id)));
+    };
+    let note = reply_note_for(&pool, &reply, reply.author_id.unwrap_or_default()).await?;
+    Ok((
+        StatusCode::OK,
+        [("content-type", "application/activity+json; charset=utf-8")],
+        Json(note),
+    ))
+}
 
 pub async fn user_outbox(
     State(pool): State<PgPool>,
@@ -4008,6 +4117,11 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/c/{name}/followers", get(community_followers))
         .route("/c/{name}/featured", get(community_featured))
         .route("/c/{name}/moderators", get(community_moderators))
+        // The ids this instance publishes as objects: `post_to_page` writes
+        // `{base}/post/{id}` as a post's own `id` and `reply_to_note` writes
+        // `{base}/comment/{id}` for a reply. A peer dereferences what it was given.
+        .route("/post/{id}", get(post_document))
+        .route("/comment/{id}", get(comment_document))
         .route("/admin/drain-send-queue", get(send_queue::drain_route))
         .route("/admin/send-queue", get(send_queue::queue_status_route))
 }
