@@ -830,21 +830,49 @@ pub async fn lock_comment(
         ));
     }
 
+    // Two vocabularies for one action: this route has always taken `on`/`off` while its
+    // sibling, `POST /api/posts/:id/lock/:mode`, takes `lock`/`unlock`. Both are accepted
+    // now, so a caller cannot be right on one door and wrong on the other.
     let enable = match mode.as_str() {
-        "on" => true,
-        "off" => false,
+        // `enable` is "replies are enabled", so the sibling route's word for *closing*
+        // (`lock`) maps to false and its word for opening (`unlock`) to true. Getting this
+        // backwards still returns 200 — which is why the test asserts the row, not the code.
+        "on" | "unlock" => true,
+        "off" | "lock" => false,
         _ => {
             return Err(AppError::Validation(
-                "Mode must be 'on' or 'off'".to_string(),
+                "Mode must be 'on', 'off', 'lock' or 'unlock'".to_string(),
             ));
         }
     };
 
-    sqlx::query("UPDATE post_reply SET replies_enabled = $1 WHERE id = $2")
-        .bind(enable)
-        .bind(comment_id)
-        .execute(&pool)
-        .await?;
+    // The whole branch, not just this comment — the rule is shared with the inbox, so a
+    // lock applied here and one applied by a remote moderator mean the same thing.
+    let affected = crate::post::lock_reply_subtree(&pool, comment_id, enable).await?;
+    if affected == 0 {
+        return Err(AppError::NotFound(format!(
+            "Comment {} not found",
+            comment_id
+        )));
+    }
+
+    crate::modlog::add_modlog_entry(
+        &pool,
+        if enable {
+            "unlock_post_reply"
+        } else {
+            "lock_post_reply"
+        },
+        None,
+        Some(comment_id),
+        Some(existing.community_id),
+        Some(auth.user_id),
+        Some(existing.user_id),
+        None,
+        false,
+    )
+    .await
+    .map_err(AppError::Database)?;
 
     Ok(Json(SuccessResponse {
         success: true,

@@ -280,6 +280,32 @@ fn slugify(title: &str) -> String {
 
 // ---------------------------------------------------------------------------
 // Helpers: permission checks
+
+/// Lock or unlock a reply **and everything under it**.
+///
+/// Upstream's cast of the same action (`app/activitypub/routes.py:1363`):
+///     update post_reply set replies_enabled = :replies_enabled where path @> ARRAY[:parent_id]
+/// This port's own endpoint updated only the reply it was aimed at, so a locked branch stayed
+/// open one level down: the children of a locked comment kept accepting replies. Both doors
+/// call this now, so "locked" means one thing whether a moderator clicked it or a peer's
+/// activity arrived.
+///
+/// `id = $1 OR path @> ARRAY[$1]` deliberately covers both readings of `path` — whether a
+/// row's path includes its own id or only its ancestors'.
+pub(crate) async fn lock_reply_subtree(
+    pool: &PgPool,
+    comment_id: i64,
+    enabled: bool,
+) -> AppResult<u64> {
+    let rows = sqlx::query("UPDATE post_reply SET replies_enabled = $1 WHERE id = $2 OR path @> ARRAY[$2::integer]")
+        .bind(enabled)
+        .bind(comment_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 
 async fn require_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
@@ -1228,6 +1254,24 @@ pub async fn lock_post(
     if rows == 0 {
         return Err(AppError::NotFound(format!("Post {} not found", post_id)));
     }
+
+    // The moderators' log. The table, its API (`GET /api/modlog`) and the insert helper all
+    // existed and nothing had ever written an entry: the log answered "no moderation has
+    // happened" no matter what had happened. Upstream writes one for this action
+    // (`add_to_modlog('lock_post', …)`, `app/activitypub/routes.py:1349`).
+    crate::modlog::add_modlog_entry(
+        &pool,
+        if enabled { "unlock_post" } else { "lock_post" },
+        Some(post_id),
+        None,
+        Some(existing.community_id),
+        Some(auth.user_id),
+        existing.user_id,
+        None,
+        false,
+    )
+    .await
+    .map_err(AppError::Database)?;
 
     Ok(Json(MessageResponse {
         message: format!("Comments {}", if enabled { "unlocked" } else { "locked" }),

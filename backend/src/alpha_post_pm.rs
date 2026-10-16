@@ -770,8 +770,8 @@ async fn report_post(
     let reason = body.reason.unwrap_or_default();
     sqlx::query(
         r#"
-        INSERT INTO report (reporter_id, suspect_post_id, suspect_user_id, in_community_id, reasons, description, status, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, 0, NOW())
+        INSERT INTO report (type, reporter_id, suspect_post_id, suspect_user_id, in_community_id, reasons, description, status, created_at)
+        VALUES (1, $1, $2, $3, $4, $5, $6, 0, NOW())
         "#,
     )
     .bind(auth.user_id)

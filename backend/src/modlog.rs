@@ -278,11 +278,16 @@ pub async fn add_modlog_entry(
     user_id: Option<i64>,
     target_user_id: Option<i64>,
     reason: Option<&str>,
+    // The column has existed since the schema was written and was hardcoded FALSE here, with
+    // nothing calling this function at all. An inbound moderation activity is exactly what it
+    // is for (upstream's `add_to_modlog` carries `via_ap`), and the moderators' log is the only
+    // place a peer's action becomes visible, so the flag is a parameter now.
+    via_ap: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
         INSERT INTO mod_log (action, post_id, post_reply_id, community_id, user_id, target_user_id, reason, created_at, via_ap)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), FALSE)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8)
         "#,
     )
     .bind(action)
@@ -292,6 +297,7 @@ pub async fn add_modlog_entry(
     .bind(user_id)
     .bind(target_user_id)
     .bind(reason)
+    .bind(via_ap)
     .execute(pool)
     .await?;
 

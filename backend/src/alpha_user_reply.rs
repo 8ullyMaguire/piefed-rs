@@ -1414,8 +1414,8 @@ async fn comment_report(
     let comment_creator: Option<i64> = row.get("user_id");
     sqlx::query(
         r#"
-        INSERT INTO report (reporter_id, suspect_post_reply_id, suspect_user_id, in_community_id, reasons, description, status, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, 0, NOW())
+        INSERT INTO report (type, reporter_id, suspect_post_reply_id, suspect_user_id, in_community_id, reasons, description, status, created_at)
+        VALUES (2, $1, $2, $3, $4, $5, $6, 0, NOW())
         "#,
     )
     .bind(auth.user_id)

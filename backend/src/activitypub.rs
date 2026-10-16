@@ -2717,6 +2717,285 @@ async fn handle_poll_vote(
 /// `DELETE … USING`, which reports only how many rows went and not which object they belonged
 /// to — and it now also covers `EmojiReact` and `Dislike`, which live in the same row as a
 /// `Like` with a different `value`.
+/// Handle a Flag (report) activity.
+///
+/// Upstream resolves the reported object and calls `process_report`
+/// (`app/activitypub/routes.py:1320`), whose whole purpose is that a report from a peer lands in
+/// the moderators' queue as the same `report` row a local report creates — not in a log. This
+/// port's `report` table already carries `source_instance_id` for exactly that reason, and the
+/// type constants are upstream's (`app/models.py:3670`): 0 user, 1 post, 2 reply, 3 community,
+/// 4 conversation. The reason text follows `process_report` (`util.py:3278`) too: `summary`
+/// when the sender sends one, otherwise `content` — PeerTube sends no summary — with upstream's
+/// 255 cap (taken by characters here, not bytes, so a multi-byte reason cannot split).
+///
+/// Narrower than upstream, named: upstream also resolves a *user*, a *community* or a
+/// *conversation* as the reported object, and re-announces the Flag to the reported community's
+/// followers. This resolves the two objects the id resolver can name — a post and a reply —
+/// and does not re-announce.
+///
+/// One deliberate divergence: a second identical report from the same actor while the first is
+/// still open is ignored, where upstream would add another row. Once the first is resolved, a
+/// new report is accepted.
+async fn handle_flag(
+    pool: &PgPool,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let activity_id = activity
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ap_id = object_ap_id(activity);
+    let reasons: String = activity
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .or_else(|| activity.get("content").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(255)
+        .collect();
+
+    // (report type, suspect id, community id, author id, whether it is a post)
+    let mut target: Option<(i32, i64, i64, i64, bool)> = None;
+    if let Some((id, community_id, author_id)) =
+        sqlx::query_as::<_, (i64, Option<i64>, i64)>(
+            "SELECT id, community_id, user_id FROM post WHERE ap_id = $1 OR id = $2",
+        )
+        .bind(&ap_id)
+        .bind(local_id_from(&ap_id, "/post/"))
+        .fetch_optional(pool)
+        .await?
+    {
+        if let Some(cid) = community_id {
+            target = Some((1, id, cid, author_id, true));
+        }
+    } else if let Some((id, community_id, author_id)) = sqlx::query_as::<_, (i64, Option<i64>, i64)>(
+        "SELECT pr.id, p.community_id, pr.user_id FROM post_reply pr JOIN post p ON p.id = pr.post_id \
+         WHERE pr.ap_id = $1 OR pr.id = $2",
+    )
+    .bind(&ap_id)
+    .bind(local_id_from(&ap_id, "/comment/"))
+    .fetch_optional(pool)
+    .await?
+    {
+        if let Some(cid) = community_id {
+            target = Some((2, id, cid, author_id, false));
+        }
+    }
+
+    let Some((report_type, suspect_id, community_id, author_id, is_post)) = target else {
+        log_activity(pool, &activity_id, "Flag", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    };
+
+    // Already reported by this actor and not yet resolved → the queue already has it.
+    let column = if is_post {
+        "suspect_post_id"
+    } else {
+        "suspect_post_reply_id"
+    };
+    let already: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM report WHERE reporter_id = $1 AND {} = $2 AND status = 0)",
+        column
+    ))
+    .bind(remote_actor.id)
+    .bind(suspect_id)
+    .fetch_one(pool)
+    .await?;
+    if already {
+        tracing::debug!(ap_id = %ap_id, "inbound Flag ignored: already open from this reporter");
+        log_activity(pool, &activity_id, "Flag", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    }
+
+    // Upstream's `targets` blob: what the moderator's UI reads to describe a remote report.
+    let targets = json!({
+        "gen": "0",
+        "suspect_post_id": if is_post { json!(suspect_id) } else { Value::Null },
+        "suspect_post_reply_id": if is_post { Value::Null } else { json!(suspect_id) },
+        "reporter_id": remote_actor.id,
+        // Upstream writes `user.ap_id if user.ap_id else user.user_name` (`util.py:3297`).
+        "reporter_user_name": remote_actor
+            .ap_profile_id
+            .clone()
+            .unwrap_or_else(|| remote_actor.user_name.clone()),
+        "source_instance_id": remote_actor.instance_id,
+        "reasons": reasons,
+        "description": "",
+    });
+
+    sqlx::query(
+        r#"
+        INSERT INTO report (reasons, description, type, reporter_id,
+                            suspect_post_id, suspect_post_reply_id,
+                            suspect_user_id, suspect_community_id, in_community_id,
+                            source_instance_id, targets, created_at, updated)
+        VALUES ($1, '', $2, $3, $4, $5, $6, $7, $7, $8, $9, NOW(), NOW())
+        "#,
+    )
+    .bind(&reasons)
+    .bind(report_type)
+    .bind(remote_actor.id)
+    .bind(if is_post { Some(suspect_id) } else { None })
+    .bind(if is_post { None } else { Some(suspect_id) })
+    .bind(author_id)
+    .bind(community_id)
+    .bind(remote_actor.instance_id)
+    .bind(sqlx::types::Json(&targets))
+    .execute(pool)
+    .await?;
+
+    // The counter the community's own report badge reads, exactly as the local path bumps it.
+    if is_post {
+        sqlx::query("UPDATE post SET reports = COALESCE(reports, 0) + 1 WHERE id = $1")
+            .bind(suspect_id)
+            .execute(pool)
+            .await?;
+    } else {
+        sqlx::query("UPDATE post_reply SET reports = COALESCE(reports, 0) + 1 WHERE id = $1")
+            .bind(suspect_id)
+            .execute(pool)
+            .await?;
+    }
+
+    log_activity(pool, &activity_id, "Flag", remote_actor.instance_id, false,
+                 Some(activity), "processed").await?;
+    Ok(())
+}
+
+/// Handle a Lock activity: a moderator of the community closes a post's comments, or a reply
+/// and everything beneath it.
+///
+/// Upstream's arm is `app/activitypub/routes.py:1334`: resolve the object, require the sender to
+/// be a moderator of the object's community (or an instance admin — which this port cannot
+/// express, having no instance-role table), set `comments_enabled = false` for a post or
+/// `replies_enabled = false` for a reply **and its whole subtree** (`path @> ARRAY[parent_id]`),
+/// and record it in the moderators' log. All three parts are here, and the permission test is
+/// the crate's one moderator check (`community::is_community_mod`), so a peer is held to no
+/// weaker standard than a local account.
+///
+/// Two named differences from upstream: this reads the reason from `summary` and stores it in
+/// the log, where upstream passes it through `shorten_string`; and upstream's reply branch
+/// records the *post's* author as the target (which the moderator did not act on), whereas this
+/// records the reply's author.
+///
+/// An unpermitted Lock is ignored and logged rather than refused: the sender is a stranger and
+/// the activity is theirs — upstream's shape too (`APLOG_FAILURE`, 'Does not have permission').
+async fn handle_lock(
+    pool: &PgPool,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let activity_id = activity
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ap_id = object_ap_id(activity);
+    let reason: Option<String> = activity
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(255).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    let is_post = ap_id.contains("/post/");
+    let community_id: Option<i64> = if is_post {
+        sqlx::query_scalar("SELECT community_id FROM post WHERE ap_id = $1 OR id = $2")
+            .bind(&ap_id)
+            .bind(local_id_from(&ap_id, "/post/"))
+            .fetch_optional(pool)
+            .await?
+            .flatten()
+    } else {
+        sqlx::query_scalar(
+            "SELECT p.community_id FROM post_reply pr JOIN post p ON p.id = pr.post_id \
+             WHERE pr.ap_id = $1 OR pr.id = $2",
+        )
+        .bind(&ap_id)
+        .bind(local_id_from(&ap_id, "/comment/"))
+        .fetch_optional(pool)
+        .await?
+        .flatten()
+    };
+
+    let Some(community_id) = community_id else {
+        log_activity(pool, &activity_id, "Lock", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    };
+
+    let permitted = crate::community::is_community_mod(pool, remote_actor.id, community_id)
+        .await
+        .unwrap_or(false);
+    if !permitted {
+        tracing::debug!(ap_id = %ap_id, "inbound Lock ignored: sender is not a moderator here");
+        log_activity(pool, &activity_id, "Lock", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    }
+
+    let local = if is_post {
+        local_id_from(&ap_id, "/post/")
+    } else {
+        local_id_from(&ap_id, "/comment/")
+    };
+    let target = if is_post {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT id, user_id FROM post WHERE ap_id = $1 OR id = $2",
+        )
+        .bind(&ap_id)
+        .bind(local)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT pr.id, pr.user_id FROM post_reply pr JOIN post p ON p.id = pr.post_id \
+             WHERE pr.ap_id = $1 OR pr.id = $2",
+        )
+        .bind(&ap_id)
+        .bind(local)
+        .fetch_optional(pool)
+        .await?
+    };
+
+    let Some((id, author_id)) = target else {
+        log_activity(pool, &activity_id, "Lock", remote_actor.instance_id, false,
+                     Some(activity), "ignored").await?;
+        return Ok(());
+    };
+
+    if is_post {
+        sqlx::query("UPDATE post SET comments_enabled = FALSE WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await?;
+    } else {
+        crate::post::lock_reply_subtree(pool, id, false).await?;
+    }
+
+    crate::modlog::add_modlog_entry(
+        pool,
+        if is_post { "lock_post" } else { "lock_post_reply" },
+        if is_post { Some(id) } else { None },
+        if is_post { None } else { Some(id) },
+        Some(community_id),
+        Some(remote_actor.id),
+        Some(author_id),
+        reason.as_deref(),
+        true,
+    )
+    .await
+    .map_err(AppError::Database)?;
+
+    log_activity(pool, &activity_id, "Lock", remote_actor.instance_id, false,
+                 Some(activity), "processed").await?;
+    Ok(())
+}
+
 async fn remove_like(pool: &PgPool, user_id: i64, ap_id: &str) -> AppResult<Option<(bool, i64)>> {
     let post_id: Option<i64> = sqlx::query_scalar(
         r#"
@@ -3616,6 +3895,12 @@ pub async fn inbox(
         }
         "PollVote" => {
             handle_poll_vote(&pool, &payload, &actor).await?;
+        }
+        "Flag" => {
+            handle_flag(&pool, &payload, &actor).await?;
+        }
+        "Lock" => {
+            handle_lock(&pool, &payload, &actor).await?;
         }
         "Announce" => {
             handle_announce(&pool, &payload, &actor).await?;

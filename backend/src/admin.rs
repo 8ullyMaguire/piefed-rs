@@ -489,8 +489,12 @@ pub struct ReportRow {
     pub reasons: Option<String>,
     pub description: Option<String>,
     pub status: i32,
+    // `report.type` is nullable in the schema, and two of the crate's own writers left it
+    // NULL. This decoded as `i32`, so the moderators' queue answered 500 to the one account
+    // allowed to open it — the report list had never been readable at all. The writers are
+    // fixed; this tolerates the rows already written that way.
     #[sqlx(rename = "type")]
-    pub report_type: i32,
+    pub report_type: Option<i32>,
     pub reporter_id: Option<i64>,
     pub reporter_name: Option<String>,
     pub suspect_user_id: Option<i64>,

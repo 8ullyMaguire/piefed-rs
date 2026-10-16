@@ -9,6 +9,7 @@ pub mod error;
 pub mod http_signature;
 pub mod instance_health;
 pub mod markdown;
+pub mod modlog;
 pub mod mentions;
 pub mod poll;
 pub mod post;
