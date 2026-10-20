@@ -812,13 +812,25 @@ pub async fn unfollow_user(
     .await?;
 
     if result.rows_affected() > 0 {
+        // Two statements, one query string — the same defect the block route
+        // had: Postgres rejects multiple commands in a prepared statement
+        // (SQLSTATE 42601), so `POST /api/users/{username}/unfollow` answered
+        // 500 on every call that actually removed a follow. The DELETE had
+        // already committed by then, so the follow was gone and the caller was
+        // told it had failed.
         sqlx::query(
             r#"
-            UPDATE "user" SET num_followers = GREATEST(num_followers - 1, 0) WHERE id = $1;
-            UPDATE "user" SET num_following = GREATEST(num_following - 1, 0) WHERE id = $2;
+            UPDATE "user" SET num_followers = GREATEST(num_followers - 1, 0) WHERE id = $1
             "#,
         )
         .bind(target)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE "user" SET num_following = GREATEST(num_following - 1, 0) WHERE id = $1
+            "#,
+        )
         .bind(auth.user_id)
         .execute(&pool)
         .await?;
@@ -1004,27 +1016,38 @@ pub async fn block_user(
         .execute(&pool)
         .await?;
 
-        // Adjust follower/following counts if relationships were removed
-        sqlx::query(
-            r#"
-            UPDATE "user" SET num_followers = GREATEST(
-                (SELECT COUNT(*)::int FROM user_follower WHERE user_id = $1), 0
-            ) WHERE id = $1;
-            UPDATE "user" SET num_followers = GREATEST(
-                (SELECT COUNT(*)::int FROM user_follower WHERE user_id = $2), 0
-            ) WHERE id = $2;
-            UPDATE "user" SET num_following = GREATEST(
-                (SELECT COUNT(*)::int FROM user_follower WHERE follower_id = $1), 0
-            ) WHERE id = $1;
-            UPDATE "user" SET num_following = GREATEST(
-                (SELECT COUNT(*)::int FROM user_follower WHERE follower_id = $2), 0
-            ) WHERE id = $2;
-            "#,
-        )
-        .bind(auth.user_id)
-        .bind(target)
-        .execute(&pool)
-        .await?;
+        // Adjust follower/following counts if relationships were removed.
+        //
+        // These are FOUR statements, and they were sent as ONE query string
+        // separated by semicolons. Postgres rejects that in a prepared
+        // statement: `cannot insert multiple commands into a prepared
+        // statement` (SQLSTATE 42601). So `POST /api/users/{username}/block`
+        // answered 500 on every call — the block was never written, and
+        // because the failure came before the commit the user was told
+        // "Database error" and nothing was blocked. One statement per
+        // `sqlx::query` is the rule; a multi-statement string is the bug.
+        for id in [auth.user_id, target] {
+            sqlx::query(
+                r#"
+                UPDATE "user" SET num_followers = GREATEST(
+                    (SELECT COUNT(*)::int FROM user_follower WHERE user_id = $1), 0
+                ) WHERE id = $1
+                "#,
+            )
+            .bind(id)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                r#"
+                UPDATE "user" SET num_following = GREATEST(
+                    (SELECT COUNT(*)::int FROM user_follower WHERE follower_id = $1), 0
+                ) WHERE id = $1
+                "#,
+            )
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        }
 
         Ok(Json(BlockResponse { blocked: true }))
     }

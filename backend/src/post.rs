@@ -530,6 +530,21 @@ pub struct ViewerVisibility {
     /// Whether anyone is logged in. The collapse rule has one term that differs:
     /// a deleted reply is collapsed only for a signed-in viewer.
     pub authenticated: bool,
+    /// User blocks — a logged-in reader whose user_id is in this set will not
+    /// receive posts written by blocked users. A reader with no setting receives
+    /// all posts. The upstream default is to read from `user_block`, but the
+    /// port has not previously applied it in listings.
+    pub hide_blocked_users: bool,
+    /// Instance blocks — a logged-in reader whose instance is in this set will
+    /// not receive posts from users on blocked instances. A reader with no
+    /// setting receives all posts.
+    pub hide_blocked_instances: bool,
+    /// Domain blocks — a logged-in reader whose domain is in this set will not
+    /// receive posts from blocked domains (unless the post has no domain).
+    pub hide_blocked_domains: bool,
+    /// Community blocks — a logged-in reader whose community is in this set will
+    /// not receive posts from blocked communities.
+    pub hide_blocked_communities: bool,
 }
 
 /// The two thresholds for a viewer who is not signed in, in one place because
@@ -551,6 +566,10 @@ pub async fn viewer_visibility(pool: &PgPool, viewer: Option<i64>) -> AppResult<
             reply_hide_threshold: ANON_REPLY_HIDE_THRESHOLD,
             reply_collapse_threshold: ANON_REPLY_COLLAPSE_THRESHOLD,
             authenticated: false,
+            hide_blocked_users: false,
+            hide_blocked_instances: false,
+            hide_blocked_domains: false,
+            hide_blocked_communities: false,
         });
     };
 
@@ -566,8 +585,37 @@ pub async fn viewer_visibility(pool: &PgPool, viewer: Option<i64>) -> AppResult<
         .fetch_optional(pool)
         .await?;
 
+    // The four block kinds — user, instance, domain, community — are each
+    // written by a route and stored in their own table, and each has been
+    // read by nothing in listings. Upstream applies all four in the post
+    // listing's WHERE clause (app/api/alpha/utils/post.py:126-144) and in
+    // the community listing's filter, so a reader who blocks a user still
+    // receives that user's posts. The four are read in one query here rather
+    // than four, because they share the reader and the four separate queries
+    // would drift in which they each returned.
+    //
+    // The WHERE clauses are written with the reader's id, not a join: a
+    // reader with no blocks gets `false` from every one, and the listing
+    // predicate is only added when the value is true (see `predicates`).
+    let block_row: Option<(bool, bool, bool, bool)> = sqlx::query_as(
+        r#"
+        SELECT
+            EXISTS(SELECT 1 FROM user_block     WHERE user_id = $1),
+            EXISTS(SELECT 1 FROM instance_block WHERE user_id = $1),
+            EXISTS(SELECT 1 FROM domain_block   WHERE user_id = $1),
+            EXISTS(SELECT 1 FROM community_block WHERE user_id = $1)
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
     let (ignore_bots, ignore_reposters, reply_hide_threshold, reply_collapse_threshold, hide_read_posts) =
         row.unwrap_or((None, None, None, None, None));
+
+    let (hide_blocked_users, hide_blocked_instances, hide_blocked_domains, hide_blocked_communities) =
+        block_row.unwrap_or((false, false, false, false));
+
     Ok(ViewerVisibility {
         hide_bots: ignore_bots == Some(1),
         hide_reposters: ignore_reposters == Some(1),
@@ -578,6 +626,10 @@ pub async fn viewer_visibility(pool: &PgPool, viewer: Option<i64>) -> AppResult<
             .filter(|t| *t != 0)
             .unwrap_or(NEVER_COLLAPSE),
         authenticated: true,
+        hide_blocked_users,
+        hide_blocked_instances,
+        hide_blocked_domains,
+        hide_blocked_communities,
     })
 }
 
@@ -610,6 +662,57 @@ impl ViewerVisibility {
                 out.push(format!(
                     "AND NOT EXISTS (SELECT 1 FROM read_posts rp \
                      WHERE rp.read_post_id = {}.id AND rp.user_id = {})",
+                    alias, uid
+                ));
+            }
+        }
+        // The four block kinds — user, instance, domain, community — mirror
+        // upstream's filter at app/api/alpha/utils/post.py:126-144. Each is only
+        // emitted when the viewer actually HAS a block of that kind (the
+        // viewer_visibility query returns true/false for each). The predicates
+        // follow upstream's exact shapes:
+        // - blocked users: exclude posts by those users (p.user_id NOT IN)
+        // - blocked instances: exclude posts whose author OR community is on a blocked instance
+        // - blocked domains: exclude posts from blocked domains (unless domain is NULL)
+        // - blocked communities: exclude posts in blocked communities
+        if self.hide_blocked_users {
+            if let Some(uid) = self.viewer_id {
+                out.push(format!(
+                    "AND {}.user_id NOT IN (SELECT blocked_id FROM user_block WHERE user_id = {})",
+                    alias, uid
+                ));
+            }
+        }
+        if self.hide_blocked_instances {
+            if let Some(uid) = self.viewer_id {
+                // Upstream writes this as two clauses over the joined community:
+                // `c.instance_id NOT IN :ids AND p.instance_id NOT IN :ids`
+                // (app/api/alpha/utils/post.py:141). Here the community side is
+                // a subquery rather than a reference to the joined `c`, because
+                // this fragment is appended to queries that do NOT all join
+                // community — the tag page's COUNT does not, and a fragment that
+                // names an alias the caller lacks is a 500 on that surface only.
+                out.push(format!(
+                    "AND {}.instance_id NOT IN (SELECT instance_id FROM instance_block WHERE user_id = {}) \
+                     AND ({}.community_id IS NULL OR {}.community_id NOT IN \
+                     (SELECT c2.id FROM community c2 WHERE c2.instance_id IN \
+                     (SELECT instance_id FROM instance_block WHERE user_id = {})))",
+                    alias, uid, alias, alias, uid
+                ));
+            }
+        }
+        if self.hide_blocked_domains {
+            if let Some(uid) = self.viewer_id {
+                out.push(format!(
+                    "AND ({}.domain_id IS NULL OR {}.domain_id NOT IN (SELECT domain_id FROM domain_block WHERE user_id = {}))",
+                    alias, alias, uid
+                ));
+            }
+        }
+        if self.hide_blocked_communities {
+            if let Some(uid) = self.viewer_id {
+                out.push(format!(
+                    "AND {}.community_id NOT IN (SELECT community_id FROM community_block WHERE user_id = {})",
                     alias, uid
                 ));
             }
