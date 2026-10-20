@@ -115,12 +115,35 @@ async fn is_mod_or_owner(pool: &PgPool, user_id: i64, community_id: i64) -> AppR
         .unwrap_or(false))
 }
 
+/// The ids of the instances this server answers for.
+///
+/// A community is "local" when its `instance_id` is one of these. The local
+/// instance is not a fixed id: `instance::ensure_local_instance` exists because
+/// two "federated instances" lists both guessed `id = 1`, which holds only
+/// until something else inserts a row first. So the id is read from the row
+/// the server answers for.
+///
+/// The list holds one id in practice, but it is a list so that a deployment
+/// serving more than one domain answers "is this community local?" the same
+/// way everywhere.
+async fn local_instance_ids(pool: &PgPool) -> AppResult<Vec<i64>> {
+    let domain = crate::config::stored_domain();
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM instance WHERE domain = $1",
+    )
+    .bind(&domain)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids)
+}
+
 fn community_view_json(
     row: &sqlx::postgres::PgRow,
     subscribed: &str,
     blocked: bool,
     flair: Value,
     instance_warning: &str,
+    local_instance_ids: &[i64],
 ) -> Value {
     json!({
         "community": {
@@ -137,7 +160,22 @@ fn community_view_json(
             "deleted": false,
             "removed": false,
             "actor_id": row.get::<Option<String>, _>("ap_id").unwrap_or_else(|| format!("{}/c/{}", ap_base(), row.get::<String, _>("name"))),
-            "local": row.get::<Option<i64>, _>("instance_id").is_none() || row.get::<Option<i64>, _>("instance_id").unwrap() == 1,
+            // "local" means "this community lives on the instance this server
+            // answers for". The local instance is not id 1 -- `instance::
+            // ensure_local_instance` exists because two "federated instances"
+            // lists both guessed id = 1, which holds only until something else
+            // inserts a row first (post.rs, `local_instance_id`). So the answer
+            // is read from the local instance row, not from a literal.
+            //
+            // A NULL instance_id is treated as local, which is what the old
+            // `is_none() || == 1` did. That is now a fallback rather than the
+            // normal case: the create route stamps the instance, and
+            // `post::backfill_local_instances` stamps the rows that predate
+            // that.
+            "local": match row.get::<Option<i64>, _>("instance_id") {
+                None => true,
+                Some(i) => local_instance_ids.contains(&i),
+            },
             "hidden": row.get::<Option<bool>, _>("private").unwrap_or(false),
             "instance_id": row.get::<Option<i64>, _>("instance_id"),
             "ap_domain": ap_domain(),
@@ -288,6 +326,7 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
         blocked,
         flair,
         &instance_warning,
+        &local_instance_ids(pool).await?,
     ))
 }
 
@@ -963,7 +1002,116 @@ async fn list_communities(
         _ => "created_at DESC",
     };
 
-    let rows = sqlx::query(&format!(
+    // Upstream's community list applies three viewer-specific block filters
+    // (app/api/alpha/utils/community.py:74-83):
+    //
+    // ```text
+    // banned_from = communities_banned_from(user_id)          # community_ban
+    // if banned_from:  communities = communities.filter(Community.id.not_in(banned_from))
+    // blocked_instance_ids = blocked_or_banned_instances(user_id)
+    // if blocked_instance_ids:
+    //     communities = communities.filter(Community.instance_id.not_in(blocked_instance_ids))
+    // blocked_community_ids = blocked_communities(user_id)
+    // if blocked_community_ids:
+    //     communities = communities.filter(Community.id.not_in(blocked_community_ids))
+    // ```
+    //
+    // The port applied none of them, so a reader who had blocked a community, a
+    // community they were banned from, or an instance still saw all of them in
+    // this listing. Upstream's instance filter has no NULL allowance (every
+    // community row carries an instance_id there), and neither does this one:
+    // a NULL instance_id means the community's origin was never stamped, and
+    // upstream's own `not_in` would exclude it. To keep the two answers
+    // identical, the filter is written the same way here — with the caveat
+    // that the port's NULL rows are excluded until the stamping fix lands.
+    let viewer_id = auth.0.as_ref().map(|a| a.user_id);
+    // `communities_banned_from` (app/utils.py:1551-1557) is the communities the
+    // viewer is banned from: the community bans, PLUS every community that
+    // lives on an instance the viewer has banned. The second half is why the
+    // instance ban rows are read here as well as the community ones.
+    //
+    // Upstream applies no expiry check to either list -- `banned_until` is not
+    // consulted by `communities_banned_from` -- and neither does this, so the
+    // two answers are the same. (The port's own join path deletes a ban row
+    // once it has expired, community.rs:930-944, so an expired ban stops
+    // being stored at all; a ban that is still stored is still a ban.)
+    let banned_community_ids: Vec<i64> = match viewer_id {
+        Some(uid) => sqlx::query_scalar(
+            "SELECT cb.community_id FROM community_ban cb WHERE cb.user_id = $1 \
+             UNION \
+             SELECT c.id FROM community c WHERE c.instance_id IN \
+               (SELECT ib.instance_id FROM instance_ban ib WHERE ib.user_id = $1)",
+        )
+        .bind(uid)
+        .fetch_all(&pool)
+        .await?,
+        None => Vec::new(),
+    };
+    let blocked_community_ids: Vec<i64> = match viewer_id {
+        Some(uid) => sqlx::query_scalar(
+            "SELECT community_id FROM community_block WHERE user_id = $1",
+        )
+        .bind(uid)
+        .fetch_all(&pool)
+        .await?,
+        None => Vec::new(),
+    };
+    // `blocked_or_banned_instances` (app/utils.py:1595-1599) is the blocks AND
+    // the bans, with no expiry check on the ban rows -- upstream's
+    // `banned_instances` returns every `InstanceBan` row for the user.
+    let blocked_instance_ids: Vec<i64> = match viewer_id {
+        Some(uid) => sqlx::query_scalar(
+            "SELECT ib.instance_id FROM instance_block ib WHERE ib.user_id = $1 \
+             UNION SELECT ub.instance_id FROM instance_ban ub WHERE ub.user_id = $1",
+        )
+        .bind(uid)
+        .fetch_all(&pool)
+        .await?,
+        None => Vec::new(),
+    };
+
+    // The three filters are parameterised rather than interpolated: the ids are
+    // integers read from the database, but binding them keeps the query plan
+    // stable and avoids building a literal list.
+    //
+    // Each list is bound as ONE array parameter, not as one parameter per id.
+    // `<> ALL($n)` is an array operation -- Postgres reads the right-hand side
+    // as an array, and a scalar there is the error "op ANY/ALL (array) requires
+    // array on right side". (Spreading the ids as separate scalar binds and
+    // pointing `<> ALL` at the first of them is how that error was reached.)
+    //
+    // An empty list must mean "no filter", not "match nothing" -- `<> ALL('{}')`
+    // is TRUE for every row, which would be harmless, but the clause is only
+    // added when the list is non-empty because upstream only adds the clause
+    // when the list is non-empty (`if blocked_community_ids:`), and the two
+    // must agree.
+    let mut filter_params: Vec<Vec<i64>> = Vec::new();
+    let mut filters: Vec<String> = Vec::new();
+    if !banned_community_ids.is_empty() {
+        let p = filter_params.len() + 1;
+        filter_params.push(banned_community_ids);
+        filters.push(format!("c.id <> ALL(${p})"));
+    }
+    if !blocked_community_ids.is_empty() {
+        let p = filter_params.len() + 1;
+        filter_params.push(blocked_community_ids);
+        filters.push(format!("c.id <> ALL(${p})"));
+    }
+    if !blocked_instance_ids.is_empty() {
+        let p = filter_params.len() + 1;
+        filter_params.push(blocked_instance_ids);
+        filters.push(format!("c.instance_id <> ALL(${p})"));
+    }
+    let filter_sql = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {}", filters.join(" AND "))
+    };
+
+    // sqlx binds positionally, so the filter ids occupy $1..$n and the page
+    // window follows. The binds are pushed in the same order as the
+    // placeholders, which is why filter_params is bound first.
+    let page_sql = format!(
         r#"
         SELECT c.id, c.name, c.title, c.description, c.nsfw, c.nsfl,
                c.private, c.restricted_to_mods, c.question_answer, c.ai_generated,
@@ -972,16 +1120,24 @@ async fn list_communities(
                c.icon_id, c.image_id,
                c.posting_warning, c.posting_warning_override, c.default_hashtag
         FROM community c
-        WHERE c.banned = FALSE AND c.searchable = TRUE
-        ORDER BY {order} LIMIT $1 OFFSET $2
-        "#
-    ))
-    .bind(per_page as i64)
-    .bind(offset as i64)
-    .fetch_all(&pool)
-    .await?;
+        WHERE c.banned = FALSE AND c.searchable = TRUE{filter_sql}
+        ORDER BY {order} LIMIT ${} OFFSET ${}
+        "#,
+        filter_params.len() + 1,
+        filter_params.len() + 2
+    );
+    let mut q = sqlx::query(&page_sql);
+    for p in &filter_params {
+        q = q.bind(p);
+    }
+    let rows = q
+        .bind(per_page as i64)
+        .bind(offset as i64)
+        .fetch_all(&pool)
+        .await?;
 
     let viewer = auth.0.as_ref().map(|a| a.user_id);
+    let local_ids = local_instance_ids(&pool).await?;
     let mut communities: Vec<Value> = Vec::with_capacity(rows.len());
     for r in &rows {
         // Per row rather than one domain-keyed subquery in the SELECT: the
@@ -995,14 +1151,23 @@ async fn list_communities(
             false,
             json!([]),
             &instance_warning,
+            &local_ids,
         ));
     }
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM community WHERE banned = FALSE AND searchable = TRUE",
-    )
-    .fetch_one(&pool)
-    .await?;
+    // The COUNT takes the same block filters as the page. Without them `total`
+    // counts communities the viewer cannot see, and `next_page` promises a
+    // page the query will not fill -- the same defect the post listing's
+    // count/page pairing avoids by filtering both halves.
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM community c \
+         WHERE c.banned = FALSE AND c.searchable = TRUE{filter_sql}"
+    );
+    let mut count_q = sqlx::query_scalar(&count_sql);
+    for p in &filter_params {
+        count_q = count_q.bind(p);
+    }
+    let total: i64 = count_q.fetch_one(&pool).await?;
     let next_page = if (offset + rows.len() as i64) < total {
         Some(page + 1)
     } else {
@@ -1114,10 +1279,18 @@ async fn create_community(
     if exists {
         return Err(AppError::Conflict(format!("Community {name} exists")));
     }
+    // Stamp the instance the community was created on. Upstream's community
+    // list filters communities by their instance with
+    // `Community.instance_id.not_in(blocked_instance_ids)` -- no NULL
+    // allowance -- so a community with no instance_id is one a reader who
+    // blocked any instance simply cannot see. The port left it NULL, which
+    // made every local community invisible to exactly the readers who had
+    // used the instance-block feature.
+    let local_instance = crate::post::stamp_local_instance(&pool).await?;
     let id: i64 = sqlx::query_scalar(
         r#"
-        INSERT INTO community (name, title, description, user_id, nsfw, nsfl, topic_id, searchable)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)
+        INSERT INTO community (name, title, description, user_id, instance_id, nsfw, nsfl, topic_id, searchable)
+        VALUES ($1, $2, $3, $4, $8, $5, $6, $7, TRUE)
         RETURNING id
         "#,
     )
@@ -1128,6 +1301,7 @@ async fn create_community(
     .bind(body.nsfw.unwrap_or(false))
     .bind(body.nsfl.unwrap_or(false))
     .bind(body.topic_id)
+    .bind(local_instance)
     .fetch_one(&pool)
     .await?;
 

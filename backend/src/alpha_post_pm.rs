@@ -1313,16 +1313,20 @@ async fn admin_registration_approve(
     }
     let (user_name, email) = reg.unwrap();
     if approve {
-        // promote the pending registration to a real user account
+        // promote the pending registration to a real user account.
+        // The instance_id is stamped because the approved account is a local
+        // user, for the reason every other local user carries one.
+        let local_instance = crate::post::stamp_local_instance(&pool).await?;
         sqlx::query(
             r#"
-            INSERT INTO "user" (user_name, email, created, banned, deleted)
-            VALUES ($1, $2, NOW(), FALSE, FALSE)
+            INSERT INTO "user" (user_name, email, instance_id, created, banned, deleted)
+            VALUES ($1, $2, $3, NOW(), FALSE, FALSE)
             ON CONFLICT (user_name) DO NOTHING
             "#,
         )
         .bind(&user_name)
         .bind(email)
+        .bind(local_instance)
         .execute(&pool)
         .await?;
     }

@@ -610,10 +610,16 @@ pub async fn create(
     }
 
     // Insert community — user_id is the owner
+    //
+    // instance_id is stamped for the same reason as in the alpha route: the
+    // community listing filters communities by instance, and upstream's filter
+    // has no NULL allowance, so a community with no instance_id is one a
+    // reader who blocked any instance cannot see.
+    let local_instance = crate::post::stamp_local_instance(&pool).await?;
     let row = sqlx::query_as::<_, CommunityRow>(
         r#"
-        INSERT INTO community (name, title, description, nsfw, topic_id, user_id, created_at, last_active)
-        VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+        INSERT INTO community (name, title, description, nsfw, topic_id, user_id, instance_id, created_at, last_active)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
         RETURNING id, name, title, description, icon_id, image_id, user_id,
                   -- Counted, not read: neither stored column is maintained by any write
                   -- path, so the numbers come from the rows they claim to describe.
@@ -633,6 +639,7 @@ pub async fn create(
     .bind(req.nsfw.unwrap_or(false))
     .bind(req.topic_id)
     .bind(auth_user.user_id)
+    .bind(local_instance)
     .fetch_one(&pool)
     .await
     .map_err(|e| match &e {

@@ -88,6 +88,17 @@ async fn main() {
         Err(e) => tracing::error!("could not create the local instance row: {e}"),
     }
 
+    // Stamp the local instance on rows written before the write paths stamped
+    // it. A NULL instance_id is not "local" to any of the instance filters
+    // upstream writes -- `NULL NOT IN (...)` is NULL -- so until this runs, a
+    // reader who blocked any instance sees every pre-existing local post and
+    // reply as if it came from a blocked place. Idempotent, so it is safe on
+    // every boot.
+    match post::backfill_local_instances(&pool).await {
+        Ok(()) => tracing::info!("local instance stamped on rows that carried none"),
+        Err(e) => tracing::error!("could not backfill local instance ids: {e}"),
+    }
+
     // CORS configured inline on the final router
 
     // ── Auth routes ──────────────────────────────────────────────

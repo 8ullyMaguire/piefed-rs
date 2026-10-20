@@ -55,6 +55,21 @@ struct BlockBody {
     user_id: Option<i64>,
 }
 
+/// Upstream's `DomainBlockRequest` (app/api/alpha/schema.py:994):
+/// `block` (bool) and `domain` (string) — the domain is a *name*, not an id.
+///
+/// The alpha route took `BlockBody` before, which has no `domain` field, and
+/// fell back to `person_id`/`user_id` for the domain name. That is a different
+/// request shape from the one the alpha API documents, so a conforming client
+/// sending `{"domain": "example.com", "block": true}` was rejected with
+/// "domain required" — the route was unreachable by any client that spoke the
+/// documented contract.
+#[derive(Deserialize)]
+struct DomainBlockBody {
+    block: bool,
+    domain: String,
+}
+
 #[derive(Deserialize)]
 struct SetFlairBody {
     community_id: i64,
@@ -365,27 +380,58 @@ pub fn router() -> axum::Router<PgPool> {
 async fn domain_block(
     State(pool): State<PgPool>,
     auth: AuthUser,
-    Json(body): Json<BlockBody>,
+    Json(body): Json<DomainBlockBody>,
 ) -> AppResult<Json<Value>> {
-    let domain = body
-        .person_id
-        .map(|d| d.to_string())
-        .or_else(|| body.user_id.map(|d| d.to_string()))
-        .unwrap_or_default();
-    if domain.is_empty() {
+    // Upstream resolves the domain by NAME, and does not create it:
+    // `db.session.query(Domain).filter(Domain.name == domain).first()`
+    // (app/shared/domain.py:17). A name that matches no row is a no-op that
+    // still reports the requested state, so the answer is the same either way.
+    //
+    // The row written is a `domain_block` row. It was an `instance_ban` row
+    // before, which is a different table with a different meaning: an
+    // instance_ban row names an *instance* (a federated server), not a domain,
+    // and `domain_block` is the table every domain filter reads. So the route
+    // wrote a row nothing read, and the block it reported as successful had no
+    // effect on any listing.
+    let name = body.domain.trim().to_lowercase();
+    if name.is_empty() {
         return Err(AppError::Validation("domain required".into()));
     }
-    let domain_id = crate::domain::get_or_create_domain(&pool, &domain)
-        .await?
-        .ok_or_else(|| AppError::Validation(format!("could not resolve domain: {domain}")))?;
-    sqlx::query(
-        "INSERT INTO instance_ban (instance_id, user_id) VALUES ($1, $2) ON CONFLICT (instance_id, user_id) DO NOTHING",
+    let domain_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM domain WHERE LOWER(name) = $1",
     )
-    .bind(domain_id)
-    .bind(auth.user_id)
-    .execute(&pool)
+    .bind(&name)
+    .fetch_optional(&pool)
     .await?;
-    Ok(Json(json!({"blocked": true})))
+
+    let Some(domain_id) = domain_id else {
+        // No such domain: nothing to block, and nothing that was blocked.
+        return Ok(Json(json!({"blocked": body.block})));
+    };
+
+    if body.block {
+        // `domain_block` has no unique constraint on (domain_id, user_id) — it is a
+        // plain BIGSERIAL key with two nullable FKs — so `ON CONFLICT DO NOTHING`
+        // would insert a duplicate row every time. Upstream checks for an existing
+        // block first (app/shared/domain.py:22); this is the same check as a
+        // guarded insert, and the NOT EXISTS is what makes it idempotent.
+        sqlx::query(
+            "INSERT INTO domain_block (domain_id, user_id, created_at) \
+             SELECT $1, $2, NOW() \
+             WHERE NOT EXISTS (SELECT 1 FROM domain_block WHERE domain_id = $1 AND user_id = $2)",
+        )
+        .bind(domain_id)
+        .bind(auth.user_id)
+        .execute(&pool)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM domain_block WHERE domain_id = $1 AND user_id = $2")
+            .bind(domain_id)
+            .bind(auth.user_id)
+            .execute(&pool)
+            .await?;
+    }
+    Ok(Json(json!({"blocked": body.block})))
 }
 
 async fn get_user(
@@ -1050,16 +1096,20 @@ async fn user_register(
         return Err(AppError::Validation("Username already taken".into()));
     }
     let hash = hash_password(&password)?;
+    // Stamp the instance, for the reason `auth::register` does: a local user
+    // with no instance_id is a user whose posts carry no origin.
+    let local_instance = crate::post::stamp_local_instance(&pool).await?;
     let row = sqlx::query(
         r#"
-        INSERT INTO "user" (user_name, password_hash, email, created, banned)
-        VALUES ($1, $2, $3, NOW(), FALSE)
+        INSERT INTO "user" (user_name, password_hash, email, instance_id, created, banned)
+        VALUES ($1, $2, $3, $4, NOW(), FALSE)
         RETURNING id, user_name
         "#,
     )
     .bind(&username)
     .bind(&hash)
     .bind(&email)
+    .bind(local_instance)
     .fetch_one(&pool)
     .await?;
     let user_id: i64 = row.get("id");

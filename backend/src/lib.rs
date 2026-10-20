@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod http_signature;
+pub mod instance;
 pub mod instance_health;
 pub mod markdown;
 pub mod modlog;

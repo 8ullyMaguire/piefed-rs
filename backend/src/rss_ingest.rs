@@ -467,12 +467,16 @@ pub async fn ensure_feed_bot(pool: &PgPool) -> AppResult<i64> {
     // not-null and a NULL hash would be a different bug than "unusable login".
     let password_hash = crate::auth::hash_password(&uuid::Uuid::new_v4().to_string())?;
     let email = format!("{}@localhost", FEED_BOT_USERNAME);
+    // The feed bot is a local user: it lives on this instance and posts here.
+    // Its instance_id says so, for the same reason every other local row
+    // carries one.
+    let local_instance = crate::post::stamp_local_instance(pool).await?;
     let id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO "user"
             (user_name, title, email, password_hash, bot, verified,
-             created, last_seen, indexable, searchable)
-        VALUES ($1, 'RSS', $2, $3, TRUE, TRUE, NOW(), NOW(), FALSE, FALSE)
+             instance_id, created, last_seen, indexable, searchable)
+        VALUES ($1, 'RSS', $2, $3, TRUE, TRUE, $4, NOW(), NOW(), FALSE, FALSE)
         ON CONFLICT (user_name) DO UPDATE SET bot = TRUE
         RETURNING id
         "#,
@@ -480,6 +484,7 @@ pub async fn ensure_feed_bot(pool: &PgPool) -> AppResult<i64> {
     .bind(FEED_BOT_USERNAME)
     .bind(email)
     .bind(password_hash)
+    .bind(local_instance)
     .fetch_one(pool)
     .await?;
 

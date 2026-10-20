@@ -597,11 +597,18 @@ pub async fn viewer_visibility(pool: &PgPool, viewer: Option<i64>) -> AppResult<
     // The WHERE clauses are written with the reader's id, not a join: a
     // reader with no blocks gets `false` from every one, and the listing
     // predicate is only added when the value is true (see `predicates`).
+    // Whether the viewer has a block of each kind. The instance check counts
+    // the bans as well as the blocks, because upstream's filter is emitted
+    // against `blocked_or_banned_instances` (app/utils.py:1595-1599) -- the
+    // combined list. A viewer who banned an instance but blocked none would
+    // otherwise get no instance filter at all, and would keep seeing that
+    // instance's posts.
     let block_row: Option<(bool, bool, bool, bool)> = sqlx::query_as(
         r#"
         SELECT
             EXISTS(SELECT 1 FROM user_block     WHERE user_id = $1),
-            EXISTS(SELECT 1 FROM instance_block WHERE user_id = $1),
+            EXISTS(SELECT 1 FROM instance_block WHERE user_id = $1)
+                OR EXISTS(SELECT 1 FROM instance_ban WHERE user_id = $1),
             EXISTS(SELECT 1 FROM domain_block   WHERE user_id = $1),
             EXISTS(SELECT 1 FROM community_block WHERE user_id = $1)
         "#,
@@ -692,12 +699,43 @@ impl ViewerVisibility {
                 // this fragment is appended to queries that do NOT all join
                 // community — the tag page's COUNT does not, and a fragment that
                 // names an alias the caller lacks is a 500 on that surface only.
+                //
+                // Upstream writes this as two clauses with NO NULL allowance:
+                // `c.instance_id NOT IN :ids AND p.instance_id NOT IN :ids`
+                // (app/api/alpha/utils/post.py:141).
+                //
+                // The port used to add `OR instance_id IS NULL`, on the
+                // reasoning that a local post has no instance_id. That is now
+                // false: `post::insert_post` stamps the local instance, and
+                // `post::backfill_local_instances` stamps the rows written
+                // before that. A NULL there means "origin never recorded", and
+                // a NULL must not be read as "local" — the allowance made every
+                // post with an unrecorded origin immune to every instance
+                // block, which is the opposite of what the filter is for.
+                //
+                // The community side is a subquery rather than a reference to
+                // the joined `c`, because this fragment is appended to queries
+                // that do NOT all join community — the tag page's COUNT does
+                // not, and a fragment that names an alias the caller lacks is a
+                // 500 on that surface only.
+                // The id list is `blocked_or_banned_instances` -- the blocks
+                // AND the bans (app/utils.py:1595-1599). Upstream's post
+                // filter uses that list, not the blocks alone.
                 out.push(format!(
-                    "AND {}.instance_id NOT IN (SELECT instance_id FROM instance_block WHERE user_id = {}) \
-                     AND ({}.community_id IS NULL OR {}.community_id NOT IN \
+                    "AND {}.instance_id NOT IN \
+                     (SELECT * FROM ( \
+                        SELECT ib.instance_id AS id FROM instance_block ib WHERE ib.user_id = {} \
+                        UNION \
+                        SELECT ban.instance_id AS id FROM instance_ban ban WHERE ban.user_id = {} \
+                      ) blocked_instances) \
+                     AND {}.community_id NOT IN \
                      (SELECT c2.id FROM community c2 WHERE c2.instance_id IN \
-                     (SELECT instance_id FROM instance_block WHERE user_id = {})))",
-                    alias, uid, alias, alias, uid
+                     (SELECT * FROM ( \
+                        SELECT ib.instance_id AS id FROM instance_block ib WHERE ib.user_id = {} \
+                        UNION \
+                        SELECT ban.instance_id AS id FROM instance_ban ban WHERE ban.user_id = {} \
+                      ) blocked_instances2))",
+                    alias, uid, uid, alias, uid, uid
                 ));
             }
         }
@@ -772,6 +810,62 @@ impl ViewerVisibility {
     /// version of this comment it replaces.
     pub fn reply_predicates(&self, alias: &str, exempt: bool) -> Vec<String> {
         let mut predicates = self.comment_predicates(alias);
+        // Upstream's reply listings carry the same two block filters the post
+        // listings carry (app/post/util.py:154-161, and the same pair in
+        // `get_comment_branch` at :213-220):
+        //
+        // ```text
+        // instance_ids = blocked_or_banned_instances(viewer.id)
+        // if instance_ids:
+        //     comments = comments.filter(or_(PostReply.instance_id.not_in(instance_ids),
+        //                                       PostReply.instance_id == None))
+        // blocked_accounts = blocked_users(viewer.id)
+        // if blocked_accounts:
+        //     comments = comments.filter(PostReply.user_id.not_in(blocked_accounts))
+        // ```
+        //
+        // Neither is exempt for admins or moderators: upstream applies them
+        // before the threshold rule and outside its `is_admin_or_staff()` guard.
+        // The `exempt` flag only relaxes the *score* threshold, which is the
+        // one rule upstream wraps in the admin check.
+        //
+        // The instance filter keeps upstream's `== None` allowance, for the same
+        // reason the post filter does: a NULL instance_id is a local reply, and
+        // `NULL NOT IN (...)` is NULL, so without the allowance one block row
+        // would hide every local reply in the thread.
+        if let Some(uid) = self.viewer_id {
+            if self.hide_blocked_instances {
+                // Upstream's reply filter is
+                // `or_(PostReply.instance_id.not_in(instance_ids),
+                //      PostReply.instance_id == None)`
+                // (app/post/util.py:155, and the same pair in
+                // `get_comment_branch` at :214), and `instance_ids` is
+                // `blocked_or_banned_instances(viewer.id)` -- the blocks AND the
+                // bans (app/utils.py:1595-1599). So the banned instances are
+                // part of the same filter, not a separate one.
+                //
+                // The NULL allowance is upstream's own and is kept here: a
+                // reply whose origin was never recorded is not on a blocked
+                // instance, and upstream says so. (The post filter has no such
+                // allowance -- app/api/alpha/utils/post.py:141 -- and the port
+                // now matches that too, because the write paths stamp the
+                // instance.)
+                predicates.push(format!(
+                    "AND ({alias}.instance_id IS NULL OR {alias}.instance_id NOT IN \
+                     (SELECT * FROM ( \
+                        SELECT ib.instance_id AS id FROM instance_block ib WHERE ib.user_id = {uid} \
+                        UNION \
+                        SELECT ban.instance_id AS id FROM instance_ban ban WHERE ban.user_id = {uid} \
+                      ) blocked_instances))"
+                ));
+            }
+            if self.hide_blocked_users {
+                predicates.push(format!(
+                    "AND {alias}.user_id NOT IN \
+                     (SELECT ub.blocked_id FROM user_block ub WHERE ub.user_id = {uid})"
+                ));
+            }
+        }
         if let Some(threshold) = self.reply_hide_threshold {
             if !exempt {
                 predicates.push(format!(
@@ -1001,6 +1095,124 @@ pub async fn local_instance_id(pool: &PgPool) -> Result<Option<i64>, sqlx::Error
         .bind(domain)
         .fetch_optional(pool)
         .await
+}
+
+/// The instance id to stamp on a row this server created.
+///
+/// Upstream stamps the author's own instance on every local post
+/// (`Post(user_id=..., instance_id=user.instance_id, ...)`, app/shared/post.py:208)
+/// and on the reply that a local user writes. The port stamped nothing, so a
+/// local post, reply, community or user had a NULL `instance_id`.
+///
+/// That NULL is not cosmetic. Every "is this on a blocked instance?" filter
+/// upstream writes is a `not_in` over the blocked instance ids, and `NULL NOT IN
+/// (1, 2)` is NULL, not true — so an unstamped row is invisible to the
+/// `WHERE` clause that is supposed to keep it visible. It also makes the row
+/// indistinguishable from a remote one to the instance filters, and it is why
+/// the community listing's instance filter (upstream's
+/// `Community.instance_id.not_in(...)`, which has no NULL allowance) would
+/// exclude every local community.
+///
+/// `ensure_local_instance` is what guarantees the row exists; if the instance
+/// row is missing, the stamp is skipped and the row stays NULL rather than
+/// pointing at an id that does not exist.
+pub async fn stamp_local_instance(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
+    let domain = crate::activitypub::base_url()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    // `ensure_local_instance` returns the id and is idempotent (ON CONFLICT
+    // DO UPDATE), so it is both the guarantee that the row exists and the
+    // value to stamp. It can only fail if the `instance` table is missing,
+    // which is a schema problem, not a runtime condition.
+    // The instance row is created if it is missing. `instance` is a
+    // binary-only module in this crate, so this does the same upsert
+    // `instance::ensure_local_instance` does rather than calling it: the
+    // post module is compiled into the library as well as the binary, and
+    // the library does not see the binary's modules.
+    // The `software` value is the one the instance row is supposed to carry:
+    // the instance lists read it, and a local row that says "unknown" (or
+    // anything else) is shown as a foreign server
+    // (`instance_row_tests` asserts the exact value).
+    //
+    // The conflict arm does not overwrite `software`: `instance::
+    // ensure_local_instance` is the authority on that column, and this upsert
+    // is only a way to get the id of the row that already exists.
+    // `instance::ensure_local_instance` is the single definition of "the row
+    // this instance answers for": it creates the row if it is missing and
+    // keeps its `software` column right (the instance lists read that
+    // column, and `instance_row_tests` asserts the exact value). A second
+    // definition of the same upsert here would be a second answer to the same
+    // question, and the two would drift — as they did once already, when a
+    // copy of this function named the software 'ferrisfeed' and the local row
+    // had to say 'piefed-rs'.
+    let id = crate::instance::ensure_local_instance(pool, &domain)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    Ok(Some(id))
+}
+
+/// Stamp the local instance on every local row that has none.
+///
+/// The write paths stamp `instance_id` as they insert, but rows written
+/// BEFORE that change carry a NULL. A NULL is not "local": every instance
+/// filter upstream writes is a `not_in`, and `NULL NOT IN (1, 2)` is NULL, not
+/// true — so a NULL row falls out of the filter rather than being recognised
+/// as local. That is the difference between "this post is on an instance you
+/// blocked" and "this post's origin was never recorded", and only the second
+/// one is true.
+///
+/// Which rows are local is decided by their AUTHOR, not by their own column:
+/// a post whose author is a local user is a local post, whatever the post's
+/// own instance_id says. That is upstream's rule too — upstream stamps
+/// `post.instance_id` from the author at insert (app/shared/post.py:208), so
+/// the post's instance and the author's instance are the same thing.
+///
+/// This runs once at startup and is idempotent, so it is safe to re-run.
+pub async fn backfill_local_instances(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let Some(local_id) = stamp_local_instance(pool).await? else {
+        return Ok(());
+    };
+
+    // Users: a local user is one with no ap_id (a remote actor always has one).
+    sqlx::query(
+        "UPDATE \"user\" SET instance_id = $1 WHERE instance_id IS NULL AND ap_id IS NULL",
+    )
+    .bind(local_id)
+    .execute(pool)
+    .await?;
+
+    // Posts and replies: local when the author is local.
+    sqlx::query(
+        "UPDATE post SET instance_id = $1 \
+         WHERE instance_id IS NULL \
+           AND user_id IN (SELECT id FROM \"user\" WHERE instance_id = $1)",
+    )
+    .bind(local_id)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE post_reply SET instance_id = $1 \
+         WHERE instance_id IS NULL \
+           AND user_id IN (SELECT id FROM \"user\" WHERE instance_id = $1)",
+    )
+    .bind(local_id)
+    .execute(pool)
+    .await?;
+
+    // Communities: local when the owner is local.
+    sqlx::query(
+        "UPDATE community SET instance_id = $1 \
+         WHERE instance_id IS NULL \
+           AND user_id IN (SELECT id FROM \"user\" WHERE instance_id = $1)",
+    )
+    .bind(local_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
 }
 
 /// Every admin's id -- upstream's `Site.admins()` (`app/models.py:3919`): the `Admin` role,
@@ -1329,27 +1541,35 @@ pub async fn insert_post(
     let (from_bot, from_reposter) = author_provenance(pool, author_id).await?;
     let slug = slugify(title);
 
+    // Stamp the author's instance before writing, so every local post carries a
+    // real instance_id rather than NULL. NULL must never land here: the listing
+    // filters treat NULL as "remote, unblocked" only because the post filter
+    // keeps NULL posts visible (see comment at HideFilter::predicates). Without
+    // this stamp, every local post is NULL and the post listing hides them all.
+    let local_instance = crate::post::stamp_local_instance(pool).await?;
+
     let post_id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO post (
-            user_id, community_id, title, slug, body, body_html, url,
+            user_id, community_id, instance_id, title, slug, body, body_html, url,
             nsfw, language_id, type, comments_enabled, deleted,
             created_at, posted_at, score, up_votes, down_votes, reply_count,
             from_bot, from_reposter, flair_id,
             search_vector
         )
         VALUES (
-            $1, $2, $3, $4, $5, $6, $7,
-            $8, $9, $10, TRUE, FALSE,
+            $1, $2, $3, $4, $5, $6, $7, $8,
+            $9, $10, $11, TRUE, FALSE,
             NOW(), NOW(), 0, 0, 0, 0,
-            $11, $12, $13,
-            to_tsvector('simple', $3 || ' ' || COALESCE($5, ''))
+            $12, $13, $14,
+            to_tsvector('simple', $4 || ' ' || COALESCE($6, ''))
         )
         RETURNING id
         "#,
     )
     .bind(author_id)
     .bind(community_id)
+    .bind(local_instance)
     .bind(title)
     .bind(&slug)
     .bind(body)

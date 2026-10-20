@@ -114,16 +114,24 @@ pub async fn register(
 
     let password_hash = hash_password(&req.password)?;
 
+    // Stamp the instance the new account belongs to. Upstream stamps it on
+    // every local user (`user.instance_id`, app/shared/post.py:208 relies on
+    // it for the author of a post), and the port's own post/reply stamps copy
+    // the author's instance -- so a local user with no instance_id is a user
+    // whose posts claim to come from nowhere.
+    let local_instance = crate::post::stamp_local_instance(&pool).await?;
+
     let user = sqlx::query_as::<_, UserRow>(
         r#"
-        INSERT INTO "user" (user_name, email, password_hash, created, last_seen)
-        VALUES ($1, $2, $3, NOW(), NOW())
+        INSERT INTO "user" (user_name, email, password_hash, instance_id, created, last_seen)
+        VALUES ($1, $2, $3, $4, NOW(), NOW())
         RETURNING id, user_name as username
         "#,
     )
     .bind(&req.username)
     .bind(&req.email)
     .bind(&password_hash)
+    .bind(local_instance)
     .fetch_one(&pool)
     .await
     .map_err(|e| match &e {

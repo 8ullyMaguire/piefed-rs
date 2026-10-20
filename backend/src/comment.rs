@@ -594,14 +594,22 @@ pub async fn create_comment(
     let (from_bot, _from_reposter) = crate::post::author_provenance(&pool, auth.user_id).await?;
 
     // Insert the comment
+    // Stamp the author's instance on the reply, for the same reason
+    // `post::insert_post` stamps it on the post: the reply listing's instance
+    // block filter is a `not_in`, and a NULL instance_id is not "local", it is
+    // "unknown" — which the filter cannot distinguish from "remote and
+    // blocked". Upstream stamps it too (app/models.py:2933's neighbourhood:
+    // the PostReply row carries the author's instance).
+    let local_instance = crate::post::stamp_local_instance(&pool).await?;
+
     let row = sqlx::query_as::<_, CommentRow>(
         r#"
         INSERT INTO post_reply (
-            user_id, post_id, community_id, parent_id, root_id,
+            user_id, post_id, community_id, instance_id, parent_id, root_id,
             depth, path, body, body_html, created_at, posted_at, from_bot, collapsible
         )
         VALUES (
-            $1, $2, $3, $4, $5,
+            $1, $2, $3, $11, $4, $5,
             $6, $7, $8, $9, NOW(), NOW(), $10,
             -- pyfedi stamps this at insert (`app/models.py:2933`): a reply by the
             -- post's own author is never collapsible, everyone else's is. It is
@@ -625,6 +633,7 @@ pub async fn create_comment(
     .bind(trimmed)
     .bind(crate::markdown::to_html(trimmed))
     .bind(from_bot)
+    .bind(local_instance)
     .fetch_one(&pool)
     .await?;
 
