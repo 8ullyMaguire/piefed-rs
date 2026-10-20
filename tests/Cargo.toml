@@ -144,3 +144,20 @@ path = "integration/g10_upstream_spec_tests.rs"
 [[test]]
 name = "t0_outbound_delivery_tests"
 path = "integration/t0_outbound_delivery_tests.rs"
+
+# The chat hub's lock discipline. The defect it was written for is a hang, so
+# it is worth a target of its own: a hang inside a shared lane target would
+# take the whole lane with it.
+[[test]]
+name = "chat_ws_tests"
+path = "integration/chat_ws_tests.rs"
+
+# The admin list endpoints, which had no test at all and one of which
+# answered 500 on every call.
+[[test]]
+name = "admin_list_tests"
+path = "integration/admin_list_tests.rs"
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.29", features = ["connect"] }

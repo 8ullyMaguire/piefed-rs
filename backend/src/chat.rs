@@ -257,7 +257,6 @@ async fn handle_socket(
     let (mut sender, mut receiver) = socket.split();
 
     // Wait for the join frame.
-    let mut joined = false;
     let join = receiver.next().await;
     if let Some(Ok(Message::Text(text))) = join {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -277,13 +276,41 @@ async fn handle_socket(
                     .unwrap_or(false);
 
                     if is_member {
-                        joined = true;
-                        let mut tx = chat_state.write().await;
-                        let tx = tx
-                            .entry(cid.to_string())
-                            .or_insert_with(|| broadcast::channel(128).0);
-                        let mut rx = tx.subscribe();
-                        drop(tx);
+                        // Subscribe to this conversation's broadcast channel, and
+                        // RELEASE the hub's write lock before entering the
+                        // message loop.
+                        //
+                        // The lock is taken only to get-or-create the channel.
+                        // Holding it across the loop was a deadlock, for two
+                        // separate reasons:
+                        //
+                        //  1. The loop takes a READ lock on the same RwLock to
+                        //     broadcast (the old `chat_state.read().await`).
+                        //     Tokio's RwLock is not reentrant and is
+                        //     write-preferring, so a read requested by a task
+                        //     that still holds the write guard never completes —
+                        //     the connection hung on its first message. The
+                        //     `drop(tx)` that was supposed to end the guard's
+                        //     life dropped a `&mut Sender` instead (a no-op the
+                        //     compiler flagged), and shadowing the guard did not
+                        //     release it either.
+                        //  2. The hub is process-global. One connection holding
+                        //     the write lock blocks every OTHER chat
+                        //     connection's join, so a single stuck client
+                        //     silenced the whole feature.
+                        //
+                        // Cloning the `Sender` also removes the lock from the
+                        // broadcast path entirely: the channel this connection
+                        // subscribed to is the one it broadcasts on, so the map
+                        // lookup it used to do was both unnecessary and a second
+                        // way to deadlock.
+                        let (tx, mut rx) = {
+                            let mut guard = chat_state.write().await;
+                            let sender = guard
+                                .entry(cid.to_string())
+                                .or_insert_with(|| broadcast::channel(128).0);
+                            (sender.clone(), sender.subscribe())
+                        };
 
                         let _ = sender
                             .send(Message::Text(
@@ -294,7 +321,7 @@ async fn handle_socket(
                             .await;
 
                         // Forward broadcasts to this socket.
-                        let mut send_task = tokio::spawn(async move {
+                        let send_task = tokio::spawn(async move {
                             while let Ok(msg) = rx.recv().await {
                                 if sender.send(Message::Text(msg.into())).await.is_err() {
                                     break;
@@ -350,11 +377,10 @@ async fn handle_socket(
                                     })
                                     .to_string();
 
-                                    let tx = chat_state.read().await;
-                                    if let Some(tx) = tx.get(&cid.to_string()) {
-                                        let _ = tx.send(outbound);
-                                    }
-                                    drop(tx);
+                                    // Broadcast on the channel this connection
+                                    // subscribed to — no lock, no map lookup, and
+                                    // no way to deadlock on the hub.
+                                    let _ = tx.send(outbound);
                                 }
                                 Message::Close(_) => break,
                                 _ => {}

@@ -417,7 +417,7 @@ async fn test_a_remote_upvote_leaves_a_post_as_a_local_one_does() {
         let status = deliver(&client, v, upvote(v, &post_url(&base, remote_post))).await;
         assert!(status.is_success(), "signed Like: {status}");
     }
-    let ranking_at_nine: Option<f32> =
+    let ranking_at_nine: Option<f64> =
         sqlx::query_scalar("SELECT ranking FROM post WHERE id = $1")
             .bind(remote_post)
             .fetch_one(&db)
@@ -443,13 +443,13 @@ async fn test_a_remote_upvote_leaves_a_post_as_a_local_one_does() {
         .expect("local vote failed");
     assert!(resp.status().is_success(), "local vote: {}", resp.status());
 
-    let remote_row: (i32, i32, i32, Option<f32>) =
+    let remote_row: (i32, i32, i32, Option<f64>) =
         sqlx::query_as("SELECT score, up_votes, down_votes, ranking FROM post WHERE id = $1")
             .bind(remote_post)
             .fetch_one(&db)
             .await
             .expect("read the remotely-voted post");
-    let local_row: (i32, i32, i32, Option<f32>) =
+    let local_row: (i32, i32, i32, Option<f64>) =
         sqlx::query_as("SELECT score, up_votes, down_votes, ranking FROM post WHERE id = $1")
             .bind(local_post)
             .fetch_one(&db)
@@ -506,7 +506,7 @@ async fn test_a_remote_upvote_on_a_reply_counts_and_ranks() {
     let actor = register_remote(&db, "reply_voter").await;
     let base = self_base(&client, &author).await;
 
-    let ranking_before: Option<f32> =
+    let ranking_before: Option<f64> =
         sqlx::query_scalar("SELECT ranking FROM post_reply WHERE id = $1")
             .bind(reply_id)
             .fetch_one(&db)
@@ -516,9 +516,12 @@ async fn test_a_remote_upvote_on_a_reply_counts_and_ranks() {
     let status = deliver(&client, &actor, upvote(&actor, &reply_url(&base, reply_id))).await;
     assert!(status.is_success(), "signed Like on a reply: {status}");
 
-    // `post_reply.ranking` is FLOAT4 while `post.ranking` is FLOAT8 — reading one as the
-    // other is a decode error, not a wrong number, which is how this fixture found out.
-    let (score, up_votes, ranking): (i32, i32, Option<f32>) =
+    // `post_reply.ranking` and `post.ranking` are both FLOAT8 (upstream declares
+    // them `db.Float`, and SQLAlchemy's `Float` is Postgres `double precision`).
+    // Reading one as the other is a decode error, not a wrong number, which is
+    // how this fixture found out — the reply's ranking was REAL and the post's
+    // was not, before migration 016 made both DOUBLE PRECISION.
+    let (score, up_votes, ranking): (i32, i32, Option<f64>) =
         sqlx::query_as("SELECT score, up_votes, ranking FROM post_reply WHERE id = $1")
             .bind(reply_id)
             .fetch_one(&db)

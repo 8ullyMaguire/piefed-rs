@@ -257,8 +257,8 @@ pub(crate) async fn update_comment_vote_counts(pool: &PgPool, comment_id: i64) -
             score      = COALESCE(sub.new_score, 0),
             up_votes   = COALESCE(sub.new_up, 0),
             down_votes = COALESCE(sub.new_down, 0),
-            ranking    = COALESCE(sub.new_score, 0)::real
-                         + (COALESCE(sub.new_up, 0) - COALESCE(sub.new_down, 0))::real * 0.1
+            ranking    = COALESCE(sub.new_score, 0)::double precision
+                         + (COALESCE(sub.new_up, 0) - COALESCE(sub.new_down, 0))::double precision * 0.1
         FROM (
             SELECT
                 SUM(value)                                    AS new_score,

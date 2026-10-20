@@ -88,6 +88,23 @@ const REQUIRED_COLUMN_TYPES: &[(&str, &str, &str)] = &[
     // pyfedi `77af2bc5bc3b_community_hashtag`: a hashtag, not a flag.
     ("community", "default_hashtag", "character varying"),
     ("community_flair", "default_hashtag", "character varying"),
+    // The float columns (migration 016). pyfedi declares them `db.Float`
+    // (`app/models.py:1042, 1043, 1741, 1742, 2854`), and SQLAlchemy's
+    // `Float` without a precision is Postgres `double precision` — NOT
+    // `real` (float4), which is what this port had.
+    //
+    // The width is not a cosmetic choice, and it is pinned here because two
+    // different failures came out of it:
+    //   * a float4 column read as `f64` is a DECODE ERROR in sqlx, so the
+    //     admin user list answered HTTP 500 on every call;
+    //   * a float4 column silently discards the 7-place rounding the port
+    //     deliberately mirrors from upstream, so the stored value was not
+    //     the computed value.
+    ("user", "reputation", "double precision"),
+    ("user", "attitude", "double precision"),
+    ("post", "ranking", "double precision"),
+    ("post", "ranking_scaled", "double precision"),
+    ("post_reply", "ranking", "double precision"),
 ];
 
 #[tokio::test]

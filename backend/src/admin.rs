@@ -266,7 +266,15 @@ pub async fn list_users(
 
     // Build dynamic WHERE clause via string concatenation (safe: param-bound)
     let mut where_clauses = Vec::new();
-    let mut param_idx = 1;
+    // The parameter numbering must match the ORDER the values are bound in:
+    // search, then banned, then limit, then offset. This used to start at 1
+    // and hand the first filter `$2`, so the statement asked Postgres for one
+    // more parameter than it was given and every request answered
+    // **HTTP 500 "bind message supplies 2 parameters, but prepared statement
+    // requires 3"** — the admin user list was broken on every call, and had
+    // no test, so nothing noticed. The sibling list endpoints (communities,
+    // instances) already numbered from 0; this one did not.
+    let mut param_idx = 0;
 
     if let Some(ref search) = params.search {
         param_idx += 1;
@@ -285,6 +293,12 @@ pub async fn list_users(
         "SELECT COUNT(*) FROM \"user\" u WHERE u.deleted = false {}",
         where_sql
     );
+
+    param_idx += 1;
+    let limit_idx = param_idx;
+    param_idx += 1;
+    let offset_idx = param_idx;
+
     let query_sql = format!(
         r#"
         SELECT u.id, u.user_name, u.email, u.banned, u.banned_until,
@@ -295,9 +309,7 @@ pub async fn list_users(
         ORDER BY u.created DESC
         LIMIT ${} OFFSET ${}
         "#,
-        where_sql,
-        param_idx + 1,
-        param_idx + 2
+        where_sql, limit_idx, offset_idx
     );
 
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -492,6 +504,30 @@ pub struct ReportListResponse {
     pub per_page: i64,
 }
 
+/// The report statuses this endpoint knows, and the column value each names.
+///
+/// **One definition, used by both the WHERE clause and the bind.** The two
+/// used to be written out separately — a `match` that pushed a clause for
+/// the four known statuses, and a separate `match` that chose the value to
+/// bind — and they disagreed for every status the first one did not know:
+/// an unknown status put no clause in the SQL but still bound a value, so
+/// the statement was given one parameter more than it had a placeholder for
+/// and **every request with an unrecognised `status` answered HTTP 500**
+/// ("bind message supplies 1 parameters, but prepared statement requires 0").
+///
+/// Returning `None` for an unknown status means "no filter" — which is what
+/// the caller asked for by sending something this endpoint does not
+/// recognise, and it is the same answer the SQL already gave.
+fn report_status_filter(status: &str) -> Option<i32> {
+    match status {
+        "new" => Some(0),
+        "escalated" => Some(1),
+        "resolved" => Some(3),
+        "discarded" => Some(-1),
+        _ => None,
+    }
+}
+
 pub async fn list_reports(
     auth: AuthUser,
     State(pool): State<PgPool>,
@@ -504,28 +540,12 @@ pub async fn list_reports(
     let mut where_clauses = Vec::new();
     let mut param_idx = 0;
 
-    // Status filter
-    if let Some(ref status) = params.status {
-        match status.as_str() {
-            "new" => {
-                param_idx += 1;
-                where_clauses.push(format!("AND r.status = ${}", param_idx));
-            }
-            "escalated" => {
-                param_idx += 1;
-                where_clauses.push(format!("AND r.status = ${}", param_idx));
-            }
-            "resolved" => {
-                param_idx += 1;
-                where_clauses.push(format!("AND r.status = ${}", param_idx));
-            }
-            "discarded" => {
-                param_idx += 1;
-                where_clauses.push(format!("AND r.status = ${}", param_idx));
-            }
-            "all" => {} // no filter
-            _ => {}
-        }
+    // Status filter. The value and the clause come from the SAME function, so
+    // a status that gets a clause is exactly the status that gets a bind.
+    let status_value = params.status.as_deref().and_then(report_status_filter);
+    if let Some(status_val) = status_value {
+        param_idx += 1;
+        where_clauses.push(format!("AND r.status = ${}", param_idx));
     }
 
     // Type filter
@@ -541,17 +561,9 @@ pub async fn list_reports(
 
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
 
-    if let Some(ref status) = params.status {
-        let status_val = match status.as_str() {
-            "new" => 0,
-            "escalated" => 1,
-            "resolved" => 3,
-            "discarded" => -1,
-            _ => 0,
-        };
-        if status.as_str() != "all" {
-            count_query = count_query.bind(status_val);
-        }
+    // The bind follows the clause: one definition, one value.
+    if let Some(status_val) = status_value {
+        count_query = count_query.bind(status_val);
     }
     if let Some(rt) = params.report_type {
         count_query = count_query.bind(rt);
@@ -559,38 +571,8 @@ pub async fn list_reports(
 
     let total: i64 = count_query.fetch_one(&pool).await?;
 
-    // Data query with JOINs for reporter/suspect info
-    param_idx = 0;
-    let mut data_where = Vec::new();
-
-    if let Some(ref status) = params.status {
-        match status.as_str() {
-            "new" => {
-                param_idx += 1;
-                data_where.push(format!("AND r.status = ${}", param_idx));
-            }
-            "escalated" => {
-                param_idx += 1;
-                data_where.push(format!("AND r.status = ${}", param_idx));
-            }
-            "resolved" => {
-                param_idx += 1;
-                data_where.push(format!("AND r.status = ${}", param_idx));
-            }
-            "discarded" => {
-                param_idx += 1;
-                data_where.push(format!("AND r.status = ${}", param_idx));
-            }
-            _ => {}
-        }
-    }
-    if let Some(rt) = params.report_type {
-        param_idx += 1;
-        data_where.push(format!("AND r.type = ${}", param_idx));
-    }
-
-    let data_where_sql = data_where.join(" ");
-
+    // The data query's placeholders are numbered from $1 as well (it is a
+    // separate statement), so the same where clause serves both.
     param_idx += 1;
     let limit_idx = param_idx;
     param_idx += 1;
@@ -601,22 +583,20 @@ pub async fn list_reports(
     // not describe the same report differently.
     let query_sql = format!(
         "{}        WHERE 1=1 {}\n        ORDER BY r.created_at DESC\n        LIMIT ${} OFFSET ${}",
-        crate::community::REPORT_ROW_SELECT, data_where_sql, limit_idx, offset_idx
+        crate::community::REPORT_ROW_SELECT, where_sql, limit_idx, offset_idx
     );
 
+    // Data query with JOINs for reporter/suspect info.
+    //
+    // The SAME where clause and the SAME bind order as the count query. The
+    // two used to be built separately — a second `match` for the status
+    // filter, duplicated verbatim — which is how the two drifted apart in
+    // the first place. They number their placeholders independently (both
+    // start at $1), so one clause and one bind list serve both.
     let mut data_query = sqlx::query_as::<_, ReportRow>(&query_sql);
 
-    if let Some(ref status) = params.status {
-        let status_val = match status.as_str() {
-            "new" => 0,
-            "escalated" => 1,
-            "resolved" => 3,
-            "discarded" => -1,
-            _ => 0,
-        };
-        if status.as_str() != "all" {
-            data_query = data_query.bind(status_val);
-        }
+    if let Some(status_val) = status_value {
+        data_query = data_query.bind(status_val);
     }
     if let Some(rt) = params.report_type {
         data_query = data_query.bind(rt);
