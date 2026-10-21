@@ -177,6 +177,13 @@ path = "integration/block_enforcement_tests.rs"
 name = "community_list_block_tests"
 path = "integration/community_list_block_tests.rs"
 
+# T0 federation — inbound QuoteRequest (FEP-044f) and the quote authorization
+# document it is answered with. Upstream handles QuoteRequest (routes.py:1854)
+# and this port's dispatch had no arm for it.
+[[test]]
+name = "t0_quote_request_tests"
+path = "integration/t0_quote_request_tests.rs"
+
 [dev-dependencies]
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", features = ["connect"] }

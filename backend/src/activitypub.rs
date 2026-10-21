@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -2295,6 +2295,146 @@ pub async fn community_featured(
     ))
 }
 
+/// GET /quote_boost_auth?stamp=<local_post_url>;<their_post_url> — the FEP-044f
+/// quote authorization document.
+///
+/// Upstream's `quote_boost_auth` (`app/activitypub/routes.py:2809-2842`) is the
+/// URL an `Accept` of a `QuoteRequest` points at: the peer dereferences it and
+/// gets a `QuoteAuthorization` naming the two objects — the local one being
+/// quoted (`interactionTarget`) and the peer's one doing the quoting
+/// (`interactingObject`).
+///
+/// The two ids travel in one `stamp` parameter, separated by `;`, and each is
+/// percent-encoded. Upstream splits on the **first** `;` and takes the rest as
+/// the second value.
+///
+/// The split has to happen on the RAW query string, before any decoding.
+/// Axum's `Query` extractor percent-decodes each value, so a `;` inside a
+/// url-encoded id (`%3B`) is already a literal `;` by the time the handler
+/// sees it — and the split lands in the middle of an id instead of between the
+/// two of them. The round trip then reports the wrong object, silently.
+///
+/// The raw string is read here and decoded by hand, once, per half.
+///
+/// A missing `stamp` is a 404, as upstream aborts 404 for it.
+pub async fn quote_boost_auth(RawQuery(query): RawQuery) -> impl IntoResponse {
+    let base = base_url();
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            [("content-type", "application/activity+json; charset=utf-8")],
+            Json(json!({ "error": "Not found" })),
+        )
+    };
+    // The raw `stamp` value, still percent-encoded. A `+` in a query string is
+    // a space, and an id may legitimately carry one, so it is kept as a space
+    // rather than left alone.
+    let stamp = query.as_deref().and_then(|q| raw_query_param(q, "stamp"));
+    let Some(stamp) = stamp else {
+        return not_found();
+    };
+    // Upstream: `local_post_id = stamp[:stamp.index(';')]`,
+    // `remote_post_id = stamp[stamp.index(';')+1:]` — split on the FIRST `;`.
+    let Some((local_raw, remote_raw)) = stamp.split_once(';') else {
+        return not_found();
+    };
+    let local_post_id = percent_decode(local_raw);
+    let remote_post_id = percent_decode(remote_raw);
+
+    let body = json!({
+        "@context": [
+            "https://www.w3.org/ns/activitystreams",
+            {
+                "gts": "https://gotosocial.org/ns#",
+                "QuoteAuthorization": {
+                    "@id": "https://w3id.org/fep/044f#QuoteAuthorization",
+                    "@type": "@id",
+                },
+                "interactingObject": {
+                    "@id": "gts:interactingObject",
+                },
+                "interactionTarget": {
+                    "@id": "gts:interactionTarget",
+                },
+            },
+        ],
+        "id": format!("{}/quote_boost_auth?stamp={};{}", base, url_encode(&local_post_id), url_encode(&remote_post_id)),
+        "type": "QuoteAuthorization",
+        "attributedTo": base,
+        "interactionTarget": local_post_id,
+        "interactingObject": remote_post_id,
+    });
+    (
+        StatusCode::OK,
+        [("content-type", "application/activity+json; charset=utf-8")],
+        Json(body),
+    )
+}
+
+/// Read one parameter out of a RAW query string, still percent-encoded.
+///
+/// The value is returned exactly as it appeared on the wire, minus the
+/// `name=` part. A `+` is left as a `+` — it is a space only after the
+/// standard form-decoding, which [`percent_decode`] does.
+fn raw_query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = match pair.split_once('=') {
+            Some(kv) => kv,
+            None => (pair, ""),
+        };
+        if key == name {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Percent-decode a value, leaving it as-is when it is not valid percent-encoding.
+///
+/// A `+` is a space, as in form encoding. Upstream's own `quote(url, safe='')`
+/// never produces one (it writes a space as `%20`), but a peer that form-encodes
+/// would, and an id with a space in it is what the `+` stands for.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encode a value the way upstream's `urllib.parse.quote(url, safe='')`
+/// does: everything except the unreserved set `A-Za-z0-9_.-~` is escaped, and
+/// a space becomes `%20` (not `+`).
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 /// GET /c/:name/moderators — moderator actor URLs
 pub async fn community_moderators(
     State(pool): State<PgPool>,
@@ -3085,6 +3225,260 @@ async fn handle_follow(
         pool,
         &activity_id,
         "Follow",
+        remote_actor.instance_id,
+        false,
+        Some(activity),
+        "processed",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Handle an inbound `QuoteRequest` (FEP-044f) — a remote actor asking to quote
+/// one of our posts.
+///
+/// Upstream's `process_quote_boost` (`app/activitypub/util.py:3441-3464`):
+///
+/// ```python
+/// post = Post.get_by_ap_id(post_ap)
+/// if post is None:
+///     post = PostReply.get_by_ap_id(post_ap)
+/// if post is not None and post.author.is_local():
+///     accept_activity = { ... "type": "Accept", "to": core_activity['actor'],
+///                          "object": core_activity,
+///                          "result": f"{SERVER_URL}/quote_boost_auth?stamp={quote(post.public_url())};{quote(their_post_ap)}" }
+///     to = find_actor_or_create_cached(core_activity['actor'])
+///     if to and to.instance.inbox:
+///         send_post_request(to.instance.inbox, accept_activity, post.author.private_key, ...)
+/// ```
+///
+/// Two details this port has to get right, because upstream's are easy to miss:
+///
+/// * **The quoted object is looked up by AP id, and a LOCAL post's AP id is a
+///   computed URL, not a stored one.** Upstream sets `post.ap_id =
+///   {SERVER_URL}/post/{id}` and `reply.ap_id = {SERVER_URL}/comment/{id}`
+///   (`app/models.py:2499, 2504, 3008`) and `Post.get_by_ap_id` matches on that
+///   column. This port publishes the same ids (`post_to_page` writes
+///   `{base}/post/{id}`) but does not store them in `post.ap_id` for a local
+///   post, so a lookup on that column alone can never find it — the same
+///   defect `handle_announce` had to work around for boosts. The lookup below
+///   therefore matches the column OR the id computed from the URL, and the
+///   computed form is what upstream's `get_by_ap_id` would have matched.
+/// * **The Accept is signed as the post's AUTHOR**, not as the community and
+///   not as the instance: the author is the one whose quote is being
+///   authorized. `ensure_signer_for_activity` signs as the activity's own
+///   `actor`, so the Accept's `actor` is the author's URL.
+///
+/// The `result` is the `QuoteAuthorization` document's URL — the peer
+/// dereferences it to learn which two objects the authorization is about. That
+/// route is [`quote_boost_auth`].
+async fn handle_quote_request(
+    pool: &PgPool,
+    activity: &Value,
+    remote_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let activity_id = activity
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // Upstream: `post_ap = core_activity['object']` — a bare string, the id of
+    // the post being quoted. `instrument['id']` is the REMOTE actor's own post,
+    // the one doing the quoting.
+    let quoted_ap_id = first_string(activity.get("object").unwrap_or(&Value::Null))
+        .unwrap_or_default();
+    let their_post_ap = activity
+        .get("instrument")
+        .and_then(|i| i.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if quoted_ap_id.is_empty() || their_post_ap.is_empty() {
+        log_activity(
+            pool,
+            &activity_id,
+            "QuoteRequest",
+            remote_actor.instance_id,
+            false,
+            Some(activity),
+            "missing_fields",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Find the quoted object: a post, or failing that a reply. The local id is
+    // derived from the URL as well as the column, because a local post's
+    // `ap_id` column is not populated with the id this instance publishes.
+    let post: Option<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, user_id FROM post WHERE (ap_id = $1 OR id = $2) AND deleted = FALSE",
+    )
+    .bind(&quoted_ap_id)
+    .bind(local_id_from(&quoted_ap_id, "/post/"))
+    .fetch_optional(pool)
+    .await?;
+    let reply: Option<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, user_id FROM post_reply WHERE ap_id = $1 OR id = $2",
+    )
+    .bind(&quoted_ap_id)
+    .bind(local_id_from(&quoted_ap_id, "/comment/"))
+    .fetch_optional(pool)
+    .await?;
+
+    let (kind, object_id, author_id) = match (post, reply) {
+        (Some((id, author)), None) => ("post", id, author),
+        (None, Some((id, author))) => ("reply", id, author),
+        // A post and a reply cannot share an id, so this is unreachable in
+        // practice; prefer the post, as upstream's `Post.get_by_ap_id` does.
+        (Some((id, author)), Some(_)) => ("post", id, author),
+        (None, None) => {
+            // Upstream: no post, no reply, no Accept — the activity is simply
+            // not about anything we hold.
+            log_activity(
+                pool,
+                &activity_id,
+                "QuoteRequest",
+                remote_actor.instance_id,
+                false,
+                Some(activity),
+                "ignored",
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let Some(author_id) = author_id else {
+        log_activity(
+            pool,
+            &activity_id,
+            "QuoteRequest",
+            remote_actor.instance_id,
+            false,
+            Some(activity),
+            "ignored",
+        )
+        .await?;
+        return Ok(());
+    };
+
+    // The author must be LOCAL: upstream's `post.author.is_local()`. Upstream's
+    // rule is `self.ap_id is None or self.ap_id.startswith(SERVER_URL)`
+    // (`app/models.py:3127`). This port's own equivalent — the one
+    // `find_local_actor_by_url` already uses — is `ap_id IS NULL`: a local
+    // actor's `ap_id` is empty and a remote actor's holds its own URL. The
+    // `instance_id` column is NOT the test: a local user's instance_id points
+    // at this instance's own row, so "has an instance" is true of every
+    // account, local or remote.
+    let author: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        r#"SELECT user_name, ap_public_url, ap_id FROM "user" WHERE id = $1"#,
+    )
+    .bind(author_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((author_name, author_ap_url, author_ap_id)) = author else {
+        log_activity(
+            pool,
+            &activity_id,
+            "QuoteRequest",
+            remote_actor.instance_id,
+            false,
+            Some(activity),
+            "ignored",
+        )
+        .await?;
+        return Ok(());
+    };
+    if author_ap_id.is_some() {
+        log_activity(
+            pool,
+            &activity_id,
+            "QuoteRequest",
+            remote_actor.instance_id,
+            false,
+            Some(activity),
+            "ignored",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let base = base_url();
+    let author_actor = author_ap_url
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| format!("{}/u/{}", base, author_name));
+
+    // The local object's own published id — the one the peer quoted and the one
+    // the authorization is about. A post is `{base}/post/{id}`, a reply
+    // `{base}/comment/{id}` (upstream's `profile_id()` for each).
+    let local_object_url = match kind {
+        "post" => format!("{}/post/{}", base, object_id),
+        _ => format!("{}/comment/{}", base, object_id),
+    };
+
+    // Upstream: `"result": f"{SERVER_URL}/quote_boost_auth?stamp={quote(post.public_url(), safe='')};{quote(their_post_ap, safe='')}"`
+    let stamp = format!(
+        "{};{}",
+        url_encode(&local_object_url),
+        url_encode(&their_post_ap)
+    );
+
+    let accept = json!({
+        "@context": [
+            "https://www.w3.org/ns/activitystreams",
+            {
+                "QuoteRequest": "https://w3id.org/fep/044f#QuoteRequest"
+            }
+        ],
+        "type": "Accept",
+        "to": remote_actor.ap_public_url.clone().unwrap_or_default(),
+        "id": format!("{}/activities/{}", base, gibberish(15)),
+        "actor": author_actor,
+        "object": activity,
+        "result": format!("{}/quote_boost_auth?stamp={}", base, stamp),
+    });
+
+    // Upstream: `to = find_actor_or_create_cached(core_activity['actor'])` then
+    // `to.instance.inbox` — the INSTANCE's inbox, not the actor's personal one.
+    // This port's `instance` row holds both, and the shared inbox is the one a
+    // peer expects for an activity about its actor; the actor's own inbox is
+    // the fallback for an instance with no shared inbox.
+    let requestor_domain = remote_actor
+        .ap_public_url
+        .as_deref()
+        .unwrap_or("")
+        .strip_prefix("https://")
+        .or_else(|| remote_actor.ap_public_url.as_deref().unwrap_or("").strip_prefix("http://"))
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("")
+        .to_string();
+    let inbox: Option<String> = if requestor_domain.is_empty() {
+        None
+    } else {
+        sqlx::query_scalar(
+            "SELECT COALESCE(NULLIF(shared_inbox, ''), NULLIF(inbox, '')) FROM instance WHERE domain = $1",
+        )
+        .bind(&requestor_domain)
+        .fetch_optional(pool)
+        .await?
+    };
+    let inbox = inbox
+        .or_else(|| remote_actor.ap_inbox_url.clone())
+        .unwrap_or_default();
+
+    if !inbox.is_empty() {
+        // Signed as the author: the Accept's `actor` IS the author, and
+        // `ensure_signer_for_activity` signs as the activity's own actor.
+        ensure_signer_for_activity(pool, &accept).await?;
+        let _ = send_queue::enqueue_activity(pool, &inbox, &accept, &author_actor).await;
+    }
+
+    log_activity(
+        pool,
+        &activity_id,
+        "QuoteRequest",
         remote_actor.instance_id,
         false,
         Some(activity),
@@ -5547,6 +5941,12 @@ pub async fn inbox(
         "Announce" => {
             handle_announce(&pool, &payload, &actor).await?;
         }
+        // Upstream's `QuoteRequest` (`routes.py:1854`) — FEP-044f, a remote actor
+        // asking to quote one of our posts. Upstream answers with an `Accept`
+        // whose `result` points at the quote-authorization document.
+        "QuoteRequest" => {
+            handle_quote_request(&pool, &payload, &actor).await?;
+        }
         "Create" | "Update" => {
             handle_create(&pool, &payload, &actor, &actor_type).await?;
         }
@@ -5650,6 +6050,9 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/c/{name}/followers", get(community_followers))
         .route("/c/{name}/featured", get(community_featured))
         .route("/c/{name}/moderators", get(community_moderators))
+        // The FEP-044f quote authorization document. An `Accept` of a
+        // `QuoteRequest` points its `result` here, and the peer dereferences it.
+        .route("/quote_boost_auth", get(quote_boost_auth))
         // The ids this instance publishes as objects: `post_to_page` writes
         // `{base}/post/{id}` as a post's own `id` and `reply_to_note` writes
         // `{base}/comment/{id}` for a reply. A peer dereferences what it was given.
