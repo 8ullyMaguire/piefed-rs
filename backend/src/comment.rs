@@ -43,7 +43,7 @@ pub struct ReportCommentRequest {
 pub struct CommentResponse {
     pub id: i64,
     pub post_id: i64,
-    pub user_id: i64,
+    pub user_id: Option<i64>,
     pub username: String,
     pub body: String,
     pub parent_id: Option<i64>,
@@ -98,8 +98,8 @@ pub struct PostInfo {
     pub id: i64,
     pub title: String,
     pub body: Option<String>,
-    pub community_id: i64,
-    pub user_id: i64,
+    pub community_id: Option<i64>,
+    pub user_id: Option<i64>,
     pub reply_count: i32,
     pub comments_enabled: bool,
 }
@@ -123,8 +123,8 @@ pub struct SuccessResponse {
 struct CommentRow {
     id: i64,
     post_id: i64,
-    user_id: i64,
-    community_id: i64,
+    user_id: Option<i64>,
+    community_id: Option<i64>,
     body: String,
     parent_id: Option<i64>,
     root_id: Option<i64>,
@@ -154,8 +154,8 @@ struct PostInfoRow {
     id: i64,
     title: String,
     body: Option<String>,
-    community_id: i64,
-    user_id: i64,
+    community_id: Option<i64>,
+    user_id: Option<i64>,
     reply_count: i32,
     comments_enabled: bool,
 }
@@ -236,7 +236,7 @@ async fn fetch_comment_with_username(
 
     let username: (String,) =
         sqlx::query_as(r#"SELECT COALESCE(user_name, '[deleted]') FROM "user" WHERE id = $1"#)
-            .bind(row.user_id)
+            .bind(&row.user_id)
             .fetch_optional(pool)
             .await?
             .unwrap_or(("[deleted]".to_string(),));
@@ -259,7 +259,7 @@ async fn fetch_comment_with_username(
 // Helper: check if user is banned from the community
 // ---------------------------------------------------------------------------
 
-async fn is_community_banned(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<bool> {
+async fn is_community_banned(pool: &PgPool, user_id: i64, community_id: Option<i64>) -> AppResult<bool> {
     let row = sqlx::query_as::<_, BoolRow>(
         r#"
         SELECT EXISTS(
@@ -376,7 +376,7 @@ pub async fn list_comments(
         .await?;
 
     // Batch-fetch usernames for all unique user_ids in the result
-    let user_ids: Vec<i64> = rows.iter().map(|r| r.user_id).collect();
+    let user_ids: Vec<i64> = rows.iter().filter_map(|r| r.user_id).collect();
     let username_map = if user_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -392,8 +392,9 @@ pub async fn list_comments(
     let comments: Vec<CommentResponse> = rows
         .iter()
         .map(|row| {
-            let username = username_map
-                .get(&row.user_id)
+            let username = row
+                .user_id
+                .and_then(|uid| username_map.get(&uid))
                 .cloned()
                 .unwrap_or_else(|| "[deleted]".to_string());
             row_to_response(row, &username, Some(&view))
@@ -719,7 +720,7 @@ pub async fn edit_comment(
     let (existing, _) = fetch_comment_with_username(&pool, comment_id).await?;
 
     // Must be the author
-    if existing.user_id != auth.user_id {
+    if existing.user_id != Some(auth.user_id) {
         return Err(AppError::Forbidden(
             "You can only edit your own comments".to_string(),
         ));
@@ -777,7 +778,7 @@ pub async fn delete_comment(
     }
 
     // Must be author or moderator
-    let is_author = existing.user_id == auth.user_id;
+    let is_author = existing.user_id == Some(auth.user_id);
     let is_mod = if is_author {
         false
     } else {
@@ -870,7 +871,7 @@ pub async fn lock_comment(
         comment_id,
         enable,
         auth.user_id,
-        Some(existing.community_id),
+        existing.community_id,
     )
     .await?;
 
@@ -1251,7 +1252,7 @@ mod tests {
         let resp = CommentResponse {
             id: 1,
             post_id: 10,
-            user_id: 5,
+            user_id: Some(5),
             username: "testuser".to_string(),
             body: "Hello world".to_string(),
             parent_id: None,

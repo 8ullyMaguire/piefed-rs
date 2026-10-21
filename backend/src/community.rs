@@ -854,7 +854,27 @@ pub async fn delete_community(
         .execute(&pool)
         .await?;
     } else {
-        // Hard delete: no content to preserve
+        // Hard delete: no *live* content to preserve.
+        //
+        // The posts are deleted with the community rather than left behind:
+        // `post.community_id` is `ON DELETE SET NULL`, so deleting the
+        // community row would orphan every post that referenced it, and an
+        // orphan post is a post with no community -- a row that no listing can
+        // show and no moderation query can find. Upstream deletes them
+        // together for the same reason (`Community.delete_dependencies`,
+        // `app/models.py`).
+        //
+        // `post_count` above counts only undeleted posts, so soft-deleted
+        // ones can still reference this community; they are removed here too,
+        // for the same reason.
+        sqlx::query("DELETE FROM post_reply WHERE post_id IN (SELECT id FROM post WHERE community_id = $1)")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM post WHERE community_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
         sqlx::query(r#"DELETE FROM community WHERE id = $1"#)
             .bind(id)
             .execute(&pool)
@@ -1931,11 +1951,24 @@ mod tests {
 // which only main.rs declares, and that is how five copies of this decision came to
 // exist: each was written where its first caller happened to be able to reach one.
 
+/// The community is taken as `impl Into<Option<i64>>` so that a caller holding
+/// a community id and a caller holding a nullable one both reach this one
+/// definition -- `From<T> for Option<T>` makes `i64` and `Option<i64>` both
+/// acceptable, so the nullable case cannot grow a second copy of the check.
+///
+/// A post or a reply can have no community: `post.community_id` and
+/// `post_reply.community_id` are `ON DELETE SET NULL`, so a row whose
+/// community was removed still exists and still has to be answerable. With no
+/// community there is no membership to be a moderator of, and the answer is
+/// false -- not an error, and not a moderator of community `-1`.
 pub(crate) async fn is_community_mod(
     pool: &PgPool,
     user_id: i64,
-    community_id: i64,
+    community_id: impl Into<Option<i64>>,
 ) -> AppResult<bool> {
+    let Some(community_id) = community_id.into() else {
+        return Ok(false);
+    };
     let row = sqlx::query_as::<_, BoolRow>(
         r#"
         SELECT EXISTS(

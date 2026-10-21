@@ -1220,6 +1220,7 @@ async fn comment_list(
         ))
         .bind(max)
         .bind(offset)
+        .bind(max)   // OFFSET value as third param
         .fetch_all(&pool)
         .await?
     };
@@ -1262,7 +1263,7 @@ async fn create_comment(
     .await?
     .ok_or_else(|| AppError::NotFound("post".into()))?;
     let post_community: Option<i64> = post.get("community_id");
-    let post_author: i64 = post.get("user_id");
+    let post_author: Option<i64> = post.get("user_id");
     let comments_enabled: Option<bool> = post.get("comments_enabled");
     if comments_enabled == Some(false) {
         return Err(AppError::Validation(
@@ -1325,13 +1326,13 @@ async fn edit_comment(
         .comment_id
         .ok_or_else(|| AppError::Validation("comment_id required".into()))?;
     let content = body.content.unwrap_or_default();
-    let owner: i64 = sqlx::query("SELECT user_id FROM post_reply WHERE id = $1")
+    let owner: Option<i64> = sqlx::query("SELECT user_id FROM post_reply WHERE id = $1")
         .bind(comment_id)
         .fetch_optional(&pool)
         .await?
         .ok_or_else(|| AppError::NotFound("comment".into()))?
         .get("user_id");
-    if owner != auth.user_id {
+    if owner != Some(auth.user_id) {
         return Err(AppError::Forbidden("You cannot edit this comment".into()));
     }
     sqlx::query("UPDATE post_reply SET body = $1, body_html = $2 WHERE id = $3")
@@ -1357,8 +1358,8 @@ async fn delete_comment(
         .fetch_optional(&pool)
         .await?
         .ok_or_else(|| AppError::NotFound("comment".into()))?;
-    let owner: i64 = row.get("user_id");
-    if owner != auth.user_id {
+    let owner: Option<i64> = row.get("user_id");
+    if owner != Some(auth.user_id) {
         return Err(AppError::Forbidden("You cannot delete this comment".into()));
     }
     sqlx::query("UPDATE post_reply SET deleted = TRUE WHERE id = $1")
@@ -1808,7 +1809,7 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
                u.avatar_id AS creator_avatar_id, u.cover_id AS creator_cover_id,
                p.title AS post_title
         FROM post_reply pr
-        JOIN "user" u ON u.id = pr.user_id
+        LEFT JOIN "user" u ON u.id = pr.user_id
         JOIN post p ON p.id = pr.post_id
         WHERE pr.id = $1
         "#,
@@ -1818,13 +1819,14 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
     .await?
     .ok_or_else(|| AppError::NotFound("comment".into()))?;
 
-    let creator_name: String = row.get("creator_name");
+    let creator_name: String = row.get::<Option<String>, _>("creator_name")
+        .unwrap_or_else(|| "[deleted]".to_string());
     let creator_ap_profile_id: Option<String> = row.get("creator_ap_profile_id");
     let creator_actor_id = creator_ap_profile_id
         .clone()
         .unwrap_or_else(|| format!("{}/u/{}", ap_base(), creator_name));
     let creator = json!({
-        "id": row.get::<i64, _>("creator_id"),
+        "id": row.get::<Option<i64>, _>("creator_id"),
         "user_name": creator_name,
         "title": row.get::<Option<String>, _>("creator_title").unwrap_or_default(),
         "banned": row.get::<Option<bool>, _>("creator_banned").unwrap_or(false),
@@ -1924,7 +1926,7 @@ async fn comment_view(pool: &PgPool, comment_id: i64, viewer: Option<i64>) -> Ap
 
     let comment = json!({
         "id": row.get::<i64, _>("id"),
-        "creator_id": row.get::<i64, _>("creator_id"),
+        "creator_id": row.get::<Option<i64>, _>("creator_id"),
         "post_id": row.get::<i64, _>("post_id"),
         "community_id": row.get::<Option<i64>, _>("community_id"),
         "parent_id": row.get::<Option<i64>, _>("parent_id"),

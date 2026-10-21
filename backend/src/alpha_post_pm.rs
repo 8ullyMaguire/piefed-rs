@@ -197,7 +197,7 @@ async fn comment_view(pool: &PgPool, comment_id: i64) -> AppResult<serde_json::V
     let comment = json!({
         "id": row.get::<i64, _>("id"),
         "post_id": row.get::<i64, _>("post_id"),
-        "user_id": row.get::<i64, _>("user_id"),
+        "user_id": row.get::<Option<i64>, _>("user_id"),
         "parent_id": row.get::<Option<i64>, _>("parent_id"),
         "body": row.get::<Option<String>, _>("body"),
         "body_html": row.get::<Option<String>, _>("body_html"),
@@ -210,7 +210,7 @@ async fn comment_view(pool: &PgPool, comment_id: i64) -> AppResult<serde_json::V
         "up_votes": row.get::<Option<i64>, _>("up_votes").unwrap_or(0),
         "down_votes": row.get::<Option<i64>, _>("down_votes").unwrap_or(0),
         "creator": json!({
-            "id": row.get::<i64, _>("user_id"),
+            "id": row.get::<Option<i64>, _>("user_id"),
             "user_name": row.get::<Option<String>, _>("creator_username"),
             "title": row.get::<Option<String>, _>("creator_title"),
         }),
@@ -224,7 +224,7 @@ fn post_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
     let id: i64 = r.get("id");
     let community_id: Option<i64> = r.get("community_id");
     let community_name: Option<String> = r.get("community_name");
-    let user_id: i64 = r.get("user_id");
+    let user_id: Option<i64> = r.get("user_id");
     let author_username: Option<String> = r.get("author_username");
     let community = json!({
         "id": community_id,
@@ -674,8 +674,8 @@ async fn edit_post(
 ) -> AppResult<Json<serde_json::Value>> {
     let post_id = body.post_id;
     let row = fetch_post_row(&pool, post_id).await?;
-    let owner: i64 = row.get("user_id");
-    if owner != auth.user_id {
+    let owner: Option<i64> = row.get("user_id");
+    if owner != Some(auth.user_id) {
         return Err(AppError::Forbidden("Not your post".into()));
     }
     let mut sets: Vec<String> = vec![];
@@ -740,14 +740,14 @@ async fn delete_post(
 ) -> AppResult<Json<serde_json::Value>> {
     let post_id = body.post_id;
     let row = fetch_post_row(&pool, post_id).await?;
-    let owner: i64 = row.get("user_id");
+    let owner: Option<i64> = row.get("user_id");
     let community_id: Option<i64> = row.get("community_id");
     let is_mod = match community_id {
         Some(cid) => crate::community::is_community_mod(&pool, auth.user_id, cid).await?,
         None => false,
     };
     let is_admin = require_admin_user(&pool, auth.user_id).await.is_ok();
-    if owner != auth.user_id && !is_mod && !is_admin {
+    if owner != Some(auth.user_id) && !is_mod && !is_admin {
         return Err(AppError::Forbidden("Not your post".into()));
     }
     sqlx::query("UPDATE post SET deleted = TRUE WHERE id = $1")
@@ -766,7 +766,7 @@ async fn report_post(
     let post_id = body.post_id;
     let row = fetch_post_row(&pool, post_id).await?;
     let community_id: Option<i64> = row.get("community_id");
-    let post_creator: i64 = row.get("user_id");
+    let post_creator: Option<i64> = row.get("user_id");
     let reason = body.reason.unwrap_or_default();
     let report_id: i64 = sqlx::query_scalar::<_, i64>(
         r#"

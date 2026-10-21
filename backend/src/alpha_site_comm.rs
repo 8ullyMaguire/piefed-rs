@@ -585,8 +585,8 @@ async fn alpha_search(
                 "id": r.get::<i64, _>("id"),
                 "name": r.get::<String, _>("title"),
                 "body": r.get::<Option<String>, _>("body"),
-                "community": {"id": r.get::<i64, _>("community_id"), "name": r.get::<String, _>("community_name")},
-                "creator": {"id": r.get::<i64, _>("user_id"), "name": r.get::<String, _>("author_name")},
+                "community": {"id": r.get::<Option<i64>, _>("community_id"), "name": r.get::<String, _>("community_name")},
+                "creator": {"id": r.get::<Option<i64>, _>("user_id"), "name": r.get::<String, _>("author_name")},
                 "published": r.get::<DateTime<Utc>, _>("created_at"),
             })
         })
@@ -651,7 +651,7 @@ async fn alpha_search(
             json!({
                 "id": r.get::<i64, _>("id"),
                 "content": r.get::<Option<String>, _>("body"),
-                "creator": {"id": r.get::<i64, _>("user_id"), "name": r.get::<String, _>("author_name")},
+                "creator": {"id": r.get::<Option<i64>, _>("user_id"), "name": r.get::<String, _>("author_name")},
                 "post_id": r.get::<i64, _>("post_id"),
                 "published": r.get::<DateTime<Utc>, _>("created_at"),
             })

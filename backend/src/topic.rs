@@ -510,7 +510,7 @@ pub async fn topic_posts(
                 "body_html": r.get::<Option<String>, _>("body_html"),
                 "url": r.get::<Option<String>, _>("url"),
                 "slug": r.get::<Option<String>, _>("slug"),
-                "community_id": r.get::<i64, _>("community_id"),
+                "community_id": r.get::<Option<i64>, _>("community_id"),
                 "community_name": r.get::<Option<String>, _>("community_name"),
                 "user_id": r.get::<Option<i64>, _>("user_id"),
                 "author_username": r.get::<Option<String>, _>("author_username"),

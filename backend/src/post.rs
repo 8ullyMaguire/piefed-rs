@@ -37,7 +37,7 @@ pub struct PostResponse {
     pub body_html: Option<String>,
     pub url: Option<String>,
     pub slug: Option<String>,
-    pub community_id: i64,
+    pub community_id: Option<i64>,
     pub community_name: Option<String>,
     pub user_id: Option<i64>,
     pub author_username: Option<String>,
@@ -413,10 +413,17 @@ pub(crate) async fn set_reply_state(
 
 // ---------------------------------------------------------------------------
 
-async fn require_community_mod(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
+async fn require_community_mod(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: impl Into<Option<i64>>,
+) -> AppResult<()> {
     // The crate's one moderator check. It reads the same `role >= 2` member row AND the
     // community's owner, a branch this copy lacked: an owner whose row is missing was
     // refused here while every other surface admitted them.
+    //
+    // A post with no community has no moderator, so the check refuses -- and
+    // says so with the same error it uses for any other refusal.
     if crate::community::is_community_mod(pool, user_id, community_id).await? {
         Ok(())
     } else {
@@ -428,7 +435,7 @@ async fn require_community_mod_or_author(
     pool: &PgPool,
     user_id: i64,
     post_user_id: Option<i64>,
-    community_id: i64,
+    community_id: Option<i64>,
 ) -> AppResult<()> {
     // Author can always edit their own post
     if Some(user_id) == post_user_id {
@@ -976,11 +983,16 @@ impl ThreadView {
     /// Resolve the view from a post id, for handlers that hold a reply and not
     /// its community.
     pub async fn for_post(pool: &PgPool, viewer: Option<i64>, post_id: i64) -> AppResult<Self> {
+        // `post.community_id` is nullable (`ON DELETE SET NULL`), so the column
+        // itself can be NULL: the scalar has to be read as `Option<i64>` and
+        // then flattened, or the decode of a NULL into `i64` fails the request
+        // for a post whose community was deleted.
         let community_id: Option<i64> =
-            sqlx::query_scalar("SELECT community_id FROM post WHERE id = $1")
+            sqlx::query_scalar::<_, Option<i64>>("SELECT community_id FROM post WHERE id = $1")
                 .bind(post_id)
                 .fetch_optional(pool)
-                .await?;
+                .await?
+                .flatten();
         Self::for_community(pool, viewer, community_id).await
     }
 
@@ -1014,6 +1026,36 @@ pub async fn move_post_to_community(
         .bind(post_id)
         .execute(pool)
         .await?;
+
+    // The replies move with the post.
+    //
+    // Upstream's `Post.move_to` does exactly this (`app/models.py:2796`):
+    //
+    //     db.session.execute(text('UPDATE post_reply SET community_id = :community_id,
+    //                             instance_id = :instance_id WHERE post_id = :post_id'), ...)
+    //
+    // A reply carries its own copy of the community id, and a reply left behind
+    // pointing at the old community is a reply that no listing of the new
+    // community can find and no moderation query of the old one can reach --
+    // the same orphan shape this file's other half guards against, reached by
+    // a different door. The instance id moves with it for the same reason: it
+    // is the reply's copy of the community's instance, and the instance-block
+    // filter reads it as a `not_in`, so a stale value filters the reply
+    // against the wrong instance's blocks.
+    let target_instance_id: Option<i64> =
+        sqlx::query_scalar("SELECT instance_id FROM community WHERE id = $1")
+            .bind(target_community_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    sqlx::query(
+        "UPDATE post_reply SET community_id = $1, instance_id = $2 WHERE post_id = $3",
+    )
+    .bind(target_community_id)
+    .bind(target_instance_id)
+    .bind(post_id)
+    .execute(pool)
+    .await?;
 
     let reason =
         format!("Moved from community {source_community_id} to community {target_community_id}");

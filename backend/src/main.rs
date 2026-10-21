@@ -134,7 +134,7 @@ async fn main() {
         .route("/{id}/bookmark", axum_post(post::toggle_bookmark))
         .route("/{id}/translate", axum_post(post::translate_post))
         .route("/{id}/cross-posts", get(post::cross_posts))
-        .route("/move", axum_post(post_move::move_post))
+        .route("/{id}/move", axum_post(post_move::move_post))
         .route("/schedule", axum_post(scheduled_post::schedule))
         .route("/scheduled", get(scheduled_post::list_scheduled))
         .route(
