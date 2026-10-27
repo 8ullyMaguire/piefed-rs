@@ -834,6 +834,37 @@ pub async fn unfollow_user(
         .bind(auth.user_id)
         .execute(&pool)
         .await?;
+
+        // ── ActivityPub: withdraw the Follow we announced ──
+        //
+        // The Follow went out when the follow was made (`follow_user` calls
+        // `enqueue_follow`). Upstream withdraws it the same way
+        // (`app/shared/tasks/follows.py:145`): an `Undo` whose object is the
+        // original Follow. Without this, the peer keeps the subscription and
+        // keeps delivering this user's posts to them.
+        let target_ap_url: Option<String> =
+            sqlx::query_scalar("SELECT ap_public_url FROM \"user\" WHERE id = $1")
+                .bind(target)
+                .fetch_optional(&pool)
+                .await?;
+        if let Some(target_ap_url) = target_ap_url.filter(|u| !u.is_empty()) {
+            if let Err(e) = crate::activitypub::enqueue_undo_follow(
+                &pool,
+                auth.user_id,
+                &target_ap_url,
+                crate::activitypub::TargetKind::User,
+            )
+            .await
+            {
+                // The follow is already gone locally; a failed notice is a
+                // delivery problem, not a failed request.
+                tracing::warn!(
+                    target = %target_ap_url,
+                    error = %e,
+                    "unfollow applied locally but its ActivityPub Undo could not be queued"
+                );
+            }
+        }
     }
 
     Ok(Json(FollowUserResponse {

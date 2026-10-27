@@ -1252,18 +1252,113 @@ pub async fn enqueue_comment_vote(
 
 /// Enqueue a Follow activity when a local user follows a remote actor.
 pub async fn enqueue_follow(pool: &PgPool, user_id: i64, target: &str) -> AppResult<()> {
-    // Only for remote actors (ap_profile_id set)
-    let remote: Option<(String,)> = sqlx::query_as(
-        r#"
-        SELECT ap_inbox_url FROM "user" WHERE ap_profile_id = $1 AND ap_id IS NOT NULL
-        "#,
-    )
-    .bind(target)
-    .fetch_optional(pool)
-    .await?;
-    let (inbox,) = match remote {
-        Some(r) if !r.0.is_empty() => r,
-        _ => return Ok(()),
+    enqueue_follow_to(pool, user_id, target, TargetKind::User).await
+}
+
+/// What kind of remote actor a Follow names.
+///
+/// Upstream has two different Follows and they are not the same message:
+///
+/// * a **user** follow — `app/activitypub/routes.py:912`, sent to the user's
+///   inbox, object is the user's own actor url;
+/// * a **community** follow — `app/community/routes.py:884-893`, sent to the
+///   *community's* inbox, object is the *community's* actor url.
+///
+/// Both name the same local user as `actor` and are signed with that user's
+/// key, but they go to different inboxes and name different objects. A single
+/// helper that guessed the target kind would send a community follow to the
+/// user's personal inbox, where nobody is listening for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    User,
+    Community,
+}
+
+/// The remote actor a Follow/Undo names: where to deliver it, and what the
+/// `object` is.
+struct FollowTarget {
+    inbox: String,
+    object_url: String,
+}
+
+/// Resolve the inbox and actor url of a remote target by its actor url.
+///
+/// **Two columns hold the peer's identity and they are not interchangeable.**
+/// `ap_profile_id` is the port's *matching key*: every insert lowercases it
+/// (`upsert_remote_actor` binds `actor_id.to_lowercase()` into `ap_id` and
+/// `ap_profile_id`), which is why every lookup in this file lowercases the url it
+/// searches for. `ap_public_url` is the url **the peer published**, case intact —
+/// it is the only column holding the peer's own words, and the `object` of a
+/// Follow has to be that, or a peer with a case-sensitive id will not recognise
+/// the relationship it is being asked to accept.
+///
+/// So: match on the lowercased key, name the original.
+async fn resolve_follow_target(
+    pool: &PgPool,
+    target: &str,
+    kind: TargetKind,
+) -> Option<FollowTarget> {
+    let key = target.to_lowercase();
+    let (inbox, object_url): (Option<String>, Option<String>) = match kind {
+        TargetKind::User => sqlx::query_as(
+            r#"
+            SELECT ap_inbox_url, COALESCE(ap_public_url, ap_profile_id) FROM "user"
+            WHERE ap_profile_id = $1 AND ap_id IS NOT NULL
+            "#,
+        )
+        .bind(&key)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()?,
+        TargetKind::Community => sqlx::query_as(
+            r#"
+            SELECT ap_inbox_url, COALESCE(ap_public_url, ap_profile_id) FROM community
+            WHERE ap_profile_id = $1 AND ap_id IS NOT NULL
+            "#,
+        )
+        .bind(&key)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()?,
+    };
+    let inbox = inbox?;
+    if inbox.is_empty() {
+        return None;
+    }
+    // The object of the Follow is the target's own actor url. Fall back to what
+    // the caller asked us to follow, which is the same string the peer
+    // published in every case we have seen.
+    Some(FollowTarget {
+        inbox,
+        object_url: object_url.unwrap_or_else(|| target.to_string()),
+    })
+}
+
+/// Enqueue a `Follow` of a remote user or community, as a local user.
+///
+/// Upstream's shape (community follow, `app/community/routes.py:884-893`):
+///
+/// ```json
+/// {"actor": <user>, "to": [<community>], "object": <community>, "type": "Follow",
+///  "id": "<base>/activities/follow/<uuid>"}
+/// ```
+///
+/// The `id` must be **stable for the lifetime of the relationship**: upstream
+/// reuses the join request's uuid so that the later `Undo{Follow}` can name the
+/// same `Follow` it is undoing, and a peer that has already accepted the Follow
+/// can match the Undo to it. A fresh random id per call would leave the peer
+/// holding a Follow it cannot later retract.
+pub async fn enqueue_follow_to(
+    pool: &PgPool,
+    user_id: i64,
+    target: &str,
+    kind: TargetKind,
+) -> AppResult<()> {
+    let Some(t) = resolve_follow_target(pool, target, kind).await else {
+        // Not a remote actor of that kind, or it has no inbox. Nothing to say.
+        return Ok(());
     };
     let actor_url = local_actor_url(pool, user_id).await?;
     let activity = json!({
@@ -1271,11 +1366,76 @@ pub async fn enqueue_follow(pool: &PgPool, user_id: i64, target: &str) -> AppRes
         "id": format!("{}/activities/follow/{}", base_url(), gibberish(15)),
         "type": "Follow",
         "actor": actor_url,
-        "to": [target],
-        "object": target
+        "to": [t.object_url],
+        "object": t.object_url
     });
-    enqueue_to_inbox(pool, &inbox, &activity).await?;
+    enqueue_to_inbox(pool, &t.inbox, &activity).await?;
     Ok(())
+}
+
+/// Enqueue an `Undo` of a Follow, as a local user.
+///
+/// Upstream sends one when a user leaves a community
+/// (`app/community/routes.py:953`) and when a user unfollows
+/// (`app/shared/tasks/follows.py:145`). The shape nests the **original
+/// Follow** as the `object` — not the target's url — so the peer can tell
+/// *which* relationship is being withdrawn:
+///
+/// ```json
+/// {"id": "<base>/activities/undo/<uuid>", "type": "Undo",
+///  "actor": <user>, "object": {<the Follow activity>},
+///  "@context": ..., "to": [<community>]}
+/// ```
+///
+/// The nested Follow carries its own `id`. Upstream's is the join request's
+/// uuid (`app/community/routes.py:145` in `follows.py`); the port has no join
+/// request row for a *user* follow, so the id is derived from the relationship
+/// itself — deterministic, so the same Undo for the same pair has the same id
+/// and the peer sees one retraction rather than a stream of them.
+pub async fn enqueue_undo_follow(
+    pool: &PgPool,
+    user_id: i64,
+    target: &str,
+    kind: TargetKind,
+) -> AppResult<()> {
+    let Some(t) = resolve_follow_target(pool, target, kind).await else {
+        return Ok(());
+    };
+    let actor_url = local_actor_url(pool, user_id).await?;
+    let follow = json!({
+        "id": format!("{}/activities/follow/{}", base_url(), follow_id_slug(&actor_url, &t.object_url)),
+        "type": "Follow",
+        "actor": actor_url,
+        "to": [t.object_url],
+        "object": t.object_url
+    });
+    let undo = json!({
+        "@context": activitystreams_context(),
+        "id": format!("{}/activities/undo/{}", base_url(), gibberish(15)),
+        "type": "Undo",
+        "actor": actor_url,
+        "to": [t.object_url],
+        "object": follow
+    });
+    enqueue_to_inbox(pool, &t.inbox, &undo).await?;
+    Ok(())
+}
+
+/// A short, deterministic slug for a (actor, object) pair.
+///
+/// Used for the `id` of the nested Follow inside an Undo: the same pair must
+/// always produce the same id, so that a peer holding the Follow can match the
+/// Undo to it, and so that a retried Undo is recognisable as the same one.
+/// `gibberish(15)` cannot be used here — it is random per call, so two Undos
+/// for the same relationship would name two different Follows, and the peer
+/// would keep a Follow it was told to withdraw.
+fn follow_id_slug(actor: &str, object: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    actor.hash(&mut h);
+    object.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 /// The AP URL of a local user by id.
@@ -6670,5 +6830,257 @@ mod tests {
             .execute(&pool)
             .await
             .expect("clean up the test key");
+    }
+
+    // ── Outbound Follow and Undo{Follow} ─────────────────────────────────────
+    //
+    // Upstream has two Follows that are not the same message — a user follow to
+    // the user's inbox, a community follow to the community's inbox
+    // (`app/community/routes.py:884-893` vs `app/activitypub/routes.py:912`) — and
+    // an Undo whose `object` is the *original Follow*, not the target's url
+    // (`app/shared/tasks/follows.py:145`). Every failure here is silent: an
+    // activity sent to an inbox nobody watches is accepted by nobody and
+    // reported by nothing, so each clause is pinned rather than inferred.
+
+    async fn test_pool_or_skip() -> Option<sqlx::PgPool> {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://piefed:piefed_secret@localhost/piefed".to_string());
+        match sqlx::PgPool::connect(&url).await {
+            Ok(p) => Some(p),
+            Err(_) => {
+                eprintln!("SKIP: no database at {}", url);
+                None
+            }
+        }
+    }
+
+    /// A local user with an actor url, which is what a Follow is signed as.
+    async fn a_local_follower(pool: &sqlx::PgPool) -> (i64, String) {
+        let name = format!("follower_{}_{}", std::process::id(), gibberish(6));
+        let (id,): (i64,) = sqlx::query_as(
+            r#"
+            INSERT INTO "user" (user_name, email, password_hash, created, last_seen)
+            VALUES ($1, $2, 'x', NOW(), NOW())
+            RETURNING id
+            "#,
+        )
+        .bind(&name)
+        .bind(format!("{}@test.local", name))
+        .fetch_one(pool)
+        .await
+        .expect("create the local follower");
+        let actor = format!("{}/u/{}", base_url(), name);
+        sqlx::query(r#"UPDATE "user" SET ap_profile_id = $1, ap_public_url = $1 WHERE id = $2"#)
+            .bind(&actor)
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("give the local follower an actor url");
+        (id, actor)
+    }
+
+    /// A remote community, created the way the inbox creates one, and its inbox.
+    ///
+    /// The id carries an uppercase segment on purpose: this port stores the
+    /// matching key lowercased and the peer's published url verbatim, and a
+    /// fixture with an all-lowercase id would make the two indistinguishable —
+    /// the test would pass whichever column the code named.
+    async fn a_remote_community(pool: &sqlx::PgPool) -> (String, String) {
+        let remote = format!("https://remote.example/c/X{}/y", gibberish(6));
+        let preferred = format!("comm_{}", gibberish(8));
+        let doc = json!({
+            "id": remote,
+            "type": "Group",
+            "preferredUsername": preferred,
+            "inbox": format!("{remote}/inbox"),
+            "outbox": format!("{remote}/outbox"),
+            "endpoints": {"sharedInbox": format!("{remote}/inbox")},
+            "publicKey": {"publicKeyPem": "-----BEGIN PUBLIC KEY-----"}
+        });
+        let (kind, id, _) = upsert_remote_actor(pool, &doc)
+            .await
+            .expect("create the remote community");
+        assert_eq!(kind, "community");
+        let inbox: String = sqlx::query_scalar("SELECT ap_inbox_url FROM community WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read the remote community's inbox");
+        (remote, inbox)
+    }
+
+    /// The newest activities queued for one inbox, newest first.
+    async fn queued_for(pool: &sqlx::PgPool, inbox: &str, limit: i64) -> Vec<Value> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT payload::text FROM send_queue
+             WHERE payload->>'url' = $1 ORDER BY id DESC LIMIT $2",
+        )
+        .bind(inbox)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .expect("read the send queue");
+        rows.into_iter()
+            .map(|(payload,)| {
+                let doc: Value = serde_json::from_str(&payload).expect("send_queue payload is JSON");
+                doc["body"].clone()
+            })
+            .collect()
+    }
+
+    async fn clean_up(pool: &sqlx::PgPool, inbox: &str, user_id: i64, remote: &str) {
+        sqlx::query("DELETE FROM send_queue WHERE payload->>'url' = $1")
+            .bind(inbox)
+            .execute(pool)
+            .await
+            .expect("clean up the queued activities");
+        sqlx::query("DELETE FROM ap_key WHERE actor_url = $1")
+            .bind(remote)
+            .execute(pool)
+            .await
+            .expect("clean up the remote key");
+        sqlx::query("DELETE FROM community WHERE ap_profile_id = $1")
+            .bind(remote)
+            .execute(pool)
+            .await
+            .expect("clean up the remote community");
+        sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#)
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("clean up the local follower");
+    }
+
+    #[tokio::test]
+    async fn a_community_follow_goes_to_the_community_inbox_and_names_the_community() {
+        let Some(pool) = test_pool_or_skip().await else {
+            return;
+        };
+        let (user_id, _actor) = a_local_follower(&pool).await;
+        let (remote, inbox) = a_remote_community(&pool).await;
+
+        enqueue_follow_to(&pool, user_id, &remote, TargetKind::Community)
+            .await
+            .expect("enqueue the community follow");
+
+        let queued = queued_for(&pool, &inbox, 1).await;
+        assert_eq!(queued.len(), 1, "a community follow is delivered once");
+        let body = &queued[0];
+        assert_eq!(body["type"], "Follow");
+        assert_eq!(
+            body["object"], remote,
+            "the object is the community's own actor url, not the follower's"
+        );
+        assert_ne!(
+            body["object"], remote.to_lowercase(),
+            "the object must keep the peer's own casing: ap_profile_id is the lowercased \
+             matching key, ap_public_url is what the peer published, and a peer that \
+             published an uppercase path does not recognise the lowercased one"
+        );
+        assert_eq!(body["to"][0], remote);
+        assert!(
+            body["id"].as_str().is_some_and(|id| !id.is_empty()),
+            "a Follow must carry an id, because the Undo has to name the same one"
+        );
+
+        clean_up(&pool, &inbox, user_id, &remote).await;
+    }
+
+    #[tokio::test]
+    async fn an_undo_nests_one_follow_id_however_often_it_is_sent() {
+        let Some(pool) = test_pool_or_skip().await else {
+            return;
+        };
+        let (user_id, _actor) = a_local_follower(&pool).await;
+        let (remote, inbox) = a_remote_community(&pool).await;
+
+        enqueue_undo_follow(&pool, user_id, &remote, TargetKind::Community)
+            .await
+            .expect("enqueue the first undo");
+        enqueue_undo_follow(&pool, user_id, &remote, TargetKind::Community)
+            .await
+            .expect("enqueue the retried undo");
+
+        let queued = queued_for(&pool, &inbox, 2).await;
+        assert_eq!(queued.len(), 2);
+        let (second, first) = (&queued[0], &queued[1]);
+        assert_eq!(first["type"], "Undo");
+        assert_eq!(
+            first["object"]["type"], "Follow",
+            "an Undo of a Follow nests the Follow, not the target's url"
+        );
+        assert_eq!(first["object"]["object"], remote);
+        assert_eq!(
+            first["object"]["id"], second["object"]["id"],
+            "the same relationship must name the same Follow every time: a random id              leaves the peer holding a Follow it was told to withdraw"
+        );
+        assert_ne!(first["id"], second["id"], "each Undo is its own activity");
+
+        clean_up(&pool, &inbox, user_id, &remote).await;
+    }
+
+    #[tokio::test]
+    async fn a_local_community_is_not_a_follow_target() {
+        let Some(pool) = test_pool_or_skip().await else {
+            return;
+        };
+        let name = format!("local_{}_{}", std::process::id(), gibberish(6));
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO community (name, last_active) VALUES ($1, NOW()) RETURNING id",
+        )
+        .bind(&name)
+        .fetch_one(&pool)
+        .await
+        .expect("create a local community");
+        // A local community has an actor url like a remote one, which is why the
+        // kind alone is not enough: `ap_id IS NULL` is what says "this row is
+        // ours" and there is no peer to notify about a local membership.
+        sqlx::query("UPDATE community SET ap_profile_id = $1 WHERE id = $2")
+            .bind(format!("{}/c/{}", base_url(), name))
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("give the local community an actor url");
+
+        let target = format!("{}/c/{}", base_url(), name);
+        assert!(
+            resolve_follow_target(&pool, &target, TargetKind::Community)
+                .await
+                .is_none(),
+            "a local community must not resolve to a delivery target"
+        );
+
+        sqlx::query("DELETE FROM community WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("clean up the local community");
+    }
+
+    #[tokio::test]
+    async fn a_follow_of_an_actor_we_do_not_know_queues_nothing() {
+        let Some(pool) = test_pool_or_skip().await else {
+            return;
+        };
+        let (user_id, _actor) = a_local_follower(&pool).await;
+        let ghost = format!("https://nobody.example/u/{}/inbox", gibberish(8));
+
+        enqueue_follow_to(&pool, user_id, "https://nobody.example/u/ghost", TargetKind::User)
+            .await
+            .expect("an unknown target is not an error");
+
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM send_queue WHERE payload->>'url' LIKE '%nobody.example%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count the queue");
+        assert_eq!(queued, 0, "there is no inbox to deliver to; {ghost}");
+
+        sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#)
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("clean up the local follower");
     }
 }

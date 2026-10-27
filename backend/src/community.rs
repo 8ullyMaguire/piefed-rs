@@ -246,6 +246,93 @@ async fn fetch_community_by_id(pool: &PgPool, id: i64) -> AppResult<CommunityRow
     .ok_or_else(|| AppError::NotFound("Community not found".into()))
 }
 
+/// The remote identity of a community, if it is a mirrored (remote) one.
+///
+/// Returns the actor url the peer published and the inbox to deliver to. A
+/// **local** community has `ap_id IS NULL` and neither — there is nobody to
+/// tell.
+async fn community_remote_identity(
+    pool: &PgPool,
+    id: i64,
+) -> AppResult<Option<(String, String)>> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT ap_id, ap_profile_id, ap_inbox_url FROM community WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((ap_id, profile, inbox)) = row else {
+        return Ok(None);
+    };
+    if ap_id.is_none() {
+        // A local community: membership is local bookkeeping, no peer to notify.
+        return Ok(None);
+    }
+    let Some(inbox) = inbox.filter(|i| !i.is_empty()) else {
+        return Ok(None);
+    };
+    // The url the peer published for itself is what a Follow must name back to
+    // it. `ap_profile_id` is that url; `ap_public_url` is what this instance
+    // computed for the peer, which is the same string in practice but is not
+    // guaranteed to be.
+    let object = profile
+        .or(ap_id)
+        .ok_or_else(|| anyhow::anyhow!("remote community has no actor url"))?;
+    Ok(Some((object, inbox)))
+}
+
+/// Tell a remote community that a local user joined it, or left it.
+///
+/// Upstream sends a `Follow` when a local user joins a remote community
+/// (`app/community/routes.py:884-893`) and an `Undo{Follow}` when they leave
+/// (`app/community/routes.py:947-957`). Without these, the membership row
+/// exists here and the remote community never learns of it — the peer's copy
+/// of the subscriber list stays wrong, and the peer keeps delivering posts to
+/// a user who has left.
+///
+/// A failure to enqueue is **not** a failure of the join: the local effect has
+/// already happened and is committed. Upstream sends the activity *after*
+/// committing the membership too (`app/community/routes.py:881-893`), and
+/// treats a failed send as a delivery problem, not a request failure. So the
+/// error is logged and the local action stands.
+async fn announce_community_membership_change(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: i64,
+    joined: bool,
+) {
+    let identity = match community_remote_identity(pool, community_id).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(
+                community_id,
+                error = %e,
+                "could not read the remote identity of the community to notify"
+            );
+            return;
+        }
+    };
+    let (object, _inbox) = identity;
+    let kind = crate::activitypub::TargetKind::Community;
+    let result = if joined {
+        crate::activitypub::enqueue_follow_to(pool, user_id, &object, kind).await
+    } else {
+        crate::activitypub::enqueue_undo_follow(pool, user_id, &object, kind).await
+    };
+    if let Err(e) = result {
+        tracing::warn!(
+            community_id,
+            user_id,
+            joined,
+            error = %e,
+            "membership change applied locally but its ActivityPub notice could not be queued"
+        );
+    }
+}
+
 /// Fetch the full community row by name.
 async fn fetch_community_by_name(pool: &PgPool, name: &str) -> AppResult<CommunityRow> {
     sqlx::query_as::<_, CommunityRow>(
@@ -995,6 +1082,11 @@ pub async fn join(
     .execute(&pool)
     .await?;
 
+    // The membership is local bookkeeping; the peer needs to hear about it.
+    // Upstream sends a `Follow` to a remote community here
+    // (`app/community/routes.py:884-893`).
+    announce_community_membership_change(&pool, auth_user.user_id, id, true).await;
+
     Ok(Json(SuccessResponse {
         success: true,
         message: "Joined community".into(),
@@ -1055,6 +1147,11 @@ pub async fn leave(
     .bind(id)
     .execute(&pool)
     .await?;
+
+    // The peer needs to hear that the subscription is withdrawn, or it keeps
+    // delivering this community's posts to someone who left. Upstream sends
+    // an `Undo{Follow}` here (`app/community/routes.py:947-957`).
+    announce_community_membership_change(&pool, auth_user.user_id, id, false).await;
 
     Ok(Json(SuccessResponse {
         success: true,
