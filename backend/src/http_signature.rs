@@ -199,8 +199,14 @@ pub fn verify_request(
     let details = parse_signature(signature_header)?;
 
     // 3. Reject unknown algorithms (hs2019 is accepted per draft-cavage-12, and
-    //    means "the algorithm the key implies" — RSA-SHA256 here)
-    if details.algorithm != "rsa-sha256" && details.algorithm != "hs2019" {
+    //    means "the algorithm the key implies"). `ed25519` is the other one in
+    //    real use: suki, Mastodon's newer keys and GoToSocial all send it, and a
+    //    list of one algorithm is how a peer's correct request gets answered
+    //    "unknown algorithm".
+    if details.algorithm != "rsa-sha256"
+        && details.algorithm != "hs2019"
+        && details.algorithm != "ed25519"
+    {
         return Err(AppError::BadRequest("Unknown signature algorithm".into()));
     }
 
@@ -282,8 +288,26 @@ pub fn verify_request(
         cleartext, details.algorithm, details.headers
     );
 
-    // 7. Verify RSA-SHA256 PKCS1v15
+    // 7. Verify. draft-cavage names the algorithm in the header, and implementations do not agree on it: this port signs
+    //    RSA-SHA256, while suki (and the Mastodon-class servers suki was written to federate with) sign ed25519. The
+    //    signature therefore has to be checked with the algorithm the sender declared — a verifier that only knows RSA
+    //    answers "Signature mismatch" to a perfectly good ed25519 request, which reads as a forgery and sends an operator
+    //    looking for the bug in the other instance.
     let public_key = load_public_key(public_key_pem)?;
+    if details.algorithm.eq_ignore_ascii_case("ed25519") {
+        let mut verifier = Verifier::new_without_digest(&public_key)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("Verifier init failed: {}", e)))?;
+        let ok = verifier
+            .verify_oneshot(&details.signature, cleartext.as_bytes())
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("Verify failed: {}", e)))?;
+        return if ok {
+            Ok(())
+        } else {
+            Err(AppError::BadRequest("Signature mismatch".into()))
+        };
+    }
+
+    // 8. Verify RSA-SHA256 PKCS1v15
     let mut verifier = Verifier::new(MessageDigest::sha256(), &public_key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Verifier init failed: {}", e)))?;
     verifier
