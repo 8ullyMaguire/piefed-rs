@@ -400,6 +400,17 @@ async fn main() {
         .merge(ap_routes)
         .merge(rss_routes)
         .fallback_service(get(|uri: axum::http::Uri| async move {
+            // An unrouted /api path must never answer with the SPA shell. This estate has shipped
+            // that trap four times (gravity, whitebois, stash-box, shortwave) and every time it made
+            // a wrong answer look like a working page; the estate gate now asks every hostname for
+            // /api/__probe_no_such_route__ and fails on HTML.
+            if uri.path() == "/api" || uri.path().starts_with("/api/") {
+                return axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::NOT_FOUND,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":{"code":"not_found","message":"No such API route."}}"#,
+                ));
+            }
             serve_frontend(uri).await
         }))
         .with_state(pool.clone())
