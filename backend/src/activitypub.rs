@@ -5521,10 +5521,15 @@ async fn handle_create(
         }
 
         // Find the parent post
+        // Two parameters, two binds. The statement also accepts a local id — a peer may reply to
+        // `https://host/comment/12` or, in a replayed thread, name the row — and binding only the
+        // url sent one value for a two-placeholder statement, which Postgres answers by refusing
+        // the whole activity with a protocol error rather than a row-not-found.
         let parent: Option<(i64, Option<i64>, i32, Vec<i64>)> = sqlx::query_as(
             "SELECT id, parent_id, depth, COALESCE(path, ARRAY[]::bigint[]) FROM post_reply WHERE ap_id = $1 OR id = $2",
         )
         .bind(&in_reply)
+        .bind(local_id_from(&in_reply, "/comment/"))
         .fetch_optional(pool)
         .await?;
         let (post_id, parent_id, depth, path): (i64, Option<i64>, i32, Vec<i64>) =
