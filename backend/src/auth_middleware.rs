@@ -16,6 +16,13 @@ pub struct Claims {
     pub username: String,
     pub exp: usize, // expiration timestamp
     pub iat: usize, // issued at timestamp
+    /// Estate role claims (`role:operator`, `role:moderator:<site>`, …).
+    ///
+    /// The issuer is the only place a role can come from: a consumer that keeps its own list disagrees with this one,
+    /// and the list that grants is never the one that gets updated. Empty means "no claim", which every reader of this
+    /// token must treat as a plain user rather than as a default grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +81,19 @@ pub async fn revoke_token(pool: &PgPool, user_id: i64, token: &str) -> Result<()
 }
 
 pub fn create_token(user_id: i64, username: &str) -> Result<String, AppError> {
+    create_token_with_roles(user_id, username, Vec::new())
+}
+
+/// The same token, carrying the estate's role claims.
+///
+/// `role` is `role:<name>`; a role the instance does not recognise is still written through verbatim, because deciding
+/// what a role *means* belongs to the consuming service, not to the issuer. Callers that have no pool to look roles up
+/// keep using `create_token`, and their token is a reader's token — which is the safe direction.
+pub fn create_token_with_roles(
+    user_id: i64,
+    username: &str,
+    role: Vec<String>,
+) -> Result<String, AppError> {
     let secret = jwt_secret();
     let now = Utc::now();
     let expires = now + chrono::Duration::hours(24);
@@ -83,6 +103,7 @@ pub fn create_token(user_id: i64, username: &str) -> Result<String, AppError> {
         username: username.to_string(),
         iat: now.timestamp() as usize,
         exp: expires.timestamp() as usize,
+        role,
     };
 
     encode(

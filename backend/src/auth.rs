@@ -8,7 +8,7 @@ use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation}
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::auth_middleware::{create_token, revoke_token, AuthUser};
+use crate::auth_middleware::{create_token, create_token_with_roles, revoke_token, AuthUser};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
@@ -182,7 +182,8 @@ pub async fn login(
         return Err(AppError::Unauthorized);
     }
 
-    let token = create_token(user.id, &user.username)?;
+    let roles = roles_of(&pool, user.id).await?;
+    let token = create_token_with_roles(user.id, &user.username, roles)?;
 
     // ── ActivityPub: provision a keypair + AP identity for the user ──
     crate::activitypub::provision_local_actor(&pool, "user", user.id).await?;
@@ -192,6 +193,24 @@ pub async fn login(
         username: user.username,
         token,
     }))
+}
+
+
+/// The role claims this user's token should carry.
+///
+/// The substrate has exactly one privilege ladder and it is already declared: `post::is_admin_or_staff`, which carries
+/// upstream's rule (user 1 is an admin unconditionally, otherwise the `Admin`/`Staff` role). This function does not
+/// re-derive it — a second admin query is a second answer to "who may do this", and the suite fails the first time one
+/// appears (see `tests/moderator_check_tests.rs`). It only translates that one answer into the claim consumers read.
+///
+/// A user who is not an admin gets **no** claim, not a default one: absence means "plain user", and every consumer must
+/// treat a token with no claims as a reader's token.
+async fn roles_of(pool: &PgPool, user_id: i64) -> Result<Vec<String>, AppError> {
+    if crate::post::is_admin_or_staff(pool, user_id).await? {
+        Ok(vec!["role:operator".to_string()])
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 // Get current user profile (requires auth)
