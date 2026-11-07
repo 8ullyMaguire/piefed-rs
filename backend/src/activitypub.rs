@@ -95,6 +95,18 @@ pub fn domain() -> String {
 }
 
 pub fn base_url() -> String {
+    // `PUBLIC_URL` is the deployment's own words: it names the scheme, host and port the
+    // world reaches this instance on, which is not necessarily the port this process
+    // binds. Hardcoding `https://{domain}` here meant a peer could not fetch an actor
+    // from an instance whose public URL is plain http or carries a port — and meant the
+    // two-node lab could not federate at all, since every id it published was https on
+    // a host that serves http. Empty means unset, the same rule `REDIS_URL` follows.
+    if let Ok(public_url) = std::env::var("PUBLIC_URL") {
+        let trimmed = public_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     format!("https://{}", domain())
 }
 
@@ -6240,6 +6252,24 @@ pub fn router() -> axum::Router<PgPool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One test, not two: `PUBLIC_URL` is process environment and cargo runs the tests
+    /// in a binary on parallel threads, so two env-mutating tests would race.
+    #[test]
+    fn base_url_prefers_the_deployment_public_url_and_falls_back_to_the_domain() {
+        std::env::remove_var("PUBLIC_URL");
+        std::env::set_var("DOMAIN", "example.test");
+        assert_eq!(base_url(), "https://example.test");
+
+        std::env::set_var("PUBLIC_URL", "http://example.test:8540/");
+        assert_eq!(base_url(), "http://example.test:8540", "trailing slash is not part of the base");
+
+        std::env::set_var("PUBLIC_URL", "   ");
+        assert_eq!(base_url(), "https://example.test", "an empty PUBLIC_URL is an unset one");
+
+        std::env::remove_var("PUBLIC_URL");
+        std::env::remove_var("DOMAIN");
+    }
 
     #[test]
     fn test_activitystreams_context_structure() {
