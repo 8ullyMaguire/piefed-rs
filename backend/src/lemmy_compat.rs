@@ -689,9 +689,9 @@ pub async fn is_email_banned(
 /// NOTE for the main agent: these routes are absolute (`/api/v1/...`,
 /// `/api/v3/...`, `/api/is_...`) and must be merged at the TOP level of the
 /// app router (alongside the ActivityPub router), NOT nested under `/api`
-/// again. Suggested wiring:
+/// again. Suggested wiring (illustrative — `ap_routes` is built by `build_router`):
 ///
-/// ```rust
+/// ```text
 /// let app = Router::new()
 ///     .nest("/api", api_routes)
 ///     .merge(lemmy_compat::router())   // <-- absolute paths
