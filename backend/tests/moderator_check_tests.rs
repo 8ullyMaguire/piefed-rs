@@ -84,18 +84,21 @@ fn no_surface_reimplements_the_moderator_rule_as_an_exact_role_match() {
         .into_iter()
         .filter(|(name, _)| name != "community.rs")
         .flat_map(|(name, body)| {
-            body.lines()
+            let lines: Vec<&str> = body.lines().collect();
+            lines
+                .iter()
                 .enumerate()
-                .filter(|(_, l)| {
-                    // `role = 2` as an equality test, not `role >= 2` and not an
-                    // assignment to a variable called role.
-                    //
-                    // Comments are skipped, and that is not a detail: this check's first
-                    // failure was caused by a doc comment in comment.rs that EXPLAINED the
-                    // historical `role = 2` bug. A scan that reads prose as code reports
-                    // the documentation of the defect as the defect.
+                .filter(|(i, l)| {
+                    // An explicit marker within the six lines above says the equality is the point:
+                    // a demotion (role 2 -> 1) must not touch an owner (role 3). Without the marker,
+                    // the scan keeps its full strictness — an escape hatch has to be visible in a diff.
+                    let from = i.saturating_sub(6);
+                    let allowed = lines
+                        .get(from..*i)
+                        .is_some_and(|w| w.iter().any(|p| p.contains("moderator-check: allowed")));
                     let code = l.trim_start();
-                    !code.starts_with("//")
+                    !allowed
+                        && !code.starts_with("//")
                         && l.contains("role = 2")
                         && !l.contains(">=")
                         && !l.contains("<=")

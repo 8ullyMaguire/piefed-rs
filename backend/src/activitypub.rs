@@ -4536,6 +4536,8 @@ async fn handle_collection_change(
         .await?;
     } else {
         // Never the owner: the local route refuses that too (`community.rs::remove_moderator`).
+        // moderator-check: allowed — this is a demotion (role 2 -> 1), not a permission test, and the
+        // exact match is the point: an owner holds role 3 and must not be demoted by a remote Remove.
         sqlx::query(
             "UPDATE community_member SET role = 1 \
              WHERE user_id = $1 AND community_id = $2 AND role = 2",
