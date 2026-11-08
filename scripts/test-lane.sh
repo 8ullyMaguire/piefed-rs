@@ -21,7 +21,12 @@
 # moderator and reply-collapse suites, which are the ones that touch the rule shared
 # by every surface).
 set -u
-REPO="$HOME/code-local/rust/piefed-rs"
+# Derived from the script's own location, not hardcoded: this was
+# `$HOME/code-local/rust/piefed-rs`, a checkout that had drifted behind the repo it was meant to test, so the lane
+# tested a stale tree and said nothing about it. Resolving from the script means the lane is always the tree it lives
+# in, whichever checkout that is.
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+[ -f "$REPO/Cargo.toml" ] || { echo "not a repo root: $REPO" >&2; exit 1; }
 PW="$(docker exec piefed-postgres printenv POSTGRES_PASSWORD)"
 export DATABASE_URL="postgres://piefed:${PW}@localhost:5432/piefed"
 export PIEFED_TEST_URL="http://localhost:8099"
