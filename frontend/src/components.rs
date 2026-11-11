@@ -473,7 +473,7 @@ pub fn PostCard(post: Post) -> impl IntoView {
 
 /// pyfedi's `ngettext` for the two counts a community shows. English-only, which
 /// is what this port is until i18n (roadmap M6).
-fn plural(n: i64, one: &'static str, many: &'static str) -> &'static str {
+pub fn plural(n: i64, one: &'static str, many: &'static str) -> &'static str {
     if n == 1 {
         one
     } else {
@@ -564,7 +564,7 @@ pub fn CommentThread(
                                 <span class="rounded bg-emerald-900/60 px-1.5 py-0.5 text-emerald-200">"mod"</span>
                             })}
                             {(comment.child_count > 0).then(|| view! {
-                                <span>{format!("{} replies", comment.child_count)}</span>
+                                <span>{plural(comment.child_count as i64, "reply", "replies")}</span>
                             })}
                             // Offered only where the endpoint would accept it: the flag is
                             // the server's own moderator check, so the control and the rule

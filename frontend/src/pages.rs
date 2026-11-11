@@ -12,7 +12,7 @@ use leptos_router::NavigateOptions;
 
 use crate::api::{self, PostList};
 use crate::components::{
-    render_load, CommentThread, CommunityCard, EmptyState, PostCard, TagStrip, VoteButtons,
+    plural, render_load, CommentThread, CommunityCard, EmptyState, PostCard, TagStrip, VoteButtons,
     VoteKind,
 };
 use crate::state;
@@ -447,112 +447,245 @@ pub fn PostPage() -> impl IntoView {
             });
         });
 
-    view! {
-        {render_load(post, move |p| {
-            let pid = p.id;
-            let title = p.title.clone();
-            let community = p.community_name.clone().unwrap_or_else(|| "unknown".into());
-            let author = p.author_username.clone().unwrap_or_else(|| "[deleted]".into());
-            view! {
-                <article class="border-b border-slate-800 pb-5">
-                    <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                        <A href=format!("/c/{community}") attr:class="font-medium text-emerald-400 hover:text-emerald-300">
-                            {format!("/c/{community}")}
-                        </A>
-                        <span>{format!("u/{author}")}</span>
-                        <span>{api::relative_time(&p.created_at)}</span>
-                        {p.edited_at.clone().map(|_| view! { <span>"(edited)"</span> })}
-                        {p.nsfw.then(|| view! {
-                            <span class="rounded bg-red-900/60 px-1.5 py-0.5 text-red-200">"NSFW"</span>
-                        })}
-                    </div>
-                    <h1 class="mt-1 text-2xl font-semibold leading-snug text-slate-100">{title}</h1>
-                    {(!p.tags.is_empty()).then(|| view! { <TagStrip tags=p.tags.clone() /> })}
-
-                    <div class="mt-3 flex items-center gap-4">
-                        <VoteButtons
-                            kind=VoteKind::Post
-                            id=pid
-                            initial_score=Signal::derive({
-                                let score = p.score;
-                                move || score
-                            })
-                        />
-                        <span class="text-xs text-slate-500">
-                            {format!("{} comments", p.reply_count)}
-                        </span>
-                        {p.url.clone().map(|url| view! {
-                            <a class="truncate text-xs text-sky-400 hover:underline" href=url target="_blank" rel="noopener noreferrer">
-                                "Open link ↗"
-                            </a>
-                        })}
-                    </div>
-
-                    {p.body_html.clone().filter(|h| !h.trim().is_empty()).map(|html| view! {
-                        // `body_html` is ammonia-sanitised by the backend
-                        // (`markdown.rs` — "Never returns untrusted markup"), so
-                        // rendering it as HTML is the port's own intended path
-                        // rather than a second markdown renderer in the client.
-                        <div class="prose mt-4 max-w-none text-sm text-slate-200" inner_html=html></div>
-                    })}
-                </article>
+    // The post's community, for pyfedi's side pane (`_side_pane.html:1-60`,
+    // the `community_actions` card). Fetched by name because `PostResponse`
+    // publishes `community_name`, not the community object — the port does not
+    // grow the API to make a page easier to render.
+    let community_name = RwSignal::new(None::<String>);
+    Effect::new(move |_| {
+        if let Some(Ok(p)) = post.get() {
+            community_name.set(p.community_name.clone().filter(|n| !n.trim().is_empty()));
+        }
+    });
+    let community = state::loader(
+        move || (community_name.get(), version.get()),
+        move |(name, _)| async move {
+            match name {
+                Some(name) => api::community_by_name(&name).await,
+                None => Err(api::ApiError {
+                    status: None,
+                    message: "This post has no community.".into(),
+                }),
             }
-        })}
+        },
+    );
+    // Membership is a write path, so it re-reads the community instead of
+    // trusting the button that was just pressed: the label then reads the
+    // server's answer, not the click.
+    let toggle_membership = Callback::new(move |(cid, joined): (i64, bool)| {
+        leptos::task::spawn_local(async move {
+            let _ = if joined {
+                api::leave_community(cid).await
+            } else {
+                api::join_community(cid).await
+            };
+            version.update(|v| *v += 1);
+        });
+    });
 
-        <section>
-            <h2 class="mt-4 text-sm font-semibold uppercase tracking-wide text-slate-500">
-                "Comments"
-            </h2>
+    view! {
+        // `post/post.html:62-63`: the page is a `row` whose main column is
+        // `col-12 col-lg-8 main_pane` and whose right column is pyfedi's
+        // `_side_pane.html` partial.
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                {render_load(post, move |p| {
+                    let pid = p.id;
+                    let title = p.title.clone();
+                    let community = p
+                        .community_name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| "[deleted]".into());
+                    let author = p
+                        .author_username
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| "[deleted]".into());
+                    let submitted_iso = p.created_at.clone();
+                    let submitted = api::relative_time(&p.created_at);
+                    let edited = p.edited_at.as_deref().map(api::relative_time);
+                    let score = p.score;
+                    let reply_count = p.reply_count;
+                    view! {
+                        // `_post_full.html:1-2`
+                        <div class="row position-relative post_full">
+                            <div class="col post_col post_type_normal">
+                                // `post/_breadcrumb_nav.html:1-9` — the trail is
+                                // Home / Communities / the community, which is
+                                // every level this port has.
+                                <nav id="breadcrumb_nav" aria-label="Breadcrumbs">
+                                    <ol class="breadcrumb">
+                                        <li class="breadcrumb-item"><a href="/">"Home"</a></li>
+                                        <li class="breadcrumb-item"><a href="/communities">"Communities"</a></li>
+                                        <li class="breadcrumb-item">
+                                            <a href=format!("/c/{community}")>{p.community_name.clone().unwrap_or_else(|| "[deleted]".into())}</a>
+                                        </li>
+                                    </ol>
+                                </nav>
 
-            {move || auth.is_logged_in().then(|| view! {
-                <form
-                    class="mt-3"
-                    on:submit=move |ev| {
-                        ev.prevent_default();
-                        let body = draft.get_untracked();
-                        if body.trim().is_empty() { return; }
-                        let Some(pid) = id() else { return; };
-                        submit_comment.run((pid, None, body));
-                        draft.set(String::new());
+                                // `_post_full.html:37-55`
+                                <h1 class="post_title">
+                                    {title}
+                                    {p.nsfw.then(|| view! { <span class="warning_badge nsfw" title="Not safe for work">"nsfw"</span> })}
+                                    {p.nsfl.then(|| view! { <span class="warning_badge nsfl" title="Potentially emotionally scarring content">"nsfl"</span> })}
+                                </h1>
+
+                                // `_post_full.html:56-76`
+                                <div class="mb-2">
+                                    <small>
+                                        "submitted "
+                                        <time datetime=submitted_iso.clone() title=submitted_iso>{submitted}</time>
+                                        " by "
+                                        <a href=format!("/u/{author}") class="author_link" rel="author">{author.clone()}</a>
+                                        {edited.map(|when| view! {
+                                            <>{ " edited " }<span>{when}</span></>
+                                        })}
+                                    </small>
+                                </div>
+
+                                // `_post_full.html:256-270`. `body_html` is
+                                // ammonia-sanitised by the backend
+                                // (`markdown.rs`), so it is the port's own
+                                // intended path rather than a second markdown
+                                // renderer in the client.
+                                {p.body_html.clone().filter(|h| !h.trim().is_empty()).map(|html| view! {
+                                    <div class="post_body" inner_html=html></div>
+                                })}
+                                {(!p.tags.is_empty()).then(|| view! { <TagStrip tags=p.tags.clone() /> })}
+                            </div>
+
+                            <div id="ai_check_result"></div>
+
+                            // `_post_full.html:473-478`
+                            <div class="post_utilities_bar">
+                                <div class="post_reply_count">
+                                    <a href="#post_replies">
+                                        <span class="fe fe-reply"></span>
+                                        <span class="post_reply_count_text">{format!(" {reply_count}")}</span>
+                                    </a>
+                                </div>
+                                <VoteButtons
+                                    kind=VoteKind::Post
+                                    id=pid
+                                    initial_score=Signal::derive(move || score)
+                                />
+                            </div>
+                        </div>
                     }
-                >
-                    <textarea
-                        class="w-full rounded border border-slate-700 bg-slate-900 p-2 text-sm text-slate-100"
-                        rows="3"
-                        placeholder="Add a comment…"
-                        prop:value=move || draft.get()
-                        on:input=move |ev| draft.set(event_target_value(&ev))
-                    ></textarea>
-                    <button
-                        type="submit"
-                        class="mt-2 rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-500"
-                    >"Comment"</button>
-                </form>
-            })}
+                })}
 
-            {move || comment_error.get().map(|e| view! {
-                <p class="mt-2 text-sm text-red-300" role="alert">{e}</p>
-            })}
+                <div id="post_replies" class="post_replies">
+                    <h2 class="mt-4">"Comments"</h2>
 
-            {render_load(comments, move |list| {
-                if list.comments.is_empty() {
-                    view! {
-                        <p class="py-6 text-sm text-slate-500">"No comments yet."</p>
-                    }.into_any()
-                } else {
-                    let can_reply = Signal::derive(move || auth.is_logged_in());
-                    let on_reply = Callback::new(move |(parent, body): (i64, String)| {
-                        if let Some(pid) = id() {
-                            submit_comment.run((pid, Some(parent), body));
+                    {move || auth.is_logged_in().then(|| view! {
+                        <form
+                            class="mt-3"
+                            on:submit=move |ev| {
+                                ev.prevent_default();
+                                let body = draft.get_untracked();
+                                if body.trim().is_empty() { return; }
+                                let Some(pid) = id() else { return; };
+                                submit_comment.run((pid, None, body));
+                                draft.set(String::new());
+                            }
+                        >
+                            <textarea
+                                class="w-full rounded border border-slate-700 bg-slate-900 p-2 text-sm text-slate-100"
+                                rows="3"
+                                placeholder="Add a comment…"
+                                prop:value=move || draft.get()
+                                on:input=move |ev| draft.set(event_target_value(&ev))
+                            ></textarea>
+                            <button
+                                type="submit"
+                                class="mt-2 rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-500"
+                            >"Comment"</button>
+                        </form>
+                    })}
+
+                    {move || comment_error.get().map(|e| view! {
+                        <p class="mt-2 text-sm text-red-300" role="alert">{e}</p>
+                    })}
+
+                    {render_load(comments, move |list| {
+                        if list.comments.is_empty() {
+                            view! {
+                                <p class="py-6 text-sm text-slate-500">"No comments yet."</p>
+                            }.into_any()
+                        } else {
+                            let can_reply = Signal::derive(move || auth.is_logged_in());
+                            let on_reply = Callback::new(move |(parent, body): (i64, String)| {
+                                if let Some(pid) = id() {
+                                    submit_comment.run((pid, Some(parent), body));
+                                }
+                            });
+                            let list = list.comments;
+                            view! {
+                                <CommentThread comments=list on_reply=on_reply can_reply=can_reply />
+                            }.into_any()
                         }
-                    });
-                    let list = list.comments;
-                    view! {
-                        <CommentThread comments=list on_reply=on_reply can_reply=can_reply />
-                    }.into_any()
-                }
-            })}
-        </section>
+                    })}
+                </div>
+            </main>
+
+            <aside id="side_pane" class="col-12 col-lg-4 side_pane mt-3 mt-lg-0" role="complementary">
+                {move || {
+                    if community_name.get().is_none() {
+                        return ().into_any();
+                    }
+                    render_load(community, move |c| {
+                        let cid = c.id;
+                        let name = c.name.clone();
+                        let title = c.title.clone();
+                        let description = c.description.clone().filter(|d| !d.trim().is_empty());
+                        let joined = c.is_member.unwrap_or(false);
+                        let posts = c.post_count;
+                        let members = c.subscriptions_count;
+                        view! {
+                            // `_side_pane.html:4-40`, the `community_actions` card
+                            <div class="card" id="community_actions">
+                                <div class="card-body">
+                                    <div class="row mb-2">
+                                        <div class="col-6">
+                                            <a class="w-100 btn btn-primary" href=format!("/submit?community={name}")>
+                                                "Create post"
+                                            </a>
+                                        </div>
+                                        <div class="col-6">
+                                            {move || if !auth.is_logged_in() {
+                                                view! {
+                                                    <a class="w-100 btn btn-outline-secondary" href="/login">"Join"</a>
+                                                }.into_any()
+                                            } else if joined {
+                                                view! {
+                                                    <button
+                                                        class="w-100 btn btn-warning"
+                                                        on:click=move |_| toggle_membership.run((cid, true))
+                                                    >"Leave"</button>
+                                                }.into_any()
+                                            } else {
+                                                view! {
+                                                    <button
+                                                        class="w-100 btn btn-primary"
+                                                        on:click=move |_| toggle_membership.run((cid, false))
+                                                    >"Join"</button>
+                                                }.into_any()
+                                            }}
+                                        </div>
+                                    </div>
+                                    <h2 class="h5"><a href=format!("/c/{name}")>{title}</a></h2>
+                                    {description.map(|d| view! { <p class="small">{d}</p> })}
+                                    <p class="small text-muted mb-0">
+                                        {format!("{posts} {} · {members} {}", plural(posts as i64, "post", "posts"), plural(members as i64, "subscriber", "subscribers"))}
+                                    </p>
+                                </div>
+                            </div>
+                        }
+                    }).into_any()
+                }}
+            </aside>
+        </div>
     }
 }
 
