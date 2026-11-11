@@ -591,9 +591,16 @@ pub fn PostPage() -> impl IntoView {
                 <div id="post_replies" class="post_replies">
                     <h2 class="mt-4">"Comments"</h2>
 
+                    // `post/post.html:106-135`: the top-level reply form is a
+                    // Bootstrap form — `render_field(form.body)` is a label plus
+                    // `textarea.form-control#body`, and the submit is an
+                    // `input.btn.btn-primary`. Preview and Insert image are
+                    // omitted for the same reason as in the inline form.
                     {move || auth.is_logged_in().then(|| view! {
                         <form
-                            class="mt-3"
+                            method="post"
+                            role="form"
+                            class="show_loading"
                             on:submit=move |ev| {
                                 ev.prevent_default();
                                 let body = draft.get_untracked();
@@ -603,17 +610,19 @@ pub fn PostPage() -> impl IntoView {
                                 draft.set(String::new());
                             }
                         >
-                            <textarea
-                                class="w-full rounded border border-slate-700 bg-slate-900 p-2 text-sm text-slate-100"
-                                rows="3"
-                                placeholder="Add a comment…"
-                                prop:value=move || draft.get()
-                                on:input=move |ev| draft.set(event_target_value(&ev))
-                            ></textarea>
-                            <button
-                                type="submit"
-                                class="mt-2 rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-500"
-                            >"Comment"</button>
+                            <div class="mb-3">
+                                <label class="form-label" for="body">"Body"</label>
+                                <textarea
+                                    class="form-control"
+                                    id="body"
+                                    name="body"
+                                    required
+                                    rows="5"
+                                    prop:value=move || draft.get()
+                                    on:input=move |ev| draft.set(event_target_value(&ev))
+                                ></textarea>
+                            </div>
+                            <input type="submit" class="btn btn-primary" value="Submit" />
                         </form>
                     })}
 

@@ -834,10 +834,14 @@ pub fn CommentItem(
 
             // `:181` — where pyfedi's inline reply form is swapped in. Ours is
             // already a form in the page; `add_reply_inline.html` is ledger row 3.
+            // `post/add_reply_inline.html:1-40` — the form pyfedi swaps into
+            // `#reply_to_{id}`. Comment and Cancel are the two controls this port
+            // can honour; Preview (`post.preview`), Insert image (MediaLibrary)
+            // and the language select need endpoints it does not have, and a
+            // button that answers nothing is worse than an absent one.
             <div id=format!("reply_to_{cid}") class="hidable">
                 {move || reply_open.get().then(|| view! {
                     <form
-                        class="mt-2"
                         on:submit=move |ev| {
                             ev.prevent_default();
                             let value = draft.get_untracked();
@@ -849,14 +853,36 @@ pub fn CommentItem(
                             reply_open.set(false);
                         }
                     >
-                        <textarea
-                            class="form-control"
-                            rows="2"
-                            placeholder="Reply…"
-                            prop:value=move || draft.get()
-                            on:input=move |ev| draft.set(event_target_value(&ev))
-                        ></textarea>
-                        <button type="submit" class="btn btn-primary btn-sm mt-1">"Reply"</button>
+                        <div class="row">
+                            <div class="col">
+                                <textarea
+                                    name="body"
+                                    id=format!("textarea_in_reply_to_{cid}")
+                                    class="form-control autoresize"
+                                    rows="5"
+                                    autofocus
+                                    required
+                                    aria-required="true"
+                                    placeholder=""
+                                    prop:value=move || draft.get()
+                                    on:input=move |ev| draft.set(event_target_value(&ev))
+                                ></textarea>
+                            </div>
+                        </div>
+                        <div class="row mb-3">
+                            <div class="col-8">
+                                <button type="submit" class="btn btn-primary mt-2">"Comment"</button>
+                                <a
+                                    href="#"
+                                    class="btn btn-outline-secondary mt-2"
+                                    on:click=move |ev| {
+                                        ev.prevent_default();
+                                        draft.set(String::new());
+                                        reply_open.set(false);
+                                    }
+                                >"Cancel"</a>
+                            </div>
+                        </div>
                     </form>
                 })}
             </div>
