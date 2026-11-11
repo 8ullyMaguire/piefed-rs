@@ -16,6 +16,14 @@
 # Idempotent. Re-run after `rsync --delete` of the repo: the frontend assets are
 # build output and are NOT in git, so a synced tree has frontend/dist/index.html
 # and nothing to load with it.
+#
+# When you rsync, exclude what only exists on this host:
+#   rsync -a --delete --exclude target --exclude .git --exclude node_modules \
+#     --exclude uploads --exclude frontend/dist ./ thinkcentre:<repo>/
+# `uploads/` is user media (created empty below) and a plain --delete from a
+# workstation tree wipes it.
+# build output and are NOT in git, so a synced tree has frontend/dist/index.html
+# and nothing to load with it.
 set -euo pipefail
 
 PUBLIC_PORT=8020

@@ -92,7 +92,12 @@ Not comparable, exit 3, never counted as a match: `/communities`, `/register`,
 cd frontend && cargo check --target wasm32-unknown-unknown
 
 # deploy: rsync from the workstation, run the script on thinkcentre
+# --exclude uploads is NOT optional: uploads/ lives only on the server (user
+# media, recreated empty by deploy-piefed.sh:196), and a plain --delete from a
+# workstation tree wipes it. frontend/dist/ is excluded for the same reason at
+# lower stakes — it is build output, rebuilt by every deploy.
 rsync -a --delete --exclude target --exclude .git --exclude node_modules \
+  --exclude uploads --exclude frontend/dist \
   ./ thinkcentre:/home/alvaro/code/piefed-rs/
 ssh thinkcentre 'cd /home/alvaro/code/piefed-rs && ./deploy/deploy-piefed.sh'
 
@@ -112,6 +117,10 @@ after any `rsync --delete`, because `frontend/dist/` is build output and not in 
   reference answers intermittently, and an inline run has now failed twice.
 * `frontend/dist/` is a stale-SPA trap: a missing build renders every route blank
   with HTTP 200. `shell_parity.py` catches it (empty `#root` → exit 2).
+* `rsync --delete` without `--exclude uploads` deletes the server's user media.
+  This session's deploys ran without it; `uploads/` was empty (4 KB, no files), so
+  nothing was lost — but the exclude is in the command above now, and once the
+  instance accepts uploads, omitting it is data loss.
 * The local `~/.local/share/concord/concord.db` has not been written since Nov 7 and
   holds 8 ferrisfeed features, no milestones — the live Concord is on thinkcentre.
 
