@@ -143,9 +143,40 @@ deploy/reference_snapshot.py             # the port's routes → docs/reference/
 deploy/reference_snapshot.py --all       # every manifest route (~1 h)
 ```
 
-One file per route: the class/id vocabulary, the DOM's sha256 and size, and
-whether it rendered. No timestamps and sorted keys, so a second run on the same
-day is byte-identical and a diff is evidence.
+One file per route: the class/id vocabulary, a sha256 **of that vocabulary**, and
+whether it rendered. No timestamps, sorted keys.
+
+The raw DOM is deliberately not hashed. Two runs of the same page returned
+different `dom_sha256` values (nonces, csrf tokens, per-post element ids), and a
+hash that differs every run turns "byte-identical" into a claim nobody can meet.
+Hashing the vocabulary keeps the property that matters: it is stable when the
+page's classes are.
+
+Measured, twice, on the four routes the reference answers reliably:
+
+```
+$ deploy/reference_snapshot.py /about /login /tags /statistics
+$ deploy/reference_snapshot.py --compare /tmp/rs_a /about /login /tags /statistics
+compare: 4 snapshots, none moved — re-run is byte-identical      exit 0
+```
+
+And it fails when it should — one token added to a copy of the previous run:
+
+```
+$ deploy/reference_snapshot.py --compare /tmp/rs_bad /about
+compare: 4 snapshots, 1 moved
+  about.json: differs
+      zzz_control_token                                          exit 1
+```
+
+`--compare` writes what moved to `UNSTABLE.txt` beside the snapshots, because a
+live reference does inject a few tokens after load (`baguetteBox-*`, a
+`low_bandwidth` session flag) and the honest form of "stable" is the stable set
+plus a named exception list.
+
+A full-manifest sweep (`--all`) is about an hour and is not run by
+`parity-check.sh`: the reference answers intermittently, and a sweep slow enough
+to be accurate is a scheduled job, not a pre-deploy gate.
 
 Two things the snapshot does *not* record, and why: **status** and
 **content-type**. The reference's edge closes plain-HTTP connections, so neither
@@ -172,8 +203,8 @@ purpose. Run it from a workstation before deploying, or after.
 | M001.3 base.html class for class | done for `anonymous` | the four signed-in states need a session on the port (shell_parity `--state`) |
 | M002.1–2 manifest, red on today's code | done | — |
 | M002.3 "green without weakening" | **not closable in S0** | green means the port answers 630 routes; that is S1–S13, and the number is `docs/parity-budget.md` |
-| M003.1–2 snapshots, red on today's code | done | — |
-| M003.3 "green without weakening" | **not closable in S0** | green means a snapshot of every route; the reference answers intermittently, so a full sweep needs a slow, retrying schedule |
+| M003.1–2 snapshots, red on today's code | done | 4 routes twice, diff empty; control run red (above) |
+| M003.3 "green without weakening" | **not closable in S0** | green means a snapshot of all 630 routes; the reference answers intermittently, so a full sweep is a scheduled job (~1 h), not a gate |
 | M004.1–2 budget, red on today's code | done | — |
 | M004.3 "green without weakening" | **not closable in S0** | same as M002.3: the budget goes green when the coverage does |
 
