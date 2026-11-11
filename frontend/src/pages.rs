@@ -418,11 +418,24 @@ pub fn PostPage() -> impl IntoView {
             }
         },
     );
+    // The thread's sort is in the URL, as it is upstream (`?sort=hot#post_replies`),
+    // so a link to a ranked thread opens ranked instead of being ignored.
+    let sort = RwSignal::new(
+        web_sys::window()
+            .and_then(|w| w.location().search().ok())
+            .and_then(|search| {
+                search.trim_start_matches('?').split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    (k == "sort" && ["hot", "top", "new", "old"].contains(&v)).then(|| v.to_string())
+                })
+            })
+            .unwrap_or_else(|| "hot".to_string()),
+    );
     let comments = state::loader(
-        move || (id(), version.get()),
-        move |(id, _)| async move {
+        move || (id(), version.get(), sort.get()),
+        move |(id, _, sort)| async move {
             match id {
-                Some(id) => api::comments(id, "new").await,
+                Some(id) => api::comments(id, &sort).await,
                 None => Err(api::ApiError {
                     status: None,
                     message: "No post id in the URL.".into(),
@@ -622,7 +635,13 @@ pub fn PostPage() -> impl IntoView {
                             });
                             let list = list.comments;
                             view! {
-                                <CommentThread comments=list on_reply=on_reply can_reply=can_reply />
+                                <CommentThread
+                                    comments=list
+                                    sort=sort
+                                    on_sort=Callback::new(move |s: String| sort.set(s))
+                                    on_reply=on_reply
+                                    can_reply=can_reply
+                                />
                             }.into_any()
                         }
                     })}

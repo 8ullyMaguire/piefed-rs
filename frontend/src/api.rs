@@ -238,13 +238,28 @@ pub struct Comment {
     pub user_id: i64,
     pub username: String,
     pub body: String,
+    /// The rendered body, from `post_reply.body_html`. pyfedi's thread renders
+    /// this (`_post_reply_teaser.html:75`), so markdown code blocks, links and
+    /// paragraphs look like the reference instead of like source text.
+    #[serde(default)]
+    pub body_html: Option<String>,
     pub parent_id: Option<i64>,
     pub depth: i32,
     pub score: i32,
+    /// The split, for the score's `title` — `_comment_voting_buttons.html:9`
+    /// writes `{{ comment.up_votes }}, {{ comment.down_votes }}`.
+    #[serde(default)]
+    pub up_votes: i32,
+    #[serde(default)]
+    pub down_votes: i32,
     pub child_count: i32,
     pub distinguished: bool,
     pub answer: bool,
     pub deleted: bool,
+    /// Who deleted it, so the thread can say "Deleted by moderator" rather than
+    /// "Deleted by author" (`_post_reply_teaser.html:68-73`).
+    #[serde(default)]
+    pub deleted_by: Option<i64>,
     pub replies_enabled: bool,
     /// The stored fact — may a reader collapse this reply? False for a reply by
     /// the post's own author.

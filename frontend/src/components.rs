@@ -520,183 +520,361 @@ pub fn CommunityCard(community: Community) -> impl IntoView {
     }
 }
 
-/// The comment thread, ordered depth-first **client-side**.
+/// One reply and the replies nested under it.
 ///
-/// The list endpoint returns comments by creation time, and the tree lives in
-/// `parent_id`/`depth`. Walking it here puts a reply under its parent instead of
-/// wherever its timestamp falls; `depth` — the backend's own answer for how deep
-/// the comment sits — is what decides the indent, so the tree and the indentation
-/// cannot disagree.
-///
-/// Markup is still Tailwind: `post/_post_replies.html` is milestone M2, and a
-/// half-ported thread would be harder to diff than an unported one.
-#[component]
-pub fn CommentThread(
-    comments: Vec<Comment>,
-    on_reply: Callback<(i64, String)>,
-    can_reply: Signal<bool>,
-) -> impl IntoView {
-    let rows = threaded(comments);
-
-    view! {
-        <div class="mt-4 space-y-3">
-            {rows.into_iter().map(|(comment, depth)| {
-                let id = comment.id;
-                let reply_open = RwSignal::new(false);
-                let comment_collapsed = RwSignal::new(comment.collapsed);
-                // The STORED fact, kept beside this viewer's view of it: a moderator's
-                // change is about what later readers may collapse, not about what this
-                // reader sees now, and the two must not be conflated into one signal.
-                let collapsible = RwSignal::new(comment.collapsible);
-                let comment_id = comment.id;
-                let can_moderate = comment.can_moderate;
-                let expanded = RwSignal::new(false);
-                let draft = RwSignal::new(String::new());
-                let score = comment.score;
-                let deleted = comment.deleted;
-                let body = comment.body.clone();
-                view! {
-                    <div class="border-l-2 border-slate-800 pl-3" style=format!("margin-left: {}rem", depth as f32 * 0.75)>
-                        <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                            <span class="font-medium text-slate-300">{format!("u/{}", comment.username)}</span>
-                            <span>{api::relative_time(&comment.created_at)}</span>
-                            {comment.distinguished.then(|| view! {
-                                <span class="rounded bg-emerald-900/60 px-1.5 py-0.5 text-emerald-200">"mod"</span>
-                            })}
-                            {(comment.child_count > 0).then(|| view! {
-                                <span>{plural(comment.child_count as i64, "reply", "replies")}</span>
-                            })}
-                            // Offered only where the endpoint would accept it: the flag is
-                            // the server's own moderator check, so the control and the rule
-                            // cannot drift apart.
-                            {(can_moderate).then(|| view! {
-                                <button
-                                    class="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:border-slate-500 hover:text-white"
-                                    on:click=move |_| {
-                                        let next = !collapsible.get();
-                                        spawn_local(async move {
-                                            if api::set_comment_collapsible(comment_id, next)
-                                                .await
-                                                .is_ok()
-                                            {
-                                                collapsible.set(next);
-                                            }
-                                        });
-                                    }
-                                >
-                                    {move || if collapsible.get() {
-                                        "make non-collapsible"
-                                    } else {
-                                        "make collapsible"
-                                    }}
-                                </button>
-                            })}
-                        </div>
-                        // pyfedi renders a collapsed reply as the same block with
-                        // its body out of the way and a way to open it
-                        // (`_post_reply_teaser.html`, the `collapsed` class). The
-                        // state is local: opening one reply is the reader's
-                        // business, not a request.
-                        {move || {
-                            let opened = expanded.get();
-                            if comment_collapsed.get() && !opened {
-                                view! {
-                                    <div class="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                                        <button
-                                            class="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:border-slate-500 hover:text-white"
-                                            on:click=move |_| expanded.set(true)
-                                        >
-                                            {format!("show (score {})", score)}
-                                        </button>
-                                        <span>"collapsed"</span>
-                                    </div>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <div class="mt-1 whitespace-pre-wrap text-sm text-slate-200">
-                                        {if deleted { "[deleted]".to_string() } else { body.clone() }}
-                                    </div>
-                                    {(comment_collapsed.get() && opened).then(|| view! {
-                                        <button
-                                            class="mt-1 text-xs text-slate-500 hover:text-slate-300"
-                                            on:click=move |_| expanded.set(false)
-                                        >"collapse"</button>
-                                    })}
-                                }.into_any()
-                            }
-                        }}
-                        <div class="mt-1 flex items-center gap-3">
-                            <VoteButtons kind=VoteKind::Comment id=id initial_score=Signal::derive(move || score) />
-                            {move || can_reply.get().then(|| view! {
-                                <button
-                                    class="text-xs text-slate-400 hover:text-emerald-400"
-                                    on:click=move |_| reply_open.update(|o| *o = !*o)
-                                >"Reply"</button>
-                            })}
-                        </div>
-                        {move || reply_open.get().then(|| view! {
-                            <form
-                                class="mt-2"
-                                on:submit=move |ev| {
-                                    ev.prevent_default();
-                                    let value = draft.get_untracked();
-                                    if value.trim().is_empty() {
-                                        return;
-                                    }
-                                    on_reply.run((id, value));
-                                    draft.set(String::new());
-                                    reply_open.set(false);
-                                }
-                            >
-                                <textarea
-                                    class="w-full rounded border border-slate-700 bg-slate-900 p-2 text-sm text-slate-100"
-                                    rows="2"
-                                    placeholder="Reply…"
-                                    prop:value=move || draft.get()
-                                    on:input=move |ev| draft.set(event_target_value(&ev))
-                                ></textarea>
-                                <button
-                                    type="submit"
-                                    class="mt-1 rounded bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500"
-                                >"Post reply"</button>
-                            </form>
-                        })}
-                    </div>
-                }
-            }).collect_view()}
-        </div>
-    }
+/// pyfedi's thread is **nested**, not indented: `post/_post_replies.html:31-35`
+/// includes `_post_reply_teaser.html`, which recurses into its own `children`
+/// block at `:184-198` inside `div.replies.depth_{n}`. Flattening the list and
+/// pushing it right with a margin produces the same picture and none of the
+/// structure — a screen reader loses the levels, and `role="treeitem"` on a
+/// flat list is a lie — so the port nests.
+#[derive(Clone, PartialEq)]
+pub struct CommentNode {
+    pub comment: Comment,
+    pub children: Vec<CommentNode>,
 }
 
-/// Depth-first `(comment, depth)` rows from a flat list, ordered by creation
-/// time among siblings.
-fn threaded(comments: Vec<Comment>) -> Vec<(Comment, usize)> {
+/// Group the flat reply list into pyfedi's tree.
+///
+/// Sibling order is **the API's order, not re-sorted here**: the listing already
+/// applied the requested `sort` (`backend/src/comment.rs` `order_clause`), and a
+/// second ordering in the client would silently disagree with `?sort=top`.
+fn tree(comments: Vec<Comment>) -> Vec<CommentNode> {
     use std::collections::HashMap;
 
     let mut children: HashMap<Option<i64>, Vec<Comment>> = HashMap::new();
     for comment in comments {
         children.entry(comment.parent_id).or_default().push(comment);
     }
-    for siblings in children.values_mut() {
-        siblings.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    }
 
     fn walk(
         parent: Option<i64>,
-        depth: usize,
-        children: &mut std::collections::HashMap<Option<i64>, Vec<Comment>>,
-        out: &mut Vec<(Comment, usize)>,
-    ) {
-        if let Some(mut kids) = children.remove(&parent) {
-            for kid in kids.drain(..) {
-                let id = kid.id;
-                out.push((kid, depth));
-                walk(Some(id), depth + 1, children, out);
-            }
-        }
+        children: &mut HashMap<Option<i64>, Vec<Comment>>,
+    ) -> Vec<CommentNode> {
+        children
+            .remove(&parent)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|comment| {
+                let id = comment.id;
+                CommentNode {
+                    comment,
+                    children: walk(Some(id), children),
+                }
+            })
+            .collect()
     }
 
-    let mut out = Vec::new();
-    walk(None, 0, &mut children, &mut out);
-    out
+    walk(None, &mut children)
+}
+
+/// `post/_post_replies.html` — the sort buttons, the `#replies` tree, and the
+/// recursive teaser.
+#[component]
+pub fn CommentThread(
+    comments: Vec<Comment>,
+    #[prop(into)] sort: Signal<String>,
+    on_sort: Callback<String>,
+    on_reply: Callback<(i64, String)>,
+    can_reply: Signal<bool>,
+) -> impl IntoView {
+    let total = comments.len() as i64;
+    let nodes = tree(comments);
+    // `_post_replies.html:14-26`: Hot / Top / New / Old, with the titles pyfedi
+    // gives them. `hot` reads `post_reply.ranking` (pyfedi `app/post/util.py:172`).
+    let sorts = [
+        ("hot", "Hot", "Sort by magic"),
+        ("top", "Top", "Comments with the most upvotes"),
+        ("new", "New", "Show newest first"),
+        ("old", "Old", "Show oldest first"),
+    ];
+
+    view! {
+        <div class="row">
+            <div class="col">
+                <h2 class="visually-hidden">{plural(total, "Comment", "Comments")}</h2>
+                <div class="btn-group mt-1 mb-2">
+                    {sorts
+                        .into_iter()
+                        .map(|(key, label, title)| {
+                            let href_sort = key.to_string();
+                            let current = key.to_string();
+                            let click = key.to_string();
+                            view! {
+                                <a
+                                    href=format!("?sort={href_sort}#post_replies")
+                                    title=title
+                                    rel="nofollow noindex"
+                                    class=move || {
+                                        if sort.get() == current {
+                                            "btn btn-sm btn-primary"
+                                        } else {
+                                            "btn btn-sm btn-outline-secondary"
+                                        }
+                                    }
+                                    on:click=move |ev| {
+                                        ev.prevent_default();
+                                        on_sort.run(click.clone());
+                                    }
+                                >{label}</a>
+                            }
+                        })
+                        .collect_view()}
+                </div>
+
+                // `_post_replies.html:30`
+                <div
+                    id="replies"
+                    class="comments"
+                    role="tree"
+                    aria-label="Comments"
+                    aria-expanded="true"
+                >
+                    {nodes
+                        .into_iter()
+                        .map(|node| {
+                            view! { <CommentItem node=node on_reply=on_reply can_reply=can_reply /> }
+                        })
+                        .collect_view()}
+                </div>
+            </div>
+        </div>
+    }
+}
+
+/// `post/_post_reply_teaser.html` — one `div.container.comment`, recursing into
+/// `div.replies.depth_{n}` for its children.
+///
+/// The classes are pyfedi's: `comment`, plus `low_score` (score ≤ −10 and
+/// non-zero, `:17`), `distinguished`, `answer`. `original_poster`, `my_comment`
+/// and `reported` depend on the post's author, the viewer and a report table the
+/// reply payload does not carry; they are deliberately absent rather than
+/// guessed — a wrong `original_poster` badge is worse than none.
+#[component]
+pub fn CommentItem(
+    node: CommentNode,
+    on_reply: Callback<(i64, String)>,
+    can_reply: Signal<bool>,
+) -> AnyView {
+    let comment = node.comment;
+    let children = node.children;
+
+    let cid = comment.id;
+    let post_id = comment.post_id;
+    let depth = comment.depth;
+    let username = comment.username.clone();
+    let score = comment.score;
+    let up_votes = comment.up_votes;
+    let down_votes = comment.down_votes;
+    let deleted = comment.deleted;
+    let deleted_by = comment.deleted_by;
+    let author_id = comment.user_id;
+    let distinguished = comment.distinguished;
+    let answer = comment.answer;
+    let replies_enabled = comment.replies_enabled;
+    let body_html = comment.body_html.clone();
+    let body_text = comment.body.clone();
+    let created_at = comment.created_at.clone();
+    let edited_at = comment.edited_at.clone();
+    let child_count = comment.child_count;
+
+    // The reader's own collapse, which starts from the server's answer for this
+    // viewer (`collapsed` is resolved per-viewer in the backend, threshold and
+    // all) rather than from a threshold re-derived here.
+    let open = RwSignal::new(!comment.collapsed);
+    let reply_open = RwSignal::new(false);
+    let draft = RwSignal::new(String::new());
+    let stored_collapsible = RwSignal::new(comment.collapsible);
+    let can_moderate = comment.can_moderate;
+
+    let mut classes = String::from("container comment");
+    // `_post_reply_teaser.html:17` — `{% if post_reply.score and post_reply.score <= -10 %}`
+    if score != 0 && score <= -10 {
+        classes.push_str(" low_score");
+    }
+    if distinguished {
+        classes.push_str(" distinguished");
+    }
+    if answer {
+        classes.push_str(" answer");
+    }
+
+    let depth_class = format!("replies hidable depth_{depth}");
+    // `aria-level` is not in Leptos 0.8's typed attribute set, and `attr:` is
+    // emitted literally, so it is set on the node. pyfedi writes
+    // `aria-level="{{ post_reply.depth+1 }}"` (`_post_reply_teaser.html:17`);
+    // a tree whose items do not announce their level is not a tree.
+    let node = NodeRef::<leptos::html::Div>::new();
+    let level = (depth + 1).to_string();
+    Effect::new(move |_| {
+        if let Some(el) = node.get() {
+            let _ = el.set_attribute("aria-level", &level);
+        }
+    });
+    let time_iso = created_at.clone();
+    let time_text = api::relative_time(&created_at);
+    let edited = edited_at.clone();
+
+    view! {
+        <div node_ref=node class=classes id=format!("comment_{cid}") role="treeitem">
+            // `:31-64` — who wrote it and when. pyfedi's `render_username` emits
+            // the `u/` link; the flair spans it may add are not in this payload.
+            <div class="row">
+                <div class="col-auto comment_author">
+                    <span class="visually-hidden">"by"</span>
+                    <a class="author_link" href=format!("/u/{username}")>{username.clone()}</a>
+                    {distinguished.then(|| view! {
+                        <span class="fe fe-distinguished orangered" title="Moderator"></span>
+                    })}
+                    <span class="comment_time">
+                        <a href=format!("/post/{post_id}#comment_{cid}")>
+                            {edited.map(|when| {
+                                let iso = when.clone();
+                                let text = api::relative_time(&when);
+                                view! {
+                                    <>{ "edited " }<time datetime=iso.clone() title=iso>{text}</time></>
+                                }.into_any()
+                            }).unwrap_or_else(|| view! {
+                                <time datetime=time_iso.clone() title=time_iso.clone()>{time_text}</time>
+                            }.into_any())}
+                        </a>
+                    </span>
+                    <span class="visually-hidden">{format!(" depth: {}", depth + 1)}</span>
+                    {deleted.then(|| view! {
+                        <span class="red fe fe-delete" title="Comment deleted"></span>
+                    })}
+                </div>
+            </div>
+
+            // `:66-78` — the body, or pyfedi's two deleted sentences.
+            <div class="row comment_body hidable" style=move || if open.get() { "" } else { "display: none" }>
+                <div class="col-12 pr-0">
+                    {if deleted {
+                        if deleted_by.is_some() && deleted_by != Some(author_id) {
+                            view! { <p>"Deleted by moderator"</p> }.into_any()
+                        } else {
+                            view! { <p>"Deleted by author"</p> }.into_any()
+                        }
+                    } else if let Some(html) = body_html.clone() {
+                        view! { <div inner_html=html></div> }.into_any()
+                    } else {
+                        // No rendered body in the payload (older row): show the
+                        // source rather than nothing.
+                        view! { <p style="white-space: pre-wrap">{body_text.clone()}</p> }.into_any()
+                    }}
+                </div>
+            </div>
+
+            // `:103-179` — reply, votes, collapse, options.
+            <div class="comment_actions hidable" style=move || if open.get() { "" } else { "display: none" }>
+                <div class="post_replies_link">
+                    {if replies_enabled {
+                        view! {
+                            <a
+                                href=format!("/post/{post_id}#comment_{cid}")
+                                rel="nofollow noindex"
+                                on:click=move |ev| {
+                                    ev.prevent_default();
+                                    reply_open.update(|o| *o = !*o);
+                                }
+                            >
+                                <span class="fe fe-reply"></span>
+                                <span class="hide_skinny_mobile">" reply"</span>
+                            </a>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <span class="fe fe-lock text-muted" title="locked"></span>
+                            <span class="hide_skinny_mobile">" "</span>
+                        }.into_any()
+                    }}
+                </div>
+
+                <VoteButtons kind=VoteKind::Comment id=cid initial_score=Signal::derive(move || score) />
+                // The score's own tooltip carries the split, as pyfedi's does
+                // (`_comment_voting_buttons.html:9`: `title="{{ up }}, {{ down }}"`).
+                <span class="visually-hidden">{format!("{up_votes} up, {down_votes} down")}</span>
+
+                <div class="hide_button">
+                    <a
+                        href="#"
+                        title=move || if open.get() { "Collapse" } else { "Un-collapse" }
+                        on:click=move |ev| {
+                            ev.prevent_default();
+                            open.update(|o| *o = !*o);
+                        }
+                    >
+                        <span class=move || if open.get() { "fe fe-collapse" } else { "fe fe-expand" }></span>
+                    </a>
+                </div>
+
+                // The moderator's collapsible switch, which pyfedi keeps in
+                // `post_reply_options.html`. It is shown only where
+                // `POST /api/comments/:id/collapsible/:mode` would accept it.
+                {can_moderate.then(|| view! {
+                    <div class="comment_actions_link">
+                        <a
+                            href="#"
+                            title=move || if stored_collapsible.get() { "Make non-collapsible" } else { "Make collapsible" }
+                            on:click=move |ev| {
+                                ev.prevent_default();
+                                let next = !stored_collapsible.get_untracked();
+                                spawn_local(async move {
+                                    if api::set_comment_collapsible(cid, next).await.is_ok() {
+                                        stored_collapsible.set(next);
+                                    }
+                                });
+                            }
+                        >
+                            <span class="fe fe-options"></span>
+                        </a>
+                    </div>
+                })}
+            </div>
+
+            // `:181` — where pyfedi's inline reply form is swapped in. Ours is
+            // already a form in the page; `add_reply_inline.html` is ledger row 3.
+            <div id=format!("reply_to_{cid}") class="hidable">
+                {move || reply_open.get().then(|| view! {
+                    <form
+                        class="mt-2"
+                        on:submit=move |ev| {
+                            ev.prevent_default();
+                            let value = draft.get_untracked();
+                            if value.trim().is_empty() {
+                                return;
+                            }
+                            on_reply.run((cid, value));
+                            draft.set(String::new());
+                            reply_open.set(false);
+                        }
+                    >
+                        <textarea
+                            class="form-control"
+                            rows="2"
+                            placeholder="Reply…"
+                            prop:value=move || draft.get()
+                            on:input=move |ev| draft.set(event_target_value(&ev))
+                        ></textarea>
+                        <button type="submit" class="btn btn-primary btn-sm mt-1">"Reply"</button>
+                    </form>
+                })}
+            </div>
+
+            // `:184-198` — the nested replies, one group per depth.
+            {(!children.is_empty()).then(|| view! {
+                <div class=depth_class role="group">
+                    {children
+                        .into_iter()
+                        .map(|child| {
+                            view! { <CommentItem node=child on_reply=on_reply can_reply=can_reply /> }
+                        })
+                        .collect_view()}
+                </div>
+            })}
+            {(!can_reply.get() && child_count > 0).then(|| view! { <span></span> })}
+        </div>
+        <hr class="visually-hidden" />
+    }
+    .into_any()
 }

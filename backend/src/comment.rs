@@ -46,6 +46,9 @@ pub struct CommentResponse {
     pub user_id: Option<i64>,
     pub username: String,
     pub body: String,
+    /// `post_reply.body_html` — what the thread renders. Absent for a deleted
+    /// reply, which is shown as "Deleted by author" instead.
+    pub body_html: Option<String>,
     pub parent_id: Option<i64>,
     pub root_id: Option<i64>,
     pub depth: i32,
@@ -145,6 +148,10 @@ struct CommentRow {
     /// ordinary one, which is the same as not having the setting.
     from_bot: bool,
     collapsible: bool,
+    /// The rendered body. pyfedi's thread renders `post_reply.body_html`
+    /// (`_post_reply_teaser.html:75`), not the markdown source, so the column
+    /// travels with the reply instead of being re-rendered in the client.
+    body_html: Option<String>,
     edited_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
 }
@@ -183,6 +190,11 @@ fn row_to_response(
             "[deleted]".to_string()
         } else {
             row.body.clone()
+        },
+        body_html: if row.deleted {
+            None
+        } else {
+            row.body_html.clone()
         },
         parent_id: row.parent_id,
         root_id: row.root_id,
@@ -224,7 +236,7 @@ async fn fetch_comment_with_username(
         SELECT id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                score, up_votes, down_votes, child_count,
                distinguished, answer, deleted, deleted_by,
-               replies_enabled, from_bot, collapsible, edited_at, created_at
+               replies_enabled, from_bot, collapsible, body_html, edited_at, created_at
         FROM post_reply
         WHERE id = $1
         "#,
@@ -323,8 +335,12 @@ pub async fn list_comments(
     let per_page = params.per_page.unwrap_or(50).min(100).max(1);
     let offset = (page - 1) * per_page;
 
-    // Determine sort order
+    // Determine sort order. `hot` is pyfedi's default for a post's thread
+    // (`app/post/util.py:172-173`: `order_by(desc(PostReply.ranking))`), and it
+    // is the only arm that reads a stored ranking rather than a timestamp — so
+    // it is faithful whether or not the ranking job has run yet.
     let order_clause = match params.sort.as_deref() {
+        Some("hot") => "ORDER BY ranking DESC, created_at DESC",
         Some("top") => "ORDER BY score DESC, created_at ASC",
         Some("old") => "ORDER BY created_at ASC",
         _ => "ORDER BY created_at DESC", // "new" or default
@@ -358,7 +374,7 @@ pub async fn list_comments(
                pr.parent_id, pr.root_id, pr.depth,
                pr.score, pr.up_votes, pr.down_votes, pr.child_count,
                pr.distinguished, pr.answer, pr.deleted, pr.deleted_by,
-               pr.replies_enabled, pr.from_bot, pr.collapsible, pr.edited_at, pr.created_at
+               pr.replies_enabled, pr.from_bot, pr.collapsible, pr.body_html, pr.edited_at, pr.created_at
         FROM post_reply pr
         WHERE pr.post_id = $1
         {}
@@ -540,7 +556,7 @@ pub async fn create_comment(
             SELECT id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                    score, up_votes, down_votes, child_count,
                    distinguished, answer, deleted, deleted_by,
-                   replies_enabled, from_bot, collapsible, edited_at, created_at
+                   replies_enabled, from_bot, collapsible, body_html, edited_at, created_at
             FROM post_reply
             WHERE id = $1 AND post_id = $2
             "#,
@@ -621,7 +637,7 @@ pub async fn create_comment(
         RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                   score, up_votes, down_votes, child_count,
                   distinguished, answer, deleted, deleted_by,
-                  replies_enabled, from_bot, collapsible, edited_at, created_at
+                  replies_enabled, from_bot, collapsible, body_html, edited_at, created_at
         "#,
     )
     .bind(auth.user_id)
@@ -742,7 +758,7 @@ pub async fn edit_comment(
         RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                   score, up_votes, down_votes, child_count,
                   distinguished, answer, deleted, deleted_by,
-                  replies_enabled, from_bot, collapsible, edited_at, created_at
+                  replies_enabled, from_bot, collapsible, body_html, edited_at, created_at
         "#,
     )
     .bind(trimmed)
@@ -1247,6 +1263,49 @@ mod tests {
         assert_eq!(req.per_page, Some(25));
     }
 
+    /// The thread renders `body_html`, and `CommentRow` decodes it — so a query
+    /// that selects into `CommentRow` without it fails at **runtime**, with
+    /// `ColumnNotFound("body_html")`, not at compile time. That is exactly what
+    /// shipped once: four query sites were updated and a fifth, the reply
+    /// listing at the top of this file, was not, and the live thread answered
+    /// `{"error":"Database error"}` while every test stayed green.
+    ///
+    /// This is a source-level assertion on purpose. It has no database to stand
+    /// up, it runs in milliseconds, and it fails on the one mistake that is
+    /// invisible to the type system: a column list that forgot a field.
+    #[test]
+    fn every_comment_select_selects_body_html() {
+        let src = include_str!("comment.rs");
+        let mut checked = 0;
+        for (idx, _) in src.match_indices("FROM post_reply") {
+            // `post_reply_bookmark` is a different table and a `FROM post_reply`
+            // followed by an identifier character is not this one.
+            if src[idx + "FROM post_reply".len()..]
+                .chars()
+                .next()
+                .map(|c| c.is_alphanumeric() || c == '_')
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let start = src[..idx]
+                .rfind("SELECT")
+                .expect("a `FROM post_reply` clause is always preceded by a SELECT");
+            let projection = &src[start..idx];
+            // Only projections that decode a `CommentRow` carry its fields; the
+            // `COUNT(*)` and the `path` lookups select one column on purpose.
+            if !projection.contains("collapsible") {
+                continue;
+            }
+            assert!(
+                projection.contains("body_html"),
+                "a SELECT .. FROM post_reply that decodes CommentRow omits body_html:\n{projection}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 4, "expected the listing, the single read, the branch read and the thread view; found {checked}");
+    }
+
     #[test]
     fn test_comment_response_serializes() {
         let resp = CommentResponse {
@@ -1255,6 +1314,7 @@ mod tests {
             user_id: Some(5),
             username: "testuser".to_string(),
             body: "Hello world".to_string(),
+            body_html: Some("<p>Hello world</p>".to_string()),
             parent_id: None,
             root_id: None,
             depth: 0,
