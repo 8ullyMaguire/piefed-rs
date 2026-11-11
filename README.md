@@ -7,14 +7,21 @@ parity with upstream, with **no enhancements of its own**.
 Backend: Rust (Axum 0.8) + PostgreSQL (SQLx 0.8, migrations embedded).
 Frontend: Leptos 0.8 (skeleton) + [Photon](https://github.com/Xyphyn/photon) (SvelteKit).
 
-> Looking for the enhanced fork? It lives in a **separate repository**,
-> **[FerrisFeed](https://git.polarisocial.xyz/hirrolot19/FerrisFeed)**, which is
-> built on this port and adds features on top of it. This repository is the
-> baseline that fork is diffed against — keep it clean.
+> Looking for the enhanced fork? It is **FerrisFeed**, a separate project built
+> on this port that adds features on top of it. It is **not published yet**:
+> `git.polarisocial.xyz` does not resolve (measured 2026-11-11), so the fork
+> exists only as a local checkout at `/personal/documents/code/rust/ferrisfeed`
+> on the build host. This repository is the baseline it is diffed against —
+> keep it clean.
 >
-> This file previously contained *FerrisFeed's* README (H1 "FerrisFeed", its tag
-> namespace, its feature list), which is why this repository and the fork were
-> described identically wherever descriptions are generated from READMEs.
+> The two are different projects with different promises: this one is parity
+> with pyfedi and **no enhancements of its own**; FerrisFeed is parity *plus*
+> declared additions, every one of them opt-in and default-off, and its own
+> README states the three rules that keep it mergeable back into this port.
+> Any older link to a `hirrolot19/FerrisFeed` repository was wrong: no such
+> repository exists, and this file previously carried *FerrisFeed's* README
+> (H1 "FerrisFeed", its tag namespace, its feature list), which is why the two
+> were described identically wherever a description is generated from a README.
 
 ## Scope
 
