@@ -95,6 +95,100 @@ pub(crate) async fn check_downvote_allowed(pool: &PgPool, user_id: i64, communit
     }
 }
 
+/// `app/utils.py:2132` and `:2176` — the head of `can_upvote` / `can_downvote`:
+///
+/// ```python
+/// if user is None or community is None or user.banned or user.bot
+///         or user.bot_override or user.ban_votes:
+///     return False
+/// ```
+///
+/// followed, in both, by `community.id in communities_banned_from(user.id)`.
+/// Every arm is here. `ban_votes` had no column at all before migration 018, so
+/// this predicate could not have been written earlier: a muted account's vote
+/// was accepted and counted.
+///
+/// A missing community (a post with `community_id IS NULL`) does not refuse:
+/// upstream's `community is None` arm refuses, but here a NULL community means a
+/// post whose community row is gone, and refusing would make those posts
+/// unvotable for everyone. The distinction is recorded rather than assumed —
+/// `app/utils.py:2132` is the rule, the NULL-community exemption is this port's.
+pub(crate) async fn vote_refused(
+    pool: &PgPool,
+    user_id: i64,
+    community_id: Option<i64>,
+) -> AppResult<bool> {
+    let flags: Option<(bool, bool, bool, bool)> = sqlx::query_as(
+        r#"SELECT COALESCE(banned, FALSE), COALESCE(bot, FALSE),
+                  COALESCE(bot_override, FALSE), COALESCE(ban_votes, FALSE)
+           FROM "user" WHERE id = $1"#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some((banned, bot, bot_override, ban_votes)) = flags else {
+        return Ok(true);
+    };
+    if banned || bot || bot_override || ban_votes {
+        return Ok(true);
+    }
+
+    if let Some(community_id) = community_id {
+        let banned_here: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM community_ban WHERE user_id = $1 AND community_id = $2)",
+        )
+        .bind(user_id)
+        .bind(community_id)
+        .fetch_one(pool)
+        .await?;
+        if banned_here {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// The vote state to report when a vote is refused, so the caller sees the
+/// truth rather than the vote it asked for.
+async fn current_post_vote(
+    pool: &PgPool,
+    user_id: i64,
+    post_id: i64,
+) -> AppResult<(i32, i32)> {
+    let score: Option<i32> = sqlx::query_scalar("SELECT score FROM post WHERE id = $1")
+        .bind(post_id)
+        .fetch_optional(pool)
+        .await?;
+    let mine: Option<i32> =
+        sqlx::query_scalar("SELECT value FROM post_vote WHERE user_id = $1 AND post_id = $2")
+            .bind(user_id)
+            .bind(post_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok((score.unwrap_or(0), mine.unwrap_or(0)))
+}
+
+/// The comment counterpart of `current_post_vote`.
+async fn current_comment_vote(
+    pool: &PgPool,
+    user_id: i64,
+    comment_id: i64,
+) -> AppResult<(i32, i32)> {
+    let score: Option<i32> = sqlx::query_scalar("SELECT score FROM post_reply WHERE id = $1")
+        .bind(comment_id)
+        .fetch_optional(pool)
+        .await?;
+    let mine: Option<i32> =
+        sqlx::query_scalar("SELECT value FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2")
+            .bind(user_id)
+            .bind(comment_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok((score.unwrap_or(0), mine.unwrap_or(0)))
+}
+
 /// Ensure the user hasn't exceeded the daily vote quota.
 /// Shared with the ActivityPub door, for the same reason.
 pub(crate) async fn check_vote_quota(pool: &PgPool, user_id: i64) -> AppResult<()> {
@@ -364,6 +458,22 @@ pub async fn vote_post(
             .await?
             .ok_or_else(|| AppError::NotFound("Post not found".into()))?;
 
+    // `can_upvote` / `can_downvote` first (`app/utils.py:2132`, `:2176`): a
+    // muted, banned or bot account, or one banned from this community, is
+    // refused before the community's downvote policy is even consulted.
+    //
+    // Upstream refuses silently — `app/shared/post.py:37-41` returns the
+    // unchanged voting-buttons partial, and the API door
+    // (`app/api/alpha/utils/post.py:1711`) returns the post as it stands. So the
+    // status is 200 and nothing is written; the body carries the *current*
+    // score and the caller's *current* vote, not the requested one, because a
+    // client that reads back its own request would show a vote that does not
+    // exist.
+    if vote_refused(&pool, auth.user_id, post.1).await? {
+        let (score, user_vote) = current_post_vote(&pool, auth.user_id, req.post_id).await?;
+        return Ok(Json(VoteResponse { score, user_vote }));
+    }
+
     // If downvoting, enforce community policy
     if req.value == -1 {
         if let Some(comm_id) = post.1 {
@@ -400,6 +510,13 @@ pub async fn vote_comment(
             .fetch_optional(&pool)
             .await?
             .ok_or_else(|| AppError::NotFound("Comment not found".into()))?;
+
+    // Same guard as the post door, same reason (`app/shared/reply.py:22-25`,
+    // `app/utils.py:2132`/`:2176`).
+    if vote_refused(&pool, auth.user_id, comment.1).await? {
+        let (score, user_vote) = current_comment_vote(&pool, auth.user_id, req.comment_id).await?;
+        return Ok(Json(VoteResponse { score, user_vote }));
+    }
 
     // If downvoting, enforce community policy
     if req.value == -1 {
