@@ -1424,54 +1424,49 @@ pub fn Tags() -> impl IntoView {
 pub fn TagPage() -> impl IntoView {
     let params = use_params_map();
     let name = move || params.read().get("name").unwrap_or_default();
-    let sort = RwSignal::new("hot".to_string());
+    // `tag/tag.html` has no sort control: the list is whatever `show_tag`'s
+    // default ordering returns (`app/tag/routes.py:27`).
     let posts = state::loader(
-        move || (name(), sort.get()),
-        move |(n, s)| async move { api::fetch_tag_posts(&n, &s).await },
+        move || name(),
+        move |n| async move { api::fetch_tag_posts(&n, "hot").await },
     );
 
     view! {
-        <section>
-            <h1 class="py-4 text-xl font-semibold text-slate-100">
-                {move || format!("#{}", name())}
-            </h1>
-            <div class="flex flex-wrap gap-1 border-b border-slate-800 pb-3">
-                {["hot", "new", "top", "old"].into_iter().map(|s| {
-                    let label = match s {
-                        "hot" => "Hot",
-                        "new" => "New",
-                        "top" => "Top",
-                        _ => "Old",
-                    };
-                    view! {
-                        <button
-                            class=move || if sort.get() == s {
-                                "rounded bg-slate-800 px-2 py-1 text-xs font-medium text-white"
-                            } else {
-                                "rounded px-2 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-white"
-                            }
-                            on:click=move |_| sort.set(s.to_string())
-                        >{label}</button>
-                    }
-                }).collect_view()}
-            </div>
-        </section>
+        // `tag/tag.html:10-11`
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                // `:12-20`
+                <nav id="breadcrumb_nav" aria-label="Breadcrumbs">
+                    <ol class="breadcrumb">
+                        <li class="breadcrumb-item"><a href="/">"Home"</a></li>
+                        <li class="breadcrumb-item"><a href="/tags">"Tags"</a></li>
+                        <li class="breadcrumb-item active" aria-current="page">{move || name()}</li>
+                    </ol>
+                </nav>
+                <h1 class="mt-2">{move || name()}</h1>
 
-        {render_load(posts, move |list| {
-            if list.posts.is_empty() {
-                let tag = name();
-                view! {
-                    <EmptyState
-                        title=format!("Nothing tagged #{tag}")
-                        hint="No post on this instance carries this tag yet.".to_string()
-                        action_href="/tags".to_string()
-                        action_label="All tags".to_string()
-                    />
-                }.into_any()
-            } else {
-                view! { <div>{list.posts.into_iter().map(|post| view! { <PostCard post=post /> }).collect_view()}</div> }.into_any()
-            }
-        })}
+                // `:21-27`
+                <div class="post_list">
+                    {render_load(posts, move |list| {
+                        if list.posts.is_empty() {
+                            view! { <p>"No posts in this tag yet."</p> }.into_any()
+                        } else {
+                            view! {
+                                {list.posts.into_iter().map(|post| view! { <PostCard post=post /> }).collect_view()}
+                            }.into_any()
+                        }
+                    })}
+                </div>
+
+                // `:29-40`
+                <nav aria-label="Pagination" class="mt-4" role="navigation"></nav>
+            </main>
+
+            // `:43-91`. pyfedi's anonymous side pane here is the RSS card; this
+            // port has no tag feed (`backend/src/tag.rs` wires no `/rss`), so the
+            // pane is present and empty rather than linking to a 404.
+            <aside id="side_pane" class="col-12 col-lg-4 side_pane" role="complementary"></aside>
+        </div>
     }
 }
 
