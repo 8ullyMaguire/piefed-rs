@@ -1210,12 +1210,72 @@ pub fn Submit() -> impl IntoView {
 
 // ─────────────────────────── auth ───────────────────────────
 
+
+/// pyfedi's `.password-container`: the input plus the two eye links that toggle
+/// it (`auth/login.html:19-23`, rendered as `.hidePassword`/`.showPassword`
+/// anchors around `/static/images/eye-password-*.svg`). The stylesheet hides the
+/// links' text and sizes the images; the behaviour is `static/js/piefed.js`,
+/// which swaps `type` between password and text.
+fn password_input(
+    id: &'static str,
+    label: &'static str,
+    autocomplete: &'static str,
+    value: RwSignal<String>,
+    reveal: RwSignal<bool>,
+) -> impl IntoView {
+    view! {
+        <div class="password-container">
+            <div class="mb-3 required">
+                <label class="form-label" for=id>{label}</label>
+                <input
+                    class="form-control"
+                    id=id
+                    maxlength="129"
+                    minlength="8"
+                    name=id
+                    required
+                    title="Minimum length 8, maximum 128"
+                    type=move || if reveal.get() { "text" } else { "password" }
+                    autocomplete=autocomplete
+                    prop:value=move || value.get()
+                    on:input=move |ev| value.set(event_target_value(&ev))
+                />
+            </div>
+            <a
+                href="#"
+                class="hidePassword"
+                title="Show password"
+                style=move || if reveal.get() { "display: none;" } else { "" }
+                on:click=move |ev| {
+                    ev.prevent_default();
+                    reveal.set(true);
+                }
+            >
+                <img src="/static/images/eye-password-show.svg" alt="Show password" />
+            </a>
+            <a
+                href="#"
+                class="showPassword"
+                title="Hide password"
+                style=move || if reveal.get() { "" } else { "display: none;" }
+                on:click=move |ev| {
+                    ev.prevent_default();
+                    reveal.set(false);
+                }
+            >
+                <img src="/static/images/eye-password-hide.svg" alt="Hide password" />
+            </a>
+        </div>
+    }
+}
+
 #[component]
 pub fn Login() -> impl IntoView {
     let auth = state::auth();
     let navigate = use_navigate();
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
+    let reveal = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
 
@@ -1241,40 +1301,96 @@ pub fn Login() -> impl IntoView {
     };
 
     view! {
-        <h1 class="py-4 text-xl font-semibold text-slate-100">"Log in"</h1>
-        <form class="max-w-sm space-y-3" on:submit=submit>
-            <label class="block">
-                <span class="text-xs text-slate-400">"Username"</span>
-                <input
-                    class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                    autocomplete="username"
-                    prop:value=move || username.get()
-                    on:input=move |ev| username.set(event_target_value(&ev))
-                />
-            </label>
-            <label class="block">
-                <span class="text-xs text-slate-400">"Password"</span>
-                <input
-                    type="password"
-                    class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                    autocomplete="current-password"
-                    prop:value=move || password.get()
-                    on:input=move |ev| password.set(event_target_value(&ev))
-                />
-            </label>
-            {move || error.get().map(|e| view! {
-                <p class="text-sm text-red-300" role="alert">{e}</p>
-            })}
-            <button
-                type="submit"
-                class="w-full rounded bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-                disabled=move || busy.get()
-            >{move || if busy.get() { "Logging in…" } else { "Log in" }}</button>
-        </form>
-        <p class="mt-4 text-sm text-slate-400">
-            "No account? "
-            <A href="/register" attr:class="text-emerald-400 hover:underline">"Register"</A>
-        </p>
+        // `auth/login.html:11-16`
+        <div class="row">
+            <div class="col col-login mx-auto">
+                <div class="card mt-5">
+                    <div class="card-body p-6">
+                        <h1 class="card-title text-center">"Log in"</h1>
+                        <form method="post" on:submit=submit>
+                            // `:17` is `form.csrf_token()`; this API authenticates
+                            // with a bearer token and issues no CSRF token.
+                            <div class="mb-3 required">
+                                <label class="form-label" for="user_name">"User name"</label>
+                                <input
+                                    autocomplete="username"
+                                    autofocus
+                                    class="form-control"
+                                    id="user_name"
+                                    name="user_name"
+                                    placeholder="or email"
+                                    required
+                                    type="text"
+                                    prop:value=move || username.get()
+                                    on:input=move |ev| username.set(event_target_value(&ev))
+                                />
+                            </div>
+                            {password_input(
+                                "password",
+                                "Password",
+                                "current-password",
+                                password,
+                                reveal,
+                            )}
+                            // `:24` is `form.low_bandwidth_mode`; it is a per-session
+                            // rendering preference on the Python side and this port
+                            // has no such setting, so the checkbox is rendered and
+                            // disabled rather than saved and ignored.
+                            <div class="mb-3 form-check">
+                                <input
+                                    class="form-check-input"
+                                    id="low_bandwidth_mode"
+                                    name="low_bandwidth_mode"
+                                    type="checkbox"
+                                    value="y"
+                                    disabled
+                                />
+                                <label class="form-check-label" for="low_bandwidth_mode">
+                                    "Low bandwidth mode"
+                                </label>
+                            </div>
+                            // `:25` is a hidden timezone field the page fills from
+                            // the browser; `RegisterRequest`/`LoginRequest` carry no
+                            // timezone, so it is not sent.
+                            <input
+                                class="btn btn-primary btn-md"
+                                id="submit"
+                                name="submit"
+                                type="submit"
+                                value=move || if busy.get() { "Logging in…" } else { "Log In" }
+                                disabled=move || busy.get()
+                            />
+                        </form>
+                        {move || error.get().map(|e| view! {
+                            <div class="alert alert-danger mt-3" role="alert">{e}</div>
+                        })}
+                        // `:28-31` — the passkey button needs WebAuthn enrolment,
+                        // which this port does not have.
+                        <hr />
+                        <p class="text-center">
+                            <button
+                                class="btn btn-outline-primary mt-4 mb-3"
+                                id="log_in_with_passkey"
+                                disabled
+                                title="Passkeys are not available on this instance yet"
+                            >"Log in with a passkey"</button>
+                        </p>
+                        // `:32-54` are the OAuth branches; this instance configures
+                        // none of them, so `google_oauth` etc. are false and the
+                        // template emits nothing for them either.
+                        <hr />
+                        <p>
+                            "New User? "
+                            <a href="/register">"Register new account"</a>
+                        </p>
+                        <p class="mb-0">
+                            "Forgot Your Password? "
+                            <a href="/reset_password">"Reset it"</a>
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </div>
     }
 }
 
@@ -1286,12 +1402,13 @@ pub fn Register() -> impl IntoView {
     let username = RwSignal::new(String::new());
     let email = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
+    let password2 = RwSignal::new(String::new());
+    let reveal = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
 
-    // The instance decides whether registration is open; the form says so
-    // instead of letting the server reject the submission with a 403 that reads
-    // like a bug.
+    // `auth/register.html:14` — `site.registration_mode != 'Closed'` decides
+    // whether the form or the closed notice renders.
     let registration_mode = move || {
         site.and_then(|s| s.load.get())
             .and_then(|l| l.ok())
@@ -1299,9 +1416,17 @@ pub fn Register() -> impl IntoView {
             .unwrap_or_else(|| "open".to_string())
     };
 
-    let submit = move |ev: leptos::ev::SubmitEvent| {
+    // A `Callback`, not a closure: the two branches of `:14`/`:73` each need it,
+    // and `on:submit` takes its handler by value.
+    let submit = Callback::new(move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         if busy.get_untracked() {
+            return;
+        }
+        // `:48` is `password2`; pyfedi's form rejects a mismatch before the
+        // server sees it, and so does this one.
+        if password.get_untracked() != password2.get_untracked() {
+            error.set(Some("The two passwords do not match.".to_string()));
             return;
         }
         busy.set(true);
@@ -1322,65 +1447,104 @@ pub fn Register() -> impl IntoView {
             }
             busy.set(false);
         });
-    };
+    });
 
     view! {
-        <h1 class="py-4 text-xl font-semibold text-slate-100">"Register"</h1>
-        {move || (registration_mode() != "open").then(|| view! {
-            <p class="mb-3 rounded border border-amber-900 bg-amber-950/40 px-3 py-2 text-sm text-amber-200">
-                {format!("This instance is not open for registration (mode: {}).", registration_mode())}
-            </p>
-        })}
-        <form class="max-w-sm space-y-3" on:submit=submit>
-            <label class="block">
-                <span class="text-xs text-slate-400">"Username"</span>
-                <input
-                    class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                    autocomplete="username"
-                    prop:value=move || username.get()
-                    on:input=move |ev| username.set(event_target_value(&ev))
-                />
-                <span class="mt-1 block text-[11px] text-slate-500">"3–255 characters."</span>
-            </label>
-            <label class="block">
-                <span class="text-xs text-slate-400">"Email"</span>
-                <input
-                    type="email"
-                    class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                    autocomplete="email"
-                    prop:value=move || email.get()
-                    on:input=move |ev| email.set(event_target_value(&ev))
-                />
-            </label>
-            <label class="block">
-                <span class="text-xs text-slate-400">"Password"</span>
-                <input
-                    type="password"
-                    class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                    autocomplete="new-password"
-                    prop:value=move || password.get()
-                    on:input=move |ev| password.set(event_target_value(&ev))
-                />
-                <span class="mt-1 block text-[11px] text-slate-500">"At least 8 characters."</span>
-            </label>
-            {move || error.get().map(|e| view! {
-                <p class="text-sm text-red-300" role="alert">{e}</p>
-            })}
-            <button
-                type="submit"
-                class="w-full rounded bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-                disabled=move || busy.get()
-            >{move || if busy.get() { "Creating…" } else { "Create account" }}</button>
-        </form>
+        // `:10-13`
+        <div class="row">
+            <div class="col col-login mx-auto">
+                <div class="card mt-5">
+                    <div class="card-body p-6" id="registration_form">
+                        {move || {
+                            if registration_mode() == "closed" {
+                                // `:73-81`
+                                view! {
+                                    <p>"Registration is closed. Only admins can create accounts."</p>
+                                    <p>
+                                        "If you would like to sign up, ask an admin of this instance to create your account."
+                                    </p>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <h1 class="card-title text-center">"Create new account"</h1>
+                                    <p class="text-center">"or use a username and password:"</p>
+                                    <form method="post" on:submit=move |ev| submit.run(ev)>
+                                        <div class="mb-3 required">
+                                            <label class="form-label" for="user_name">"User name"</label>
+                                            <input
+                                                autocomplete="username"
+                                                autofocus
+                                                class="form-control"
+                                                id="user_name"
+                                                name="user_name"
+                                                required
+                                                type="text"
+                                                prop:value=move || username.get()
+                                                on:input=move |ev| username.set(event_target_value(&ev))
+                                            />
+                                        </div>
+                                        <div class="mb-3 required">
+                                            <label class="form-label" for="email">"Email"</label>
+                                            <input
+                                                class="form-control"
+                                                id="email"
+                                                name="email"
+                                                required
+                                                type="email"
+                                                prop:value=move || email.get()
+                                                on:input=move |ev| email.set(event_target_value(&ev))
+                                            />
+                                        </div>
+                                        {password_input(
+                                            "password",
+                                            "Password",
+                                            "new-password",
+                                            password,
+                                            reveal,
+                                        )}
+                                        <div class="mb-3 required">
+                                            <label class="form-label" for="password2">"Repeat password"</label>
+                                            <input
+                                                class="form-control"
+                                                id="password2"
+                                                maxlength="129"
+                                                minlength="8"
+                                                name="password2"
+                                                required
+                                                type="password"
+                                                autocomplete="new-password"
+                                                prop:value=move || password2.get()
+                                                on:input=move |ev| password2.set(event_target_value(&ev))
+                                            />
+                                        </div>
+                                        <input
+                                            class="btn btn-primary btn-md"
+                                            id="submit"
+                                            name="submit"
+                                            type="submit"
+                                            value=move || if busy.get() { "Registering…" } else { "Register" }
+                                            disabled=move || busy.get()
+                                        />
+                                    </form>
+                                    <hr />
+                                    <p>
+                                        "Already have an account? "
+                                        <a href="/login">"Log in"</a>
+                                    </p>
+                                }.into_any()
+                            }
+                        }}
+                        {move || error.get().map(|e| view! {
+                            <div class="alert alert-danger mt-3" role="alert">{e}</div>
+                        })}
+                    </div>
+                </div>
+            </div>
+        </div>
     }
 }
 
-// ─────────────────────────── tags ───────────────────────────
 
-/// Every tag on the instance, by how many posts carry it.
-///
-/// The endpoint existed and nothing linked to it, which made a hashtag
-/// undiscoverable even once it was visible on the post that carried it.
 #[component]
 pub fn Tags() -> impl IntoView {
     let tags = state::loader(|| (), |_| async { api::fetch_tags().await });
