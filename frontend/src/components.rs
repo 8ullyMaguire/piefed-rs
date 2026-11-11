@@ -61,6 +61,19 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
         }
     };
 
+    // `data-bs-toggle` is not in Leptos 0.8's typed attribute set and `attr:`
+    // emits nothing for plain elements, so it is set on the node. Bootstrap's
+    // dropdown data-api is delegated on `document`, so an attribute added after
+    // mount still opens the menu (and the earlier attempt proved the cost of
+    // assuming `attr:` works: the attribute was simply absent from the DOM and
+    // the menu never opened).
+    let account_toggle = NodeRef::<leptos::html::A>::new();
+    Effect::new(move |_| {
+        if let Some(el) = account_toggle.get() {
+            let _ = el.set_attribute("data-bs-toggle", "dropdown");
+        }
+    });
+
     view! {
         <div class="navbar navbar-expand-lg sticky-lg-top">
             <div class="container-lg pl-lg-0" role="banner">
@@ -86,10 +99,16 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
                 </button>
 
                 <div
-                    class=move || if open.get() {
-                        "collapse navbar-collapse show"
-                    } else {
-                        "collapse navbar-collapse"
+                    // `base.html:197` — `collapse navbar-collapse{% if
+                    // current_user.is_authenticated %} authenticated{% endif %}`.
+                    class=move || {
+                        let signed_in = auth.username.get().is_some();
+                        match (open.get(), signed_in) {
+                            (true, true) => "collapse navbar-collapse show authenticated",
+                            (true, false) => "collapse navbar-collapse show",
+                            (false, true) => "collapse navbar-collapse authenticated",
+                            (false, false) => "collapse navbar-collapse",
+                        }
                     }
                     id="navbarSupportedContent"
                     role="navigation"
@@ -106,28 +125,48 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
                         </li>
                         {move || match auth.username.get() {
                             Some(name) => view! {
+                                // `:222-267` — the account dropdown. Only the
+                                // items whose target this port actually serves
+                                // are rendered; pyfedi's View profile, Edit
+                                // profile, Chats, Bookmarks, Follow requests,
+                                // Activity alerts, Scheduled posts and Hidden
+                                // posts all point at pages this port has not
+                                // built, and a dropdown full of 404s is not a
+                                // port of the dropdown.
+                                <li class="nav-item dropdown account_menu_parent">
+                                    <a
+                                        class="nav-link dropdown-toggle"
+                                        href="#"
+                                        node_ref=account_toggle
+                                        aria-haspopup="true"
+                                        aria-expanded="false"
+                                    >"Account"</a>
+                                    <ul class="dropdown-menu text-end text-lg-start">
+                                        <li>
+                                            <a class="dropdown-item" href="/submit">"Submit post"</a>
+                                        </li>
+                                        <li>
+                                            // `:263` is `<a class="dropdown-item"
+                                            // href="/auth/logout">`; this API
+                                            // revokes with a POST, so the item
+                                            // renders in the same place and does
+                                            // the same thing.
+                                            <a
+                                                class="dropdown-item"
+                                                href="/"
+                                                on:click=move |ev| {
+                                                    ev.prevent_default();
+                                                    auth.end_session();
+                                                    spawn_local(async move { let _ = api::logout().await; });
+                                                }
+                                            >"Log out"</a>
+                                        </li>
+                                    </ul>
+                                </li>
+                                // `:293-295`
                                 <li class="nav-item content-center create_menu_parent">
                                     <a class="nav-link" href="/submit" title="Create post">
                                         <span class="fe fe-plus"></span>
-                                    </a>
-                                </li>
-                                <li class="nav-item dropdown account_menu_parent">
-                                    <a class="nav-link dropdown-toggle" href="#" role="button">
-                                        {name}
-                                    </a>
-                                </li>
-                                <li class="nav-item content-center" aria-label="Settings">
-                                    <a
-                                        class="nav-link"
-                                        href="#"
-                                        title="Log out"
-                                        on:click=move |ev| {
-                                            ev.prevent_default();
-                                            auth.end_session();
-                                            spawn_local(async move { let _ = api::logout().await; });
-                                        }
-                                    >
-                                        <span class="fe fe-logout"></span>
                                     </a>
                                 </li>
                             }.into_any(),

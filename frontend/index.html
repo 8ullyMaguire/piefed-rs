@@ -64,6 +64,15 @@
          <script src="..."> only loads the file, so the wasm was never
          instantiated, main() never ran, mount_to_body never executed, and the
          page was blank white with nothing in the console but the network log. -->
+    <!-- Bootstrap's JavaScript, at flask-bootstrap's own paths and in its own
+         order (`bootstrap.load_js()` at base.html:387 emits exactly these two
+         tags). Without them `data-bs-toggle="dropdown"` is an inert attribute:
+         the account dropdown, the navbar collapse and the colour-mode menu all
+         open nothing. Both files are fetched from the reference instance and are
+         the same 5.3.5 build as the stylesheet above. -->
+    <script src="/bootstrap/static/umd/popper.min.js?v=__BUILD__"></script>
+    <script src="/bootstrap/static/js/bootstrap.min.js?v=__BUILD__"></script>
+
     <script type="module">
       import init from "/pkg/pyfedi.js?v=__BUILD__";
       try {
