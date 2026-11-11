@@ -35,6 +35,28 @@ CHROME_CANDIDATES = [
 
 ATTR = re.compile(r'\b(class|id)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
 CHALLENGE = re.compile(r"Just a moment|cf-browser-verification|Attention Required", re.I)
+# A Jinja template that renders a None variable emits `class="None"`. It is a bug
+# in the reference's template, not a class anyone styled.
+DEGENERATE = {"None", "none", "null", "undefined", "true", "false"}
+ALLOWANCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity-allowances.txt")
+
+
+def allowances() -> dict:
+    """Tokens the port deliberately lacks, with the reason each is allowed.
+
+    Reported, never silently dropped: a missing token that is neither present nor
+    allowed is the finding, and `--strict` re-checks the allowed ones too.
+    """
+    out = {}
+    if not os.path.exists(ALLOWANCES):
+        return out
+    for line in open(ALLOWANCES, encoding="utf-8"):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        tok, _, reason = line.partition("   ")
+        out[tok.strip()] = reason.strip()
+    return out
 
 
 def chrome() -> str:
@@ -74,7 +96,7 @@ def tokens(html: str) -> tuple[set, set]:
         bucket = ids if m.group(1).lower() == "id" else classes
         for tok in raw.split():
             tok = tok.strip()
-            if not tok or tok.startswith("$") or len(tok) > 80:
+            if not tok or tok.startswith("$") or len(tok) > 80 or tok in DEGENERATE:
                 continue
             bucket.add(tok)
     return classes, ids
@@ -101,6 +123,8 @@ def main() -> int:
     ap.add_argument("--port", default=PORT_DEFAULT)
     ap.add_argument("--budget", type=int, default=20000, help="ms of virtual time to let the SPA mount")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--strict", action="store_true",
+                    help="count tokens listed in parity-allowances.txt as missing too")
     a = ap.parse_args()
 
     routes = list(a.routes)
@@ -147,10 +171,13 @@ def main() -> int:
 
         rc, ri = tokens(ref_html)
         pc, pi = tokens(port_html)
-        missing = sorted(rc - pc)
+        allowed = {} if a.strict else allowances()
+        missing = sorted(t for t in (rc - pc) if t not in allowed)
+        tolerated = sorted((rc - pc) & set(allowed))
         results.append({"route": route, "verdict": "missing" if missing else "ok",
                         "reference": len(rc) | len(ri), "port": len(pc | pi),
-                        "missing": missing[:200], "missing_count": len(missing)})
+                        "missing": missing[:200], "missing_count": len(missing),
+                        "allowed": {t: allowed[t] for t in tolerated}})
         if missing:
             worst = max(worst, 1)
             print(f"{route:38s} FAIL {len(missing)} class/id tokens missing "
@@ -160,7 +187,8 @@ def main() -> int:
             if len(missing) > 25:
                 print(f"    … {len(missing) - 25} more")
         else:
-            print(f"{route:38s} ok   every reference token present "
+            note = f", {len(tolerated)} allowed" if tolerated else ""
+            print(f"{route:38s} ok   every reference token present{note} "
                   f"({len(rc)}c/{len(ri)}i, port {len(pc)}c/{len(pi)}i)")
 
     if a.json:

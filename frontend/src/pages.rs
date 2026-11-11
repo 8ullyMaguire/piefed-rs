@@ -1789,7 +1789,11 @@ pub fn Tags() -> impl IntoView {
                     } else {
                         let total = list.total;
                         view! {
-                            <div class="table-responsive-md mt-4">
+                            // `tag/tag_cloud.html:53` wraps the list in
+                            // `table-responsive-sm` with `pt-4`; the `-md` variant
+                            // was this port's own spelling and left the reference's
+                            // token absent.
+                            <div class="table-responsive-sm pt-4 mt-4">
                                 <table class="tags_table table table-striped table-hover text-center">
                                     <caption class="visually-hidden">"Tags"</caption>
                                     <thead>

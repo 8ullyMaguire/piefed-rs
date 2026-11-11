@@ -1,0 +1,12 @@
+# Tokens the reference renders and this port deliberately does not.
+#
+# One token per line, then `# reason`. A token listed here is reported as
+# `allowed` and is not counted as missing; `--strict` ignores this file, so the
+# allowance can never hide a token permanently — run strict and you see it again.
+#
+# Adding a line is a claim about the port, so the reason has to name what would
+# remove it. An allowance with no exit condition is how a port stops being a port.
+
+baguetteBox-button   # injected by pyfedi's lightbox (baguetteBox.js) after load; the port ships no lightbox yet (S12 media)
+fe-explore           # the Explore menu item, gated on show_explore(); no /explore or /topics page in the port (S11)
+fe-moon              # the colour-mode icon for a light theme; the port defaults to dark and ships fe-sun (S1 shell)

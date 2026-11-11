@@ -123,18 +123,54 @@ are missing (they are listed) · `2` the port did not mount (empty `#root`, or
 `#shell-loading` still there — the blank-page gate) · `3` not comparable (the
 reference answered nothing).
 
+Three tokens are noise in the reference itself, not findings, and are dropped
+before the comparison: `class="None"` (a Jinja template rendering a None
+variable), and any expression fragment glued to a class name.
+
+Three more are real absences the port has decided not to have yet. They live in
+`deploy/parity-allowances.txt` with the reason and what would remove each one:
+
+| token | why it is allowed | removed by |
+|---|---|---|
+| `baguetteBox-button` | injected by pyfedi's lightbox after load | shipping a lightbox (S12) |
+| `fe-explore` | the Explore item, gated on `show_explore()` | an `/explore` or `/topics` page (S11) |
+| `fe-moon` | the colour icon for a light theme; the port defaults to dark and ships `fe-sun` | a light default, or a stored-theme seed (S1) |
+
+An allowed token is printed as `allowed`, never counted, and `--strict` re-checks
+them: run strict and the allowance disappears, which is the point of keeping the
+list in a file with reasons instead of in the code.
+
 **Today, on the 8 comparable routes:**
 
 | route | result |
 |---|---|
-| `/` | 52 reference classes/ids missing (ref 173c/393i, port 126c/32i) — the post teaser, i.e. S2 |
-| `/tags` | 8 missing |
-| `/statistics` | 7 missing |
-| `/about` | 4 missing |
-| `/login` | 4 missing |
-| `/communities`, `/register`, `/submit` | not comparable this run — the reference answered 49 bytes or hung |
+| `/about` | **ok** — every reference token present, 3 allowed |
+| `/login` | **ok** — every reference token present, 3 allowed |
+| `/tags` | 4 missing: `pt-4`, `table`, `table-responsive-sm`, `table-striped` — the *data* is missing, not the markup |
+| `/statistics` | 3 missing: `table`, `table-responsive`, `fe-external` — same |
+| `/` | 52 missing (ref 173c/393i, port 126c/32i) — the post teaser, i.e. S2 |
 
-0/8 match. That is the honest number: the shell now matches, the pages do not.
+The two red pages are red for a measured reason, checked against the database
+rather than guessed at:
+
+```
+$ psql -d piefed -c "select count(*) from tag"        → 0
+$ psql -d piefed -c "select domain, active_1mo from instance"
+  suki.polarisocial.xyz   | 0
+  piefed.polarisocial.xyz | 0
+```
+
+`/tags` renders "There are no tags to display" because the instance has no tags;
+`/statistics` renders "There are no instances to show" because its query requires
+`active_1mo > 0` and this instance's own monthly-active count is 0. The table
+markup with the reference's exact classes is in `pages.rs` and renders as soon as
+there is a row to put in it. Neither is a markup defect, and neither is fixed by
+editing markup — which is exactly why the check names the tokens instead of
+reporting "page differs".
+
+`/communities`, `/register`, `/submit` were not comparable in this run: the
+reference answered 49 bytes or hung. `dom_parity.py` exits 3 for those rather than
+counting them as matches.
 
 ## 5. `deploy/reference_snapshot.py` — the reference, frozen
 
