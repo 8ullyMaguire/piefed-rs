@@ -51,7 +51,7 @@ pub fn Home() -> impl IntoView {
         move || sort.get(),
         move |s| async move { api::fetch_posts(&s, None, 1).await },
     );
-    let communities = state::loader(|| (), |_| async { api::communities("popular", 1).await });
+    let communities = state::loader(|| (), |_| async { api::communities("popular", 1, None).await });
 
     let sort_btn = move |value: &'static str, label: &'static str, enabled: bool| {
         view! {
@@ -140,16 +140,53 @@ pub fn Home() -> impl IntoView {
 
 // ─────────────────────────── communities ───────────────────────────
 
+/// `list_communities.html` — pyfedi's communities table.
+///
+/// The reference is a **table**, not a card list: `:193-197` wraps it in
+/// `.table-responsive-md` around `table.communities_table.table.table-striped`,
+/// `:200-285` makes every column header a submit button whose `name="sort_by"`
+/// value is `<column> <asc|desc>`, and `:286-338` is one `<tr>` per community:
+/// join control, icon, name, active people, posts, comments, active, created,
+/// rank. The search form above it is `:26-88`.
 #[component]
 pub fn Communities() -> impl IntoView {
     let auth = state::auth();
     let version = RwSignal::new(0u32);
-    let sort = RwSignal::new("new".to_string());
-    let list = state::loader(
-        move || (sort.get(), version.get()),
-        move |(s, _)| async move { api::communities(&s, 1).await },
+
+    /// The query string pyfedi would have, read once so a link to
+    /// `/communities?sort_by=post_count+desc` opens sorted.
+    fn from_query(key: &str) -> Option<String> {
+        web_sys::window()
+            .and_then(|w| w.location().search().ok())
+            .and_then(|search| {
+                search.trim_start_matches('?').split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    (k == key).then(|| v.replace('+', " "))
+                })
+            })
+    }
+
+    // pyfedi's default for this page (`main/routes.py`): most recently created.
+    let sort_by = RwSignal::new(
+        from_query("sort_by").unwrap_or_else(|| "created_at desc".to_string()),
+    );
+    let search = RwSignal::new(from_query("search").unwrap_or_default());
+    let page = RwSignal::new(
+        from_query("page")
+            .and_then(|p| p.parse::<i64>().ok())
+            .unwrap_or(1),
     );
 
+    let list = state::loader(
+        move || (sort_by.get(), search.get(), page.get(), version.get()),
+        move |(sort, q, page, _)| async move {
+            api::communities(&sort, page, Some(q.as_str())).await
+        },
+    );
+
+    // The create form is ours, not pyfedi's: upstream's `Create local community`
+    // links to `community.add_local`, a page this port does not have yet. The
+    // capability stays behind pyfedi's own button class rather than disappearing.
     let name = RwSignal::new(String::new());
     let title = RwSignal::new(String::new());
     let description = RwSignal::new(String::new());
@@ -175,13 +212,12 @@ pub fn Communities() -> impl IntoView {
         error.set(None);
         leptos::task::spawn_local(async move {
             match api::create_community(n.trim(), t.trim(), d.trim()).await {
-                Ok(created) => {
+                Ok(_) => {
                     name.set(String::new());
                     title.set(String::new());
                     description.set(String::new());
                     show_form.set(false);
                     version.update(|v| *v += 1);
-                    let _ = created;
                 }
                 Err(e) => error.set(Some(e.message)),
             }
@@ -189,91 +225,313 @@ pub fn Communities() -> impl IntoView {
         });
     };
 
-    view! {
-        <div class="flex items-baseline justify-between border-b border-slate-800 py-4">
-            <h1 class="text-xl font-semibold text-slate-100">"Communities"</h1>
-            <div class="flex items-center gap-2">
-                {["new", "popular", "alphabetical"].into_iter().map(|s| {
-                    let label = match s { "popular" => "Popular", "alphabetical" => "A–Z", _ => "New" };
-                    view! {
-                        <button
-                            class=move || if sort.get() == s {
-                                "rounded bg-slate-800 px-2.5 py-1 text-xs font-medium text-white"
-                            } else {
-                                "rounded px-2.5 py-1 text-xs text-slate-400 hover:bg-slate-800"
-                            }
-                            on:click=move |_| sort.set(s.to_string())
-                        >{label}</button>
+    // `:200-285`. `sort_by` is `<column> <direction>`; the button offers the
+    // opposite direction of the one in force, exactly as the template's
+    // `value="title{{ ' asc' if sort_by == 'title desc' else ' desc' }}"` does.
+    let header = move |label: &'static str, column: &'static str, title: &'static str| {
+        let current = sort_by;
+        view! {
+            <button
+                form="searchCommunities"
+                name="sort_by"
+                value=move || {
+                    let now = current.get();
+                    if now == format!("{column} desc") {
+                        format!("{column} asc")
+                    } else {
+                        format!("{column} desc")
                     }
-                }).collect_view()}
-            </div>
-        </div>
+                }
+                title=title
+                class="btn text-nowrap"
+                on:click=move |ev| {
+                    ev.prevent_default();
+                    let now = current.get_untracked();
+                    let next = if now == format!("{column} desc") {
+                        format!("{column} asc")
+                    } else {
+                        format!("{column} desc")
+                    };
+                    page.set(1);
+                    current.set(next);
+                }
+            >
+                {label}
+                <span class=move || {
+                    let now = current.get();
+                    if now == format!("{column} asc") {
+                        "fe fe-chevron-up"
+                    } else if now == format!("{column} desc") {
+                        "fe fe-chevron-down"
+                    } else {
+                        ""
+                    }
+                }></span>
+            </button>
+        }
+    };
 
+    view! {
+        // `:12-25` — the create buttons live in their own row above the form.
         {move || auth.is_logged_in().then(|| view! {
-            <div class="py-3">
-                <button
-                    class="rounded border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800"
-                    on:click=move |_| show_form.update(|s| *s = !*s)
-                >"Create a community"</button>
-                {move || show_form.get().then(|| view! {
-                    <form class="mt-3 space-y-2 rounded border border-slate-800 p-4" on:submit=create>
-                        <div class="grid gap-2 sm:grid-cols-2">
-                            <label class="block">
-                                <span class="text-xs text-slate-400">"Name (URL: /c/…)"</span>
-                                <input
-                                    class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                    placeholder="general"
-                                    prop:value=move || name.get()
-                                    on:input=move |ev| name.set(event_target_value(&ev))
-                                />
-                            </label>
-                            <label class="block">
-                                <span class="text-xs text-slate-400">"Title"</span>
-                                <input
-                                    class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                    placeholder="General discussion"
-                                    prop:value=move || title.get()
-                                    on:input=move |ev| title.set(event_target_value(&ev))
-                                />
-                            </label>
+            <div class="row align-items-center my-3">
+                <div class="col-me-auto">
+                    <div class="d-flex justify-content-end align-items-center">
+                        <div class="p-1">
+                            <button
+                                class="btn btn-sm btn-primary"
+                                aria-label="Create local community"
+                                on:click=move |_| show_form.update(|s| *s = !*s)
+                            >"Create local community"</button>
                         </div>
-                        <label class="block">
-                            <span class="text-xs text-slate-400">"Description"</span>
-                            <textarea
-                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                rows="2"
-                                prop:value=move || description.get()
-                                on:input=move |ev| description.set(event_target_value(&ev))
-                            ></textarea>
-                        </label>
-                        {move || error.get().map(|e| view! {
-                            <p class="text-sm text-red-300" role="alert">{e}</p>
-                        })}
+                    </div>
+                </div>
+            </div>
+        })}
+
+        {move || show_form.get().then(|| view! {
+            <form class="mb-3" on:submit=create>
+                <div class="row align-items-end">
+                    <div class="col">
+                        <label class="form-label" for="new_community_name">"Name"</label>
+                        <input
+                            id="new_community_name"
+                            class="form-control"
+                            placeholder="general"
+                            prop:value=move || name.get()
+                            on:input=move |ev| name.set(event_target_value(&ev))
+                        />
+                    </div>
+                    <div class="col">
+                        <label class="form-label" for="new_community_title">"Title"</label>
+                        <input
+                            id="new_community_title"
+                            class="form-control"
+                            placeholder="General discussion"
+                            prop:value=move || title.get()
+                            on:input=move |ev| title.set(event_target_value(&ev))
+                        />
+                    </div>
+                    <div class="col">
+                        <label class="form-label" for="new_community_description">"Description"</label>
+                        <input
+                            id="new_community_description"
+                            class="form-control"
+                            prop:value=move || description.get()
+                            on:input=move |ev| description.set(event_target_value(&ev))
+                        />
+                    </div>
+                    <div class="col-auto">
                         <button
                             type="submit"
-                            class="rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                            class="btn btn-primary"
                             disabled=move || busy.get()
                         >{move || if busy.get() { "Creating…" } else { "Create" }}</button>
-                    </form>
-                })}
-            </div>
+                    </div>
+                </div>
+                {move || error.get().map(|e| view! { <p class="text-danger small mt-2" role="alert">{e}</p> })}
+            </form>
         })}
 
-        {render_load(list, |l| {
-            if l.communities.is_empty() {
-                view! {
-                    <EmptyState
-                        title="No communities yet".to_string()
-                        hint="A federated instance starts empty: the first community is created by a person, not by a migration.".to_string()
-                        action_href="/".to_string()
-                        action_label="Back to the feed".to_string()
-                    />
-                }.into_any()
-            } else {
-                view! { <div>{l.communities.into_iter().map(|community| view! { <CommunityCard community=community /> }).collect_view()}</div> }.into_any()
+        // `:26-88` — the search form. pyfedi also offers a Location select, a
+        // Subscription select and an Advanced Search accordion (topic, feed,
+        // language, NSFW, home instance); the API has none of those filters, so
+        // they are absent rather than inert.
+        <form
+            id="searchCommunities"
+            method="get"
+            class="px-0"
+            on:submit=move |ev| {
+                ev.prevent_default();
+                page.set(1);
+                // The loader's key carries `version`, so this is the re-query.
+                version.update(|v| *v += 1);
             }
+        >
+            <div class="row align-items-center">
+                <div class="col px-2">
+                    <label for="search_text">"Search:"<br /></label>
+                    <input
+                        id="search_text"
+                        class="form-control"
+                        type="search"
+                        name="search"
+                        placeholder=""
+                        prop:value=move || search.get()
+                        on:input=move |ev| search.set(event_target_value(&ev))
+                    />
+                </div>
+                <div class="w-100 d-block d-lg-none"></div>
+                <div class="col-auto align-self-end ps-2 ps-sm-0 mt-2 mt-lg-0">
+                    <button type="submit" class="btn btn-primary">"Search"</button>
+                </div>
+                <div class="col-auto align-self-end ps-0 mt-2 mt-lg-0">
+                    <a
+                        href="/communities"
+                        role="button"
+                        class="btn btn-warning"
+                        on:click=move |ev| {
+                            ev.prevent_default();
+                            search.set(String::new());
+                            sort_by.set("created_at desc".to_string());
+                            page.set(1);
+                            version.update(|v| *v += 1);
+                        }
+                    >"Clear Filters"</a>
+                </div>
+            </div>
+        </form>
+
+        <hr />
+
+        {render_load(list, move |l| {
+            if l.communities.is_empty() {
+                // `:378-392` — the two sentences pyfedi uses, chosen by whether
+                // the viewer searched.
+                let message = if search.get_untracked().trim().is_empty() {
+                    "There are no communities yet."
+                } else {
+                    "No communities match your search."
+                };
+                return view! { <p class="mt-4">{message}</p> }.into_any();
+            }
+            let total = l.total;
+            let per_page = 50i64;
+            let rank = 0;
+            let _ = rank;
+            let rows = l.communities;
+            view! {
+                <div class="table-responsive-md">
+                    <table class="communities_table table table-striped table-hover w-100">
+                        <caption class="visually-hidden">"Communities"</caption>
+                        <thead>
+                            <tr>
+                                <th>" "</th>
+                                <th colspan="2" scope="col">{header("Community", "title", "Sort by name")}</th>
+                                <th scope="col">{header("Active People", "active_weekly", "Sort by number of active users in the past week")}</th>
+                                <th scope="col">{header("Posts", "post_count", "Sort by post count")}</th>
+                                <th scope="col">{header("Comments", "post_reply_count", "Comments")}</th>
+                                <th scope="col">{header("Active", "last_active", "Sort by recent activity")}</th>
+                                <th scope="col">{header("Created", "created_at", "Sort by community creation date")}</th>
+                                <th scope="col"><span style="font-weight: normal;">"Rank"</span></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {rows.into_iter().enumerate().map(|(index, community)| {
+                                let cid = community.id;
+                                let name = community.name.clone();
+                                let title = community.title.clone();
+                                let joined = community.is_member.unwrap_or(false);
+                                let active = community.active_weekly;
+                                let posts = community.post_count;
+                                let comments = community.post_reply_count;
+                                let last_active = community.last_active.as_deref().map(stamp);
+                                let created = stamp(&community.created_at);
+                                view! {
+                                    <tr>
+                                        // `:292-303` — Pending / Leave / Join. There is no
+                                        // pending state in this port, so the three are two.
+                                        // (Leptos 0.8 has no typed `width`/`align`; the
+                                        // style equivalents render the same table.)
+                                        <td style="width: 100px">
+                                            {if !auth.is_logged_in() {
+                                                view! {
+                                                    <a class="btn btn-primary btn-sm" href="/login" rel="nofollow" aria-label=format!("Join {name}")>
+                                                        <span class="fe fe-join"></span>" Join"
+                                                    </a>
+                                                }.into_any()
+                                            } else if joined {
+                                                view! {
+                                                    <button
+                                                        class="btn btn-secondary btn-sm"
+                                                        aria-label=format!("Leave {name}")
+                                                        on:click=move |_| {
+                                                            leptos::task::spawn_local(async move {
+                                                                let _ = api::leave_community(cid).await;
+                                                                version.update(|v| *v += 1);
+                                                            });
+                                                        }
+                                                    ><span class="fe fe-leave"></span>" Leave"</button>
+                                                }.into_any()
+                                            } else {
+                                                view! {
+                                                    <button
+                                                        class="btn btn-primary btn-sm"
+                                                        aria-label=format!("Join {name}")
+                                                        on:click=move |_| {
+                                                            leptos::task::spawn_local(async move {
+                                                                let _ = api::join_community(cid).await;
+                                                                version.update(|v| *v += 1);
+                                                            });
+                                                        }
+                                                    ><span class="fe fe-join"></span>" Join"</button>
+                                                }.into_any()
+                                            }}
+                                        </td>
+                                        // `:305-310` — the icon cell. No public media
+                                        // route in this port yet, so the cell is empty
+                                        // rather than an <img> that 404s.
+                                        <td style="width: 46px"><a href=format!("/c/{name}")></a></td>
+                                        <th scope="row" class="pl-0">
+                                            <a href=format!("/c/{name}") aria-label=format!("Browse {name}")>{title}</a>
+                                        </th>
+                                        <td class="text-center">{active}</td>
+                                        <td class="text-center">{posts}</td>
+                                        <td class="text-center">{comments}</td>
+                                        <td>{last_active.unwrap_or_default()}</td>
+                                        <td>{created}</td>
+                                        <td class="text-center">{((page.get_untracked() - 1) * per_page + index as i64 + 1)}</td>
+                                    </tr>
+                                }
+                            }).collect_view()}
+                        </tbody>
+                    </table>
+                </div>
+
+                // `:340-376` — Previous / Next, in two halves that stay in place
+                // when there is no page to go to.
+                <nav aria-label="Pagination" class="mt-4" role="navigation">
+                    <div class="row justify-content-center">
+                        <div class="col-6">
+                            <div class="row">
+                                <div class="d-flex flex-row">
+                                    {(page.get_untracked() > 1).then(|| view! {
+                                        <a
+                                            href=format!("?page={}", page.get_untracked() - 1)
+                                            class="btn btn-primary ms-auto"
+                                            rel="nofollow"
+                                            on:click=move |ev| { ev.prevent_default(); page.update(|p| *p -= 1); }
+                                        ><span aria-hidden="true">"←"</span>" Previous page"</a>
+                                    })}
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-6">
+                            <div class="row">
+                                <div class="d-flex flex-row">
+                                    {((page.get_untracked() * per_page) < total).then(|| view! {
+                                        <a
+                                            href=format!("?page={}", page.get_untracked() + 1)
+                                            class="btn btn-primary me-auto"
+                                            rel="nofollow"
+                                            on:click=move |ev| { ev.prevent_default(); page.update(|p| *p += 1); }
+                                        >"Next page "<span aria-hidden="true">"→"</span></a>
+                                    })}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </nav>
+            }.into_any()
         })}
     }
+}
+
+/// pyfedi prints `localize_datetime(...)` — an absolute date, not "3 days ago"
+/// (`list_communities.html:322-330`). The API sends RFC 3339, so trim it to
+/// `YYYY-MM-DD HH:MM`.
+fn stamp(iso: &str) -> String {
+    iso.get(..16).unwrap_or(iso).replace('T', " ")
 }
 
 // ─────────────────────────── one community ───────────────────────────
@@ -726,7 +984,7 @@ pub fn Submit() -> impl IntoView {
     let navigate = use_navigate();
     let communities = state::loader(
         || (),
-        |_| async { api::communities("alphabetical", 1).await },
+        |_| async { api::communities("alphabetical", 1, None).await },
     );
 
     // A community the first page of the list does not contain is still reachable:

@@ -1315,17 +1315,31 @@ mod tests {
             {
                 continue;
             }
-            let start = src[..idx]
-                .rfind("SELECT")
-                .expect("a `FROM post_reply` clause is always preceded by a SELECT");
+            let start = src[..idx].rfind("r#\"").unwrap_or(0);
             let projection = &src[start..idx];
             // Only projections that decode a `CommentRow` carry its fields; the
             // `COUNT(*)` and the `path` lookups select one column on purpose.
-            if !projection.contains("collapsible") {
+            // Whole-word, not substring: `body_html_x` is not `body_html`.
+            fn mentions(projection: &str, name: &str) -> bool {
+                projection.match_indices(name).any(|(i, _)| {
+                    projection[i + name.len()..]
+                        .chars()
+                        .next()
+                        .map(|c| !(c.is_alphanumeric() || c == '_'))
+                        .unwrap_or(true)
+                })
+            }
+            // A comment inside the literal that names the column is not a select.
+            let code: String = projection
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !mentions(&code, "collapsible") {
                 continue;
             }
             assert!(
-                projection.contains("body_html"),
+                mentions(&code, "body_html"),
                 "a SELECT .. FROM post_reply that decodes CommentRow omits body_html:\n{projection}"
             );
             checked += 1;

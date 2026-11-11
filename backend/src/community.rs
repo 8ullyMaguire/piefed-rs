@@ -104,6 +104,8 @@ pub struct CommunityResponse {
     pub owner_name: Option<String>,
     pub subscriptions_count: i32,
     pub post_count: i32,
+    pub active_weekly: i32,
+    pub post_reply_count: i32,
     pub nsfw: bool,
     pub nsfl: bool,
     pub rules: Option<String>,
@@ -156,6 +158,11 @@ struct CommunityRow {
     user_id: Option<i64>,
     subscriptions_count: i32,
     post_count: i32,
+    /// Members seen in the last seven days — pyfedi's `community.active_weekly`,
+    /// counted here because nothing in this port maintains the column.
+    active_weekly: i32,
+    /// Non-deleted replies in the community (`community.post_reply_count`).
+    post_reply_count: i32,
     nsfw: bool,
     nsfl: bool,
     rules: Option<String>,
@@ -231,7 +238,20 @@ async fn fetch_community_by_id(pool: &PgPool, id: i64) -> AppResult<CommunityRow
                (SELECT COUNT(*) FROM community_member cm
                  WHERE cm.community_id = community.id)::int AS subscriptions_count,
                (SELECT COUNT(*) FROM post p
-                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
+                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count,
+               -- Same reasoning as above: `community.active_weekly` is filled by a
+               -- job this port does not run, and `community.post_reply_count` is a
+               -- counter that some write paths move and others do not. pyfedi shows
+               -- `community.active_weekly` and `community.post_reply_count`
+               -- (`list_communities.html:318-330`), so they are counted here: the
+               -- number that appears is the one the rows support.
+               (SELECT COUNT(DISTINCT cm.user_id) FROM community_member cm
+                  JOIN "user" u ON u.id = cm.user_id
+                 WHERE cm.community_id = community.id
+                   AND u.last_seen > NOW() - INTERVAL '7 days')::int AS active_weekly,
+               (SELECT COUNT(*) FROM post_reply pr
+                 WHERE pr.community_id = community.id AND pr.deleted = FALSE)::int AS post_reply_count,
+               nsfw, nsfl, rules,
                content_warning, posting_warning, posting_warning_override,
                default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,
@@ -343,7 +363,20 @@ async fn fetch_community_by_name(pool: &PgPool, name: &str) -> AppResult<Communi
                (SELECT COUNT(*) FROM community_member cm
                  WHERE cm.community_id = community.id)::int AS subscriptions_count,
                (SELECT COUNT(*) FROM post p
-                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
+                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count,
+               -- Same reasoning as above: `community.active_weekly` is filled by a
+               -- job this port does not run, and `community.post_reply_count` is a
+               -- counter that some write paths move and others do not. pyfedi shows
+               -- `community.active_weekly` and `community.post_reply_count`
+               -- (`list_communities.html:318-330`), so they are counted here: the
+               -- number that appears is the one the rows support.
+               (SELECT COUNT(DISTINCT cm.user_id) FROM community_member cm
+                  JOIN "user" u ON u.id = cm.user_id
+                 WHERE cm.community_id = community.id
+                   AND u.last_seen > NOW() - INTERVAL '7 days')::int AS active_weekly,
+               (SELECT COUNT(*) FROM post_reply pr
+                 WHERE pr.community_id = community.id AND pr.deleted = FALSE)::int AS post_reply_count,
+               nsfw, nsfl, rules,
                content_warning, posting_warning, posting_warning_override,
                default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,
@@ -406,6 +439,8 @@ async fn build_community_response(
         owner_name,
         subscriptions_count: row.subscriptions_count,
         post_count: row.post_count,
+        active_weekly: row.active_weekly,
+        post_reply_count: row.post_reply_count,
         nsfw: row.nsfw,
         nsfl: row.nsfl,
         rules: row.rules.clone(),
@@ -553,7 +588,23 @@ pub async fn list(
     let per_page = params.per_page.unwrap_or(20).clamp(1, 100);
     let offset = (page - 1) * per_page;
 
+    // `list_communities.html:200-285`: every column header is a submit button
+    // whose value is `<column> <asc|desc>`, so the listing has to accept that
+    // vocabulary. The names are the reference's; the whitelist is exhaustive, so
+    // nothing from the query string reaches the SQL.
     let sort_clause = match params.sort.as_deref() {
+        Some("title asc") => "name ASC",
+        Some("title desc") => "name DESC",
+        Some("active_weekly asc") => "active_weekly ASC",
+        Some("active_weekly desc") => "active_weekly DESC",
+        Some("post_count asc") => "post_count ASC",
+        Some("post_count desc") => "post_count DESC",
+        Some("post_reply_count asc") => "post_reply_count ASC",
+        Some("post_reply_count desc") => "post_reply_count DESC",
+        Some("last_active asc") => "last_active ASC",
+        Some("last_active desc") => "last_active DESC",
+        Some("created_at asc") => "created_at ASC",
+        Some("created_at desc") => "created_at DESC",
         Some("popular") => "subscriptions_count DESC",
         Some("alphabetical") => "name ASC",
         _ => "created_at DESC", // default: new
@@ -587,7 +638,20 @@ pub async fn list(
                    (SELECT COUNT(*) FROM community_member cm
                      WHERE cm.community_id = community.id)::int AS subscriptions_count,
                    (SELECT COUNT(*) FROM post p
-                     WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
+                     WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count,
+               -- Same reasoning as above: `community.active_weekly` is filled by a
+               -- job this port does not run, and `community.post_reply_count` is a
+               -- counter that some write paths move and others do not. pyfedi shows
+               -- `community.active_weekly` and `community.post_reply_count`
+               -- (`list_communities.html:318-330`), so they are counted here: the
+               -- number that appears is the one the rows support.
+               (SELECT COUNT(DISTINCT cm.user_id) FROM community_member cm
+                  JOIN "user" u ON u.id = cm.user_id
+                 WHERE cm.community_id = community.id
+                   AND u.last_seen > NOW() - INTERVAL '7 days')::int AS active_weekly,
+               (SELECT COUNT(*) FROM post_reply pr
+                 WHERE pr.community_id = community.id AND pr.deleted = FALSE)::int AS post_reply_count,
+               nsfw, nsfl, rules,
                    content_warning, posting_warning, posting_warning_override,
                    default_hashtag, theme, local_only, private, encrypted,
                    restricted_to_mods, new_mods_wanted, searchable,
@@ -607,7 +671,20 @@ pub async fn list(
                    (SELECT COUNT(*) FROM community_member cm
                      WHERE cm.community_id = community.id)::int AS subscriptions_count,
                    (SELECT COUNT(*) FROM post p
-                     WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
+                     WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count,
+               -- Same reasoning as above: `community.active_weekly` is filled by a
+               -- job this port does not run, and `community.post_reply_count` is a
+               -- counter that some write paths move and others do not. pyfedi shows
+               -- `community.active_weekly` and `community.post_reply_count`
+               -- (`list_communities.html:318-330`), so they are counted here: the
+               -- number that appears is the one the rows support.
+               (SELECT COUNT(DISTINCT cm.user_id) FROM community_member cm
+                  JOIN "user" u ON u.id = cm.user_id
+                 WHERE cm.community_id = community.id
+                   AND u.last_seen > NOW() - INTERVAL '7 days')::int AS active_weekly,
+               (SELECT COUNT(*) FROM post_reply pr
+                 WHERE pr.community_id = community.id AND pr.deleted = FALSE)::int AS post_reply_count,
+               nsfw, nsfl, rules,
                    content_warning, posting_warning, posting_warning_override,
                    default_hashtag, theme, local_only, private, encrypted,
                    restricted_to_mods, new_mods_wanted, searchable,
@@ -713,7 +790,20 @@ pub async fn create(
                   (SELECT COUNT(*) FROM community_member cm
                     WHERE cm.community_id = community.id)::int AS subscriptions_count,
                   (SELECT COUNT(*) FROM post p
-                    WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
+                    WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count,
+               -- Same reasoning as above: `community.active_weekly` is filled by a
+               -- job this port does not run, and `community.post_reply_count` is a
+               -- counter that some write paths move and others do not. pyfedi shows
+               -- `community.active_weekly` and `community.post_reply_count`
+               -- (`list_communities.html:318-330`), so they are counted here: the
+               -- number that appears is the one the rows support.
+               (SELECT COUNT(DISTINCT cm.user_id) FROM community_member cm
+                  JOIN "user" u ON u.id = cm.user_id
+                 WHERE cm.community_id = community.id
+                   AND u.last_seen > NOW() - INTERVAL '7 days')::int AS active_weekly,
+               (SELECT COUNT(*) FROM post_reply pr
+                 WHERE pr.community_id = community.id AND pr.deleted = FALSE)::int AS post_reply_count,
+               nsfw, nsfl, rules,
                   content_warning, posting_warning, posting_warning_override,
                   default_hashtag, theme, local_only, private, encrypted,
                   restricted_to_mods, new_mods_wanted, searchable,
@@ -858,7 +948,20 @@ pub async fn edit(
                   (SELECT COUNT(*) FROM community_member cm
                     WHERE cm.community_id = community.id)::int AS subscriptions_count,
                   (SELECT COUNT(*) FROM post p
-                    WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
+                    WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count,
+               -- Same reasoning as above: `community.active_weekly` is filled by a
+               -- job this port does not run, and `community.post_reply_count` is a
+               -- counter that some write paths move and others do not. pyfedi shows
+               -- `community.active_weekly` and `community.post_reply_count`
+               -- (`list_communities.html:318-330`), so they are counted here: the
+               -- number that appears is the one the rows support.
+               (SELECT COUNT(DISTINCT cm.user_id) FROM community_member cm
+                  JOIN "user" u ON u.id = cm.user_id
+                 WHERE cm.community_id = community.id
+                   AND u.last_seen > NOW() - INTERVAL '7 days')::int AS active_weekly,
+               (SELECT COUNT(*) FROM post_reply pr
+                 WHERE pr.community_id = community.id AND pr.deleted = FALSE)::int AS post_reply_count,
+               nsfw, nsfl, rules,
                   content_warning, posting_warning, posting_warning_override,
                   default_hashtag, theme, local_only, private, encrypted,
                   restricted_to_mods, new_mods_wanted, searchable,
@@ -991,7 +1094,20 @@ pub async fn join(
                (SELECT COUNT(*) FROM community_member cm
                  WHERE cm.community_id = community.id)::int AS subscriptions_count,
                (SELECT COUNT(*) FROM post p
-                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count, nsfw, nsfl, rules,
+                 WHERE p.community_id = community.id AND p.deleted = FALSE)::int AS post_count,
+               -- Same reasoning as above: `community.active_weekly` is filled by a
+               -- job this port does not run, and `community.post_reply_count` is a
+               -- counter that some write paths move and others do not. pyfedi shows
+               -- `community.active_weekly` and `community.post_reply_count`
+               -- (`list_communities.html:318-330`), so they are counted here: the
+               -- number that appears is the one the rows support.
+               (SELECT COUNT(DISTINCT cm.user_id) FROM community_member cm
+                  JOIN "user" u ON u.id = cm.user_id
+                 WHERE cm.community_id = community.id
+                   AND u.last_seen > NOW() - INTERVAL '7 days')::int AS active_weekly,
+               (SELECT COUNT(*) FROM post_reply pr
+                 WHERE pr.community_id = community.id AND pr.deleted = FALSE)::int AS post_reply_count,
+               nsfw, nsfl, rules,
                content_warning, posting_warning, posting_warning_override,
                default_hashtag, theme, local_only, private, encrypted,
                restricted_to_mods, new_mods_wanted, searchable,
@@ -1894,6 +2010,73 @@ pub async fn community_reports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── the column list is not optional ──────────────────────────────────────
+
+    /// Every query that decodes a `CommunityRow` must select the columns
+    /// `CommunityRow` decodes. sqlx reports a missing one at **runtime** —
+    /// `ColumnNotFound`, answered as "Database error" — never at compile time,
+    /// which is how `body_html` took the comment thread down once.
+    ///
+    /// The projection that decodes a community always counts its subscribers, so
+    /// that alias marks the sites worth checking.
+    /// Does the projection name this column/alias as a whole word?
+    ///
+    /// A plain `contains` is not enough: renaming `AS active_weekly` to
+    /// `AS active_weekly_x` keeps the substring and breaks the decode, and a
+    /// guard that survives that rename guards nothing.
+    fn mentions(projection: &str, name: &str) -> bool {
+        projection.match_indices(name).any(|(i, _)| {
+            projection[i + name.len()..]
+                .chars()
+                .next()
+                .map(|c| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(true)
+        })
+    }
+
+    #[test]
+    fn every_community_select_selects_its_counted_columns() {
+        let src = include_str!("community.rs");
+        let mut offenders = Vec::new();
+        let mut checked = 0;
+        for (idx, _) in src.match_indices("FROM community") {
+            // `community_member`, `community_block`, `community_favourite` … are
+            // other tables; the character after the name tells them apart.
+            if src[idx + "FROM community".len()..]
+                .chars()
+                .next()
+                .map(|c| c.is_alphanumeric() || c == '_')
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            // The projection is the raw-string literal that holds this clause.
+            // Backtracking to the nearest `SELECT` is not enough: these
+            // projections contain their own sub-`SELECT`s, and the innermost one
+            // would truncate the window.
+            let start = src[..idx].rfind("r#\"").unwrap_or(0);
+            let projection = &src[start..idx];
+            // Prose comments inside the SQL literal name these columns too, and
+            // a guard satisfied by a comment guards nothing: check the code.
+            let code: String = projection
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !mentions(&code, "subscriptions_count") {
+                continue;
+            }
+            checked += 1;
+            for field in ["active_weekly", "post_reply_count"] {
+                if !mentions(&code, field) {
+                    offenders.push(format!("missing {field} in:\n{projection}"));
+                }
+            }
+        }
+        assert!(checked >= 4, "expected the community projections; found {checked}");
+        assert!(offenders.is_empty(), "{}", offenders.join("\n---\n"));
+    }
 
     // ── effective_posting_warnings ───────────────────────────────────────────
     // pyfedi flashes `posting_warning_override or posting_warning`, then the

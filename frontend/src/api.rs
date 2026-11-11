@@ -205,6 +205,12 @@ pub struct Community {
     pub owner_name: Option<String>,
     pub subscriptions_count: i32,
     pub post_count: i32,
+    /// Members seen in the last week — `list_communities.html:318` `Active People`.
+    #[serde(default)]
+    pub active_weekly: i32,
+    /// Non-deleted replies in the community — `list_communities.html:327`.
+    #[serde(default)]
+    pub post_reply_count: i32,
     pub nsfw: bool,
     pub nsfl: bool,
     pub rules: Option<String>,
@@ -382,12 +388,22 @@ pub async fn comments(post_id: i64, sort: &str) -> Result<CommentList, ApiError>
     .await
 }
 
-pub async fn communities(sort: &str, page: i64) -> Result<CommunityList, ApiError> {
-    get_json(&format!(
-        "/api/communities?sort={sort}&page={page}&per_page=50"
-    ))
-    .await
+pub async fn communities(
+    sort: &str,
+    page: i64,
+    search: Option<&str>,
+) -> Result<CommunityList, ApiError> {
+    // `sort` carries `list_communities.html`'s own vocabulary (`title asc`,
+    // `post_count desc`, …), which the backend whitelists; `search` is the
+    // form's `?search=`.
+    let mut url = format!("/api/communities?sort={sort}&page={page}&per_page=50");
+    if let Some(q) = search.map(str::trim).filter(|q| !q.is_empty()) {
+        // The shared encoder percent-encodes spaces, which is valid in a query too.
+        url.push_str(&format!("&search={}", urlencode(q)));
+    }
+    get_json(&url).await
 }
+
 
 /// Communities matching a name fragment, searched on the server.
 ///
