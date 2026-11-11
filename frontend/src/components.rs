@@ -61,6 +61,33 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
         }
     };
 
+    // The current theme, seeded from what index.html's inline copy of
+    // `set_theme.js` already put on <html>. The control reads and writes that
+    // attribute directly — it is the same place Bootstrap's CSS looks — and
+    // keeps its own copy only so the icon can follow.
+    let theme = RwSignal::new(current_theme());
+    // `data-dark`/`data-light` are not typed attributes either; `setupLightDark`
+    // reads them for the link's tooltip, so they are set on the node.
+    let color_mode = NodeRef::<leptos::html::A>::new();
+    Effect::new(move |_| {
+        if let Some(el) = color_mode.get() {
+            let _ = el.set_attribute("data-dark", "Dark mode");
+            let _ = el.set_attribute("data-light", "Light mode");
+            let _ = el.set_attribute(
+                "data-bs-theme-value",
+                if theme.get_untracked() == "dark" { "light" } else { "dark" },
+            );
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(el) = color_mode.get() {
+            let _ = el.set_attribute(
+                "data-bs-theme-value",
+                if theme.get() == "dark" { "light" } else { "dark" },
+            );
+        }
+    });
+
     // `data-bs-toggle` is not in Leptos 0.8's typed attribute set and `attr:`
     // emits nothing for plain elements, so it is set on the node. Bootstrap's
     // dropdown data-api is delegated on `document`, so an attribute added after
@@ -184,6 +211,42 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
                                 </li>
                             }.into_any(),
                         }}
+                        // `base.html:298` — the colour-mode control. pyfedi's
+                        // behaviour is `static/js/scripts.js:486-520`
+                        // (`setupLightDark`): read `data-bs-theme-value`, store
+                        // it, set `data-bs-theme`, and swap the icon between
+                        // `fe-sun` and `fe-moon`.
+                        <li class="nav-item content-center" aria-label="Color mode">
+                            <a
+                                class="nav-link"
+                                id="color_mode"
+                                href="#"
+                                tabindex=""
+                                // `scripts.js:495-513` retitles the control to
+                                // the theme a click would switch TO, and sets
+                                // the same text as `aria-label`.
+                                title=move || if theme.get() == "dark" { "Light mode" } else { "Dark mode" }
+                                aria-label=move || if theme.get() == "dark" { "Light mode" } else { "Dark mode" }
+                                node_ref=color_mode
+                                on:click=move |ev| {
+                                    ev.prevent_default();
+                                    let next = if theme.get_untracked() == "dark" {
+                                        "light"
+                                    } else {
+                                        "dark"
+                                    };
+                                    theme.set(next.to_string());
+                                    set_stored_theme(next);
+                                }
+                            >
+                                <span
+                                    id="color_mode_icon"
+                                    class=move || {
+                                        if theme.get() == "dark" { "fe fe-sun" } else { "fe fe-moon" }
+                                    }
+                                ></span>
+                            </a>
+                        </li>
                     </ul>
                 </div>
             </div>
@@ -251,6 +314,34 @@ pub fn MobileNav() -> impl IntoView {
                 }.into_any()
             }}
         </nav>
+    }
+}
+
+
+// ─────────────────────── colour mode (`set_theme.js`) ───────────────────────
+
+/// The theme actually on the document, which index.html's inline copy of
+/// `static/js/set_theme.js` set before first paint.
+fn current_theme() -> String {
+    leptos::web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+        .and_then(|h| h.get_attribute("data-bs-theme"))
+        .unwrap_or_else(|| "dark".to_string())
+}
+
+/// `setStoredTheme` + `setTheme` from `set_theme.js`, applied to the same two
+/// places pyfedi's own script touches: `localStorage['theme']` and
+/// `<html data-bs-theme>`.
+fn set_stored_theme(next: &str) {
+    let Some(win) = leptos::web_sys::window() else {
+        return;
+    };
+    if let Some(html) = win.document().and_then(|d| d.document_element()) {
+        let _ = html.set_attribute("data-bs-theme", next);
+    }
+    if let Ok(Some(storage)) = win.local_storage() {
+        let _ = storage.set_item("theme", next);
     }
 }
 

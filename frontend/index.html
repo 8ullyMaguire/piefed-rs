@@ -34,7 +34,11 @@
       (function () {
         var stored = null;
         try { stored = localStorage.getItem('theme'); } catch (e) {}
-        var theme = stored || ((navigator.platform || '').toLowerCase().indexOf('linux') === 0
+        // Verbatim `set_theme.js:getPreferredTheme()`: stored theme wins, then
+        // Linux is dark, then the OS preference. (This copy used to test
+        // `indexOf('linux') === 0`, which answers the same on "Linux x86_64"
+        // but is not the rule upstream applies.)
+        var theme = stored || ((navigator.platform || '').toLowerCase().includes('linux')
           ? 'dark'
           : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
         document.documentElement.setAttribute('data-bs-theme', theme);
