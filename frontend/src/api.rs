@@ -590,6 +590,18 @@ pub async fn vote_comment(comment_id: i64, value: i32) -> Result<VoteResult, Api
 
 /// A moderator marks a reply collapsible or not (`app/templates/post_reply_options.html`).
 /// The stored fact, not this viewer's view: it decides what every later reader may collapse.
+/// `POST /api/comments/{id}` — the inline edit's save (`app/post/routes.py`,
+/// `post_reply_edit_inline`). The backend stamps `edited_at = NOW()`
+/// (`backend/src/comment.rs`), so the reply's own answer is what the thread
+/// shows afterwards.
+pub async fn edit_comment(comment_id: i64, body: &str) -> Result<Comment, ApiError> {
+    post_json(
+        &format!("/api/comments/{comment_id}"),
+        &serde_json::json!({ "body": body }),
+    )
+    .await
+}
+
 pub async fn set_comment_collapsible(
     comment_id: i64,
     collapsible: bool,

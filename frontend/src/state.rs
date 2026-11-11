@@ -65,6 +65,9 @@ where
 #[derive(Clone, Copy)]
 pub struct Auth {
     pub username: RwSignal<Option<String>>,
+    /// The signed-in account's id, so a comment can tell whether it was written
+    /// by this reader (`post_reply_options.html` shows Edit only to the author).
+    pub user_id: RwSignal<Option<i64>>,
     /// False until the stored token has been checked against `/api/auth/me`, so
     /// the nav does not flash "Log in" for a user who is already signed in.
     pub checked: RwSignal<bool>,
@@ -74,13 +77,17 @@ impl Auth {
     pub fn new() -> Self {
         let state = Self {
             username: RwSignal::new(None),
+            user_id: RwSignal::new(None),
             checked: RwSignal::new(false),
         };
 
         if api::token().is_some() {
             spawn_local(async move {
                 match api::me().await {
-                    Ok(me) => state.username.set(Some(me.username)),
+                    Ok(me) => {
+                        state.username.set(Some(me.username));
+                        state.user_id.set(Some(me.user_id));
+                    }
                     // A revoked or expired token is not a session: drop it
                     // rather than leave the UI offering writes that will 401.
                     Err(e) if e.is_unauthorized() => api::set_token(None),
@@ -108,12 +115,14 @@ impl Auth {
     pub fn start_session(&self, auth: &api::Auth) {
         api::set_token(Some(&auth.token));
         self.username.set(Some(auth.username.clone()));
+        self.user_id.set(Some(auth.user_id));
         self.checked.set(true);
     }
 
     pub fn end_session(&self) {
         api::set_token(None);
         self.username.set(None);
+        self.user_id.set(None);
     }
 }
 

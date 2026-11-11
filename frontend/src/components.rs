@@ -973,6 +973,18 @@ pub fn CommentItem(
     let draft = RwSignal::new(String::new());
     let stored_collapsible = RwSignal::new(comment.collapsible);
     let can_moderate = comment.can_moderate;
+    // `post_reply_edit_inline.html` — the body is swapped for a form, not sent
+    // to another page. `body_current` is what the thread re-renders after a
+    // successful save, so the DOM shows the server's answer rather than the
+    // textarea's contents.
+    let editing = RwSignal::new(false);
+    let edit_body = RwSignal::new(comment.body.clone());
+    let body_current = RwSignal::new(comment.body.clone());
+    let html_current = RwSignal::new(comment.body_html.clone());
+    let edited_current = RwSignal::new(comment.edited_at.clone());
+    let viewer = crate::state::auth();
+    // `post_reply_options.html:3-15` shows Edit only to the reply's author.
+    let is_author = move || Some(author_id) == viewer.user_id.get() && author_id != 0;
 
     let mut classes = String::from("container comment");
     // `_post_reply_teaser.html:17` — `{% if post_reply.score and post_reply.score <= -10 %}`
@@ -1015,15 +1027,24 @@ pub fn CommentItem(
                     })}
                     <span class="comment_time">
                         <a href=format!("/post/{post_id}#comment_{cid}")>
-                            {edited.map(|when| {
-                                let iso = when.clone();
-                                let text = api::relative_time(&when);
-                                view! {
-                                    <>{ "edited " }<time datetime=iso.clone() title=iso>{text}</time></>
-                                }.into_any()
-                            }).unwrap_or_else(|| view! {
-                                <time datetime=time_iso.clone() title=time_iso.clone()>{time_text}</time>
-                            }.into_any())}
+                            // Reads the signal, not the value captured at
+                            // mount: an in-line edit has to show its own
+                            // "edited …" without a page reload.
+                            {move || match edited_current.get() {
+                                Some(when) => {
+                                    let iso = when.clone();
+                                    let text = api::relative_time(&when);
+                                    view! {
+                                        <>{ "edited " }<time datetime=iso.clone() title=iso>{text}</time></>
+                                    }.into_any()
+                                }
+                                None => {
+                                    let iso = time_iso.clone();
+                                    view! {
+                                        <time datetime=iso.clone() title=iso.clone()>{time_text.clone()}</time>
+                                    }.into_any()
+                                }
+                            }}
                         </a>
                     </span>
                     <span class="visually-hidden">{format!(" depth: {}", depth + 1)}</span>
@@ -1036,19 +1057,98 @@ pub fn CommentItem(
             // `:66-78` — the body, or pyfedi's two deleted sentences.
             <div class="row comment_body hidable" style=move || if open.get() { "" } else { "display: none" }>
                 <div class="col-12 pr-0">
-                    {if deleted {
+                    {move || if deleted {
                         if deleted_by.is_some() && deleted_by != Some(author_id) {
                             view! { <p>"Deleted by moderator"</p> }.into_any()
                         } else {
                             view! { <p>"Deleted by author"</p> }.into_any()
                         }
-                    } else if let Some(html) = body_html.clone() {
+                    } else if editing.get() {
+                        // `post_reply_edit_inline.html:5-60` — the form replaces
+                        // the body in place (upstream swaps `.comment_body`'s
+                        // innerHTML). The textarea id is upstream's:
+                        // `reply_body_<comment id>`.
+                        let id_attr = format!("reply_body_{cid}");
+                        let fieldset_id = format!("post_reply_{cid}_edit_options");
+                        let preview_id = format!("textarea_reply_edit_preview_{cid}");
+                        let cancel_id = format!("comment_edit_cancel_{cid}");
+                        view! {
+                            <div class="col-12 pr-0 mt-2 edit_reply">
+                                <form role="form" on:submit=move |ev| {
+                                    ev.prevent_default();
+                                    let text = edit_body.get_untracked();
+                                    spawn_local(async move {
+                                        match api::edit_comment(cid, &text).await {
+                                            Ok(saved) => {
+                                                body_current.set(saved.body.clone());
+                                                html_current.set(saved.body_html.clone());
+                                                edited_current.set(saved.edited_at.clone());
+                                                editing.set(false);
+                                            }
+                                            Err(_) => {
+                                                // Leave the form open: the text
+                                                // is still in the textarea, and
+                                                // closing it would throw away
+                                                // what the reader typed.
+                                            }
+                                        }
+                                    });
+                                }>
+                                    <div class="mb-3 required">
+                                        <label class="form-label" for=id_attr.clone()>"Body"</label>
+                                        <textarea
+                                            class="form-control"
+                                            id=id_attr.clone()
+                                            name=id_attr
+                                            rows="6"
+                                            required
+                                            prop:value=move || edit_body.get()
+                                            on:input=move |ev| edit_body.set(event_target_value(&ev))
+                                        ></textarea>
+                                    </div>
+                                    <fieldset id=fieldset_id class="mt-2 coolfieldset collapsed">
+                                        <legend>"More options"</legend>
+                                    </fieldset>
+                                    <div class="container mt-2">
+                                        <div class="row">
+                                            <div class="col-auto px-1">
+                                                <input
+                                                    class="btn btn-primary btn-md"
+                                                    id="submit"
+                                                    name="submit"
+                                                    type="submit"
+                                                    value="Save"
+                                                />
+                                            </div>
+                                            <div class="col-auto pe-1 ms-auto">
+                                                <a
+                                                    class="btn btn-outline-secondary"
+                                                    id=cancel_id
+                                                    href="#"
+                                                    on:click=move |ev| {
+                                                        ev.prevent_default();
+                                                        editing.set(false);
+                                                    }
+                                                >"Cancel"</a>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </form>
+                                <div class="row">
+                                    <div class="col">
+                                        <div id=preview_id class="reply_preview"></div>
+                                    </div>
+                                </div>
+                            </div>
+                        }.into_any()
+                    } else if let Some(html) = html_current.get() {
                         view! { <div inner_html=html></div> }.into_any()
                     } else {
                         // No rendered body in the payload (older row): show the
                         // source rather than nothing.
                         view! { <p style="white-space: pre-wrap">{body_text.clone()}</p> }.into_any()
                     }}
+
                 </div>
             </div>
 
@@ -1095,28 +1195,72 @@ pub fn CommentItem(
                     </a>
                 </div>
 
-                // The moderator's collapsible switch, which pyfedi keeps in
-                // `post_reply_options.html`. It is shown only where
-                // `POST /api/comments/:id/collapsible/:mode` would accept it.
-                {can_moderate.then(|| view! {
-                    <div class="comment_actions_link">
-                        <a
-                            href="#"
-                            title=move || if stored_collapsible.get() { "Make non-collapsible" } else { "Make collapsible" }
-                            on:click=move |ev| {
-                                ev.prevent_default();
-                                let next = !stored_collapsible.get_untracked();
-                                spawn_local(async move {
-                                    if api::set_comment_collapsible(cid, next).await.is_ok() {
-                                        stored_collapsible.set(next);
-                                    }
-                                });
-                            }
-                        >
-                            <span class="fe fe-options"></span>
-                        </a>
-                    </div>
-                })}
+                // `_post_reply_teaser.html:162-172` — the options dropdown.
+                // Upstream fills it over htmx with `post_reply_options.html`;
+                // this renders the items that have a backend here: Edit for the
+                // author (`:3-15`), and the moderator's collapsible switch.
+                {move || {
+                    if !viewer.is_logged_in() {
+                        return ().into_any();
+                    }
+                    let id_attr = format!("comment_options_link_{cid}");
+                    let menu_id = id_attr.clone();
+                    view! {
+                        <div class="dropdown">
+                            <a
+                                href="#"
+                                data-bs-toggle="dropdown"
+                                rel="nofollow noindex"
+                                aria-expanded="false"
+                                id=id_attr
+                                aria-label="Comment options"
+                            >
+                                <span class="fe fe-options" title="Options"></span>
+                            </a>
+                            <ul class="dropdown-menu" style="width: 320px" aria-labelledby=menu_id>
+                                {move || (is_author() && !deleted).then(|| view! {
+                                    <li>
+                                        <a
+                                            class="dropdown-item no-underline"
+                                            role="button"
+                                            href="#"
+                                            on:click=move |ev| {
+                                                ev.prevent_default();
+                                                edit_body.set(body_current.get_untracked());
+                                                editing.set(true);
+                                            }
+                                        >
+                                            <span class="fe fe-edit"></span>
+                                            " Edit"
+                                        </a>
+                                    </li>
+                                })}
+                                {can_moderate.then(|| view! {
+                                    <li>
+                                        <a
+                                            class="dropdown-item no-underline"
+                                            role="button"
+                                            href="#"
+                                            on:click=move |ev| {
+                                                ev.prevent_default();
+                                                let next = !stored_collapsible.get_untracked();
+                                                spawn_local(async move {
+                                                    if api::set_comment_collapsible(cid, next).await.is_ok() {
+                                                        stored_collapsible.set(next);
+                                                    }
+                                                });
+                                            }
+                                        >
+                                            <span class="fe fe-options"></span>
+                                            // `post_reply_options.html:20-30`
+                                            {move || if stored_collapsible.get() { " Make non-collapsible" } else { " Make collapsible" }}
+                                        </a>
+                                    </li>
+                                })}
+                            </ul>
+                        </div>
+                    }.into_any()
+                }}
             </div>
 
             // `:181` — where pyfedi's inline reply form is swapped in. Ours is

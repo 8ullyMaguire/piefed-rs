@@ -753,11 +753,17 @@ pub async fn edit_comment(
         ));
     }
 
-    // Update the comment
+    // Update the comment.
+    //
+    // `body_html` is re-rendered here, not left alone: it is a stored column,
+    // and the thread renders *it*, so an update that only rewrote `body` left
+    // every reader looking at the old text while the API reported the new one.
+    // The insert path renders it with the same function (`markdown::to_html`).
+    let body_html = crate::markdown::to_html(trimmed);
     let row = sqlx::query_as::<_, CommentRow>(
         r#"
         UPDATE post_reply
-        SET body = $1, edited_at = NOW()
+        SET body = $1, body_html = $3, edited_at = NOW()
         WHERE id = $2
         RETURNING id, post_id, user_id, community_id, body, parent_id, root_id, depth,
                   score, up_votes, down_votes, child_count,
@@ -767,6 +773,7 @@ pub async fn edit_comment(
     )
     .bind(trimmed)
     .bind(comment_id)
+    .bind(body_html)
     .fetch_optional(&pool)
     .await?
     .ok_or_else(|| AppError::NotFound("Comment not found".to_string()))?;
