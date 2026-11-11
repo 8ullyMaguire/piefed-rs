@@ -56,7 +56,24 @@
       </symbol>
     </svg>
 
-    <main id="root"></main>
+    <!-- The shell is static and the app is a 6.4 MB wasm binary, so there is a
+         real gap between the HTML arriving and the feed existing. Before this
+         placeholder, `#root` was empty for that whole gap and a first visit
+         looked like a broken site with HTTP 200: measured 21-34s on a cold
+         cache, which is what a visitor reads as "nothing here". The loader
+         below removes this node once the wasm has started; if the wasm fails,
+         the catch block replaces it with the error, so neither state is silent. -->
+    <main id="root">
+      <div class="container-lg pt-4" id="shell-loading" role="status" aria-live="polite">
+        <div class="d-flex align-items-center gap-2">
+          <div class="spinner-border spinner-border-sm" aria-hidden="true"></div>
+          <span>Loading PieFed…</span>
+        </div>
+        <noscript>
+          <p class="mt-3">PieFed needs JavaScript and WebAssembly to run in the browser.</p>
+        </noscript>
+      </div>
+    </main>
     <!-- pyfedi.js is a wasm-bindgen `--target web` module: it EXPORTS its
          initialiser as the default export and never calls it. A plain
          <script src="..."> only loads the file, so the wasm was never
@@ -79,6 +96,10 @@
         // relative path DROPS the ?v= stamp — leaving a 3.9 MB binary that can
         // never be cached.
         await init("/pkg/pyfedi_bg.wasm?v=__BUILD__");
+        // The app mounts into #root during init(); the shell's loading state
+        // has done its job by then and must go, or it sits above the feed.
+        var ph = document.getElementById("shell-loading");
+        if (ph) ph.remove();
       } catch (e) {
         // A failed start must be visible: the shell has no server-rendered
         // content, so silence here is indistinguishable from a working page.
