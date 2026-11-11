@@ -66,6 +66,9 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
     // attribute directly — it is the same place Bootstrap's CSS looks — and
     // keeps its own copy only so the icon can follow.
     let theme = RwSignal::new(current_theme());
+    // Whether the reader has chosen a theme in this session. Until they do the
+    // icon stays at base.html's resting `fe-eye`.
+    let theme_chosen = RwSignal::new(false);
     // `data-dark`/`data-light` are not typed attributes either; `setupLightDark`
     // reads them for the link's tooltip, so they are set on the node.
     let color_mode = NodeRef::<leptos::html::A>::new();
@@ -100,10 +103,25 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
             let _ = el.set_attribute("data-bs-toggle", "dropdown");
         }
     });
+    // `base.html:201` gives the Communities toggle `data-bs-toggle="dropdown"`.
+    // Same reason as the account toggle above: the attribute is not in Leptos's
+    // typed set, so it is set on the node after mount and Bootstrap's delegated
+    // data-api picks it up.
+    let communities_toggle = NodeRef::<leptos::html::A>::new();
+    Effect::new(move |_| {
+        if let Some(el) = communities_toggle.get() {
+            let _ = el.set_attribute("data-bs-toggle", "dropdown");
+        }
+    });
 
     view! {
         <div class="navbar navbar-expand-lg sticky-lg-top">
             <div class="container-lg pl-lg-0" role="banner">
+                // `base.html:160` — the back affordance iOS users get instead of a
+                // system back gesture; upstream hides it with CSS until needed.
+                <a href="#" id="navbar-back-ios" aria-label="Back">
+                    <span class="fe fe-back"></span>
+                </a>
                 <a class="navbar-brand" href="/" aria-label="To home page">
                     <img
                         src="/static/images/piefed_logo_full_t_300x300.svg"
@@ -141,14 +159,42 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
                     role="navigation"
                 >
                     <ul class="nav navbar-nav text-end text-lg-start">
-                        <li class=item_class("/communities")>
-                            <a class="nav-link" href="/communities">"Communities"</a>
+                        // `base.html:200-203` — the Communities dropdown, the same
+                        // markup signed in and out. Upstream fills
+                        // `div.communities_menu` from `main.communities_menu` over
+                        // htmx; this port has no such partial, so the menu carries
+                        // the links it can serve. The class vocabulary is upstream's
+                        // because `styles.css` positions the popup by it.
+                        <li class="nav-item dropdown communities_menu_parent">
+                            <a
+                                class="nav-link dropdown-toggle"
+                                href="/communities"
+                                aria-haspopup="true"
+                                aria-expanded="false"
+                                node_ref=communities_toggle
+                            >
+                                "Communities"
+                            </a>
+                            <ul class="dropdown-menu communities_menu text-end text-lg-start">
+                                <li><a class="dropdown-item" href="/communities">"All communities"</a></li>
+                                <li><a class="dropdown-item" href="/tags">"Tags"</a></li>
+                                <li><a class="dropdown-item" href="/statistics">"Statistics"</a></li>
+                            </ul>
                         </li>
                         <li class=item_class("/tags")>
                             <a class="nav-link" href="/tags">"Tags"</a>
                         </li>
                         <li class=item_class("/about")>
                             <a class="nav-link" href="/about">"About"</a>
+                        </li>
+                        // `base.html:297` — the search item is unconditional, which
+                        // is why an anonymous page carries `#search` too. The page
+                        // behind it is S11 work; until then `/search` lands on the
+                        // router's not-found page rather than vanishing from the nav.
+                        <li class="nav-item content-center" aria-label="Search">
+                            <a class="nav-link" id="search" href="/search" title="Search">
+                                <span class="fe fe-search"></span>
+                            </a>
                         </li>
                         {move || match auth.username.get() {
                             Some(name) => view! {
@@ -244,14 +290,21 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
                                     } else {
                                         "dark"
                                     };
+                                    theme_chosen.set(true);
                                     theme.set(next.to_string());
                                     set_stored_theme(next);
                                 }
                             >
+                                // `base.html:298` ships `class="fe fe-eye"` on the
+                                // icon and lets `set_theme.js` swap it on click.
+                                // Same here: the eye is the resting state, and the
+                                // sun/moon only appears once the reader has chosen.
                                 <span
                                     id="color_mode_icon"
-                                    class=move || {
-                                        if theme.get() == "dark" { "fe fe-sun" } else { "fe fe-moon" }
+                                    class=move || match theme_chosen.get() {
+                                        false => "fe fe-eye",
+                                        true if theme.get() == "dark" => "fe fe-sun",
+                                        true => "fe fe-moon",
                                     }
                                 ></span>
                             </a>
@@ -270,6 +323,14 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
 pub fn Footer() -> impl IntoView {
     view! {
         <footer class="footer mt-auto" role="contentinfo">
+            // `base.html:324` — the install prompt, hidden until the browser says
+            // the app is installable. The id and the button classes are upstream's
+            // because `static/js/scripts.js` shows it by that id.
+            <p class="text-center mt-4">
+                <button class="btn btn-primary" style="display: none;" id="btn_add_home_screen">
+                    "Install PieFed app"
+                </button>
+            </p>
             <div class="text-center">
                 <p>
                     <a href="/about">"About"</a>
@@ -279,6 +340,13 @@ pub fn Footer() -> impl IntoView {
                     <a href="/tags">"Tags"</a>
                 </p>
             </div>
+            // `base.html:339` — where `scripts.js` writes the month's reading time.
+            <p
+                role="timer"
+                id="timeSpent"
+                class="text-center mt-4"
+                title="How long you have spent on this site this month."
+            ></p>
         </footer>
     }
 }
@@ -311,6 +379,12 @@ pub fn MobileNav() -> impl IntoView {
                 <br />
                 "Tags"
             </a>
+            // `base.html:347` — the bottom bar's Search entry.
+            <a class="nav-link py-2 small" href="/search" id="search-link">
+                <span class="fe fe-search"></span>
+                <br />
+                "Search"
+            </a>
             {move || if auth.username.get().is_some() {
                 ().into_any()
             } else {
@@ -326,6 +400,68 @@ pub fn MobileNav() -> impl IntoView {
     }
 }
 
+
+/// The shell's three dialogs — `base.html:354-382`.
+///
+/// They are on every pyfedi page and idle until a script opens them, which is why
+/// the port renders them once at the root rather than per page: `#voting_dialog`
+/// is opened by the vote buttons, `#reaction_dialog` by the reaction picker, and
+/// `#loading_animation` by any htmx request. Rendering the markup without the
+/// handlers yet is deliberate — the class and id vocabulary is what `styles.css`
+/// and `scripts.js` address, and a later milestone wires behaviour without having
+/// to move markup around.
+#[component]
+pub fn ShellDialogs() -> impl IntoView {
+    view! {
+        <dialog id="voting_dialog">
+            <div class="p-3">
+                <div class="d-flex justify-content-between align-items-center mb-3">
+                    <h5 class="mb-0">"Voting Options"</h5>
+                    <button
+                        type="button"
+                        class="btn-close"
+                        aria-label="Close"
+                        id="voting_dialog_close"
+                    ></button>
+                </div>
+                <div class="d-grid gap-2">
+                    <button type="button" class="btn btn-success" id="voting_dialog_upvote_public">
+                        <i class="fe fe-arrow-up"></i>
+                        "Upvote (federated)"
+                    </button>
+                    <button type="button" class="btn btn-outline-success" id="voting_dialog_upvote_private">
+                        <i class="fe fe-arrow-up"></i>
+                        "Upvote (local)"
+                    </button>
+                    <button type="button" class="btn btn-outline-danger" id="voting_dialog_downvote_private">
+                        <i class="fe fe-arrow-down"></i>
+                        "Downvote (local)"
+                    </button>
+                    <button type="button" class="btn btn-danger" id="voting_dialog_downvote_public">
+                        <i class="fe fe-arrow-down"></i>
+                        "Downvote (federated)"
+                    </button>
+                </div>
+                <p align="center" class="mt-3 mb-0 small">"Local votes are a bit more private."</p>
+            </div>
+        </dialog>
+        <dialog id="reaction_dialog">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+                <h5 class="mb-0">"React with an emoji"</h5>
+                <button
+                    type="button"
+                    class="btn-close"
+                    aria-label="Close"
+                    id="reaction_dialog_close"
+                ></button>
+            </div>
+            <div id="reaction_dialog_contents"></div>
+        </dialog>
+        <div id="loading_animation" class="hidden">
+            <img src="/static/images/spinner.svg" alt="Loading" />
+        </div>
+    }
+}
 
 // ─────────────────────── colour mode (`set_theme.js`) ───────────────────────
 

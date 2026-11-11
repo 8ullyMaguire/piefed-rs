@@ -1,0 +1,183 @@
+# The parity harness (S0)
+
+Four instruments and one command. Every later milestone's "matches pyfedi" claim
+cites one of these, so they are described here once: what each one measures, the
+gate command, and what it says today.
+
+```bash
+deploy/parity-check.sh                 # all four, one exit code
+deploy/parity-check.sh --no-browser    # manifest + budget only (no Chrome needed)
+```
+
+## Why the whole harness reads through a browser
+
+The reference must be read with a browser and so must the port:
+
+* **the reference** (piefed.social) closes plain-HTTP connections at its edge.
+  `curl` gets `000`/0 bytes and `urllib` gets `RemoteDisconnected` — both
+  reproduced 2026-11-11. A browser is the only client that gets the HTML.
+* **the port** is a wasm SPA: `curl` returns a shell with no page in it.
+
+So both sides are dumped with headless Chrome (`--dump-dom`,
+`--virtual-time-budget=20000`) and compared as DOM, not as bytes. That is also
+what makes the reading immune to template refactors on the reference while still
+catching what matters: the class and id vocabulary `styles.css` actually targets.
+
+The cost is real: ~8 s per dump, so a full-manifest sweep is about an hour. The
+defaults are scoped to the routes that matter (the port's own routes).
+
+## 1. `deploy/route_manifest.py` — what the spec registers
+
+```bash
+deploy/route_manifest.py            # write docs/route-manifest.csv
+deploy/route_manifest.py --check    # exit 1 if the CSV is stale
+```
+
+Parsed with `ast`, one row per `@bp.route` decorator.
+
+**Today: 630 routes across 20 files, 415 of them answer GET.**
+
+The milestone catalogue said 485, from
+`grep -rc "@bp.route(" app/ --include=*.py`. That formula counts two things it
+should not: it only matches the blueprint literally named `bp` (a `@post_bp.route`
+is invisible to it), and it counts the two decorators that are commented out
+(`app/community/routes.py:264`, `app/feed/routes.py:342`). Counted three ways on
+the same tree:
+
+| formula | count | what it counts |
+|---|---|---|
+| `grep -rc "@bp.route("` | 504 | only `bp`, comments included |
+| `grep -rcE "@[a-z_]+\.route\("` | 632 | every blueprint, comments included |
+| `ast` (this tool) | **630** | every blueprint, comments excluded |
+
+630 is the number the budget uses.
+
+## 2. `deploy/parity_budget.py` — how much of that surface has a page
+
+```bash
+deploy/parity_budget.py            # write docs/parity-budget.md
+deploy/parity_budget.py --check    # exit 1 if stale
+```
+
+**Today: `10/364 (2.7%)` of the page-shaped surface.** 364 = the 415 GET routes
+minus API, feed and ActivityPub paths. Coverage counts exact path matches after
+parameter normalisation (`/post/:id` ≈ `/post/<int:post_id>/`), so it is a lower
+bound. The file also names the two port routes with no spec counterpart
+(`/submit`, `/tags/:name`).
+
+## 3. `deploy/shell_parity.py` — base.html, class for class
+
+```bash
+deploy/shell_parity.py                      # anonymous state, live port
+deploy/shell_parity.py --state unread       # a state the port cannot enter yet
+deploy/shell_parity.py --dump-expected      # token counts per state, no network
+```
+
+A naive "every class in base.html" check is wrong: all 32 classes and 15 ids the
+port was missing were inside a Jinja branch — `current_user.is_authenticated`,
+`current_user.unread_notifications`, `active_parent == 'communities'`,
+`show_explore()`, `current_user.font == 'dyslexic'`. That first version reported
+47 gaps, none of which were gaps. So the expected set is computed **per state**:
+each token carries the stack of `{% if %}` conditions enclosing it (including
+`{% else %}` as the negation of its branch, and inline one-line conditionals),
+and only the tokens whose conditions hold in the named state are required.
+
+`anonymous` is the only state the deployed port can be put into today; the others
+report **NOT COMPARABLE** and exit 3 rather than comparing two empty sets.
+
+**Before the shell port: 33 tokens missing (18 classes, 15 ids).** After it:
+**0 missing — 62/62 classes and 20/20 ids present.**
+
+Can it fail? Pointed at a control file containing one class the port does not
+have:
+
+```
+$ BASE_HTML=/tmp/fake_base.html deploy/shell_parity.py
+MISSING 1 (1 classes, 0 ids):
+  class zzz_not_in_port
+exit=1
+```
+
+What the shell port added (`frontend/src/components.rs`, `app.rs`), all from
+`base.html`:
+
+| element | base.html | why it was missing |
+|---|---|---|
+| Communities dropdown (`communities_menu_parent`, `communities_menu`, `dropdown`) | `:200-215` | the port had a plain link; upstream's is a dropdown |
+| search item (`#search`, `fe-search`) | `:297` | not ported |
+| mobile search (`#search-link`) | `:347` | not ported |
+| iOS back (`#navbar-back-ios`, `fe-back`) | `:160` | not ported |
+| colour icon resting state (`fe-eye`) | `:298` | the port started at `fe-sun`/`fe-moon` |
+| voting + reaction dialogs, `#loading_animation` | `:354-382` | not ported |
+| install prompt (`#btn_add_home_screen`), `#timeSpent` | `:324`, `:339` | not ported |
+
+## 4. `deploy/dom_parity.py` — one route, reference against port
+
+```bash
+deploy/dom-parity.sh /communities            # one route
+deploy/parity-check.sh                       # every route the port declares
+```
+
+Exit codes are the contract: `0` every reference token is present · `1` tokens
+are missing (they are listed) · `2` the port did not mount (empty `#root`, or
+`#shell-loading` still there — the blank-page gate) · `3` not comparable (the
+reference answered nothing).
+
+**Today, on the 8 comparable routes:**
+
+| route | result |
+|---|---|
+| `/` | 52 reference classes/ids missing (ref 173c/393i, port 126c/32i) — the post teaser, i.e. S2 |
+| `/tags` | 8 missing |
+| `/statistics` | 7 missing |
+| `/about` | 4 missing |
+| `/login` | 4 missing |
+| `/communities`, `/register`, `/submit` | not comparable this run — the reference answered 49 bytes or hung |
+
+0/8 match. That is the honest number: the shell now matches, the pages do not.
+
+## 5. `deploy/reference_snapshot.py` — the reference, frozen
+
+```bash
+deploy/reference_snapshot.py             # the port's routes → docs/reference/<date>/
+deploy/reference_snapshot.py --all       # every manifest route (~1 h)
+```
+
+One file per route: the class/id vocabulary, the DOM's sha256 and size, and
+whether it rendered. No timestamps and sorted keys, so a second run on the same
+day is byte-identical and a diff is evidence.
+
+Two things the snapshot does *not* record, and why: **status** and
+**content-type**. The reference's edge closes plain-HTTP connections, so neither
+is observable without a browser, and `--dump-dom` does not expose response
+headers. `rendered: false` plus a `reason` is the honest substitute — a document
+with no body is recorded as not rendered, never as a 200 that was never seen.
+
+Routes with a parameter (`/c/:name`) or a catch-all are recorded as
+`resolvable: false`, because no browser can be pointed at them: dumping one tells
+you about a 404, not about the page.
+
+## Wiring
+
+`deploy/parity-check.sh` runs all four and returns one exit code. It is *not*
+called from `deploy-piefed.sh`: the deploy runs on thinkcentre, which has no
+browser, and a check that silently skips itself is worse than one you run on
+purpose. Run it from a workstation before deploying, or after.
+
+## What S0 does not close
+
+| row | state | what closes it |
+|---|---|---|
+| M001.1–2 harness, red on today's code | done | — |
+| M001.3 base.html class for class | done for `anonymous` | the four signed-in states need a session on the port (shell_parity `--state`) |
+| M002.1–2 manifest, red on today's code | done | — |
+| M002.3 "green without weakening" | **not closable in S0** | green means the port answers 630 routes; that is S1–S13, and the number is `docs/parity-budget.md` |
+| M003.1–2 snapshots, red on today's code | done | — |
+| M003.3 "green without weakening" | **not closable in S0** | green means a snapshot of every route; the reference answers intermittently, so a full sweep needs a slow, retrying schedule |
+| M004.1–2 budget, red on today's code | done | — |
+| M004.3 "green without weakening" | **not closable in S0** | same as M002.3: the budget goes green when the coverage does |
+
+The three "green without weakening" rows are not failures of the harness — they
+are the harness working. They are the only S0 rows whose gate is *coverage*, and
+coverage is what S1–S13 are for. What S0 owes, and now has, is the instrument that
+counts them and a red number that cannot flatter itself.

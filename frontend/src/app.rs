@@ -4,7 +4,7 @@ use leptos_router::components::*;
 use leptos_router::path;
 
 use crate::api;
-use crate::components::{Footer, MobileNav, Nav};
+use crate::components::{Footer, MobileNav, Nav, ShellDialogs};
 use crate::pages::*;
 use crate::state::{self, Auth, Load};
 
@@ -64,6 +64,9 @@ pub fn App() -> impl IntoView {
             <Footer />
             // `base.html:341` — the phone-only bottom bar, after the footer.
             <MobileNav />
+            // `base.html:354-382` — the dialogs every pyfedi page ships, idle until
+            // a script opens them.
+            <ShellDialogs />
         </Router>
     }
 }
