@@ -137,6 +137,42 @@ else
   JWT=$(openssl rand -hex 32)
   echo "generated a new JWT_SECRET"
 fi
+# ------------------------------------------------- 2a. federation, from the estate
+# The declaration in estate.toml is the single source of truth: every site
+# carries `[site.capabilities] federation = [...]`, nginx's
+# estate-federation-off.conf refuses the six ActivityPub paths for the sites
+# that declare none, and the app must answer the same way — measured 2026-11-11,
+# `/post/1`, `/comment/1` and `/u/{name}` answered real activity+json from the
+# app while the edge refused WebFinger and NodeInfo for the same host.
+#
+# So the declaration is read here and written into the env file, where
+# `backend/src/federation.rs` reads it. No second place to edit, and no way for
+# the app and the edge to disagree without one of them being restarted.
+ESTATE_TOML=$H/code/estate/estate.toml
+FEDERATION=$(python3 - "$ESTATE_TOML" "$DOMAIN" <<'PYFED'
+import sys, tomllib
+path, domain = sys.argv[1], sys.argv[2]
+try:
+    data = tomllib.load(open(path, "rb"))
+except FileNotFoundError:
+    # No estate checkout on this host: the app decides from FEDERATION's default
+    # (on) rather than being told "off" by a missing file.
+    print("unset")
+    sys.exit(0)
+sites = data.get("site") or []
+caps = next((s.get("capabilities", {}) for s in sites if s.get("hostname") == domain), None)
+if caps is None:
+    print("unset")
+else:
+    print("activitypub" if "activitypub" in (caps.get("federation") or []) else "off")
+PYFED
+)
+case "$FEDERATION" in
+  activitypub) echo "estate.toml declares federation for $DOMAIN → the app will serve ActivityPub" ;;
+  off)         echo "estate.toml declares no federation for $DOMAIN → the app refuses the AP surface (404, the edge's envelope)" ;;
+  *)           echo "no declaration found for $DOMAIN in $ESTATE_TOML — leaving FEDERATION unset (the app's default: on)" ;;
+esac
+
 cat > "$ENV_FILE" <<EOF
 # piefed-rs (FerrisFeed) — written by deploy-piefed.sh
 # The app listens on loopback only; nginx :$PUBLIC_PORT is the public listener.
@@ -149,6 +185,12 @@ DOMAIN=$DOMAIN
 # this, every URL the app publishes would carry :$APP_PORT.
 PUBLIC_URL=https://$DOMAIN
 UPLOAD_DIR=$REPO/uploads
+# From estate.toml's [site.capabilities] federation for this hostname
+# (read by federation.rs). "off" refuses /.well-known/webfinger,
+# /.well-known/nodeinfo, /inbox, /u/*, /c/*, /post/{id}, /comment/{id} and the
+# collections under them, with the same JSON envelope the edge answers; unset
+# means the app federates.
+${FEDERATION:+FEDERATION=$FEDERATION}
 EOF
 chmod 600 "$ENV_FILE"
 mkdir -p "$REPO/uploads"

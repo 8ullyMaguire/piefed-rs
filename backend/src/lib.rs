@@ -32,6 +32,7 @@ pub mod comment;
 pub mod community;
 pub mod community_settings;
 pub mod config;
+pub mod federation;
 pub mod db;
 pub mod domain;
 pub mod error;
@@ -391,6 +392,13 @@ pub fn build_router(pool: PgPool) -> Router {
         .with_state(pool.clone())
         // Same URL, two audiences: a browser gets the SPA shell for the paths
         // that ActivityPub also owns, the fediverse gets the actor.
+        // Federation policy first (inner), then the HTML negotiation (outer):
+        // a browser asking for `text/html` on `/post/1` is answered with the SPA
+        // shell before the policy ever sees the request, while every other
+        // client meets the refusal. Reversing these two lines would turn the
+        // site's own pages off along with its documents — `federation::is_ap_path`
+        // lists the dual paths for exactly this reason.
+        .layer(axum::middleware::from_fn(federation::policy))
         .layer(axum::middleware::from_fn(negotiate_html))
         .layer(
             CorsLayer::new()

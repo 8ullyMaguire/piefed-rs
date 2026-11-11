@@ -158,6 +158,14 @@ pub async fn enqueue_activity(
     activity: &Value,
     actor_url: &str,
 ) -> AppResult<i64> {
+    // A host that does not federate has nothing to deliver: refusing the
+    // documents (see `federation`) while still posting activities to a peer
+    // would publish its URLs outbound — the same leak with the arrow reversed.
+    // One choke point, because every enqueue in the crate comes through here;
+    // the id is `0`, which callers treat as "nothing queued" (they log it).
+    if !crate::federation::declared() {
+        return Ok(0);
+    }
     let payload = json!({
         "url": url,
         "body": activity,

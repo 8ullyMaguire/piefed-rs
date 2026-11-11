@@ -1,0 +1,154 @@
+# The installed vhost for piefed.polarisocial.xyz, recorded here verbatim.
+#
+# WHO WRITES IT: nobody in this repo. `deploy/deploy-piefed.sh` deliberately
+# leaves the installed file alone — the vhost it would generate is the
+# pre-ADR-0032 shape (`location /` proxies everything to an app with no route
+# for "/"), which is ledger 372, the front page answering 404 while the unit was
+# healthy. So the live file at /etc/nginx/sites-available/piefed is the source of
+# truth and this copy is the reviewable record of it.
+#
+# WHY A COPY AT ALL: on 2026-11-11 the app started refusing its own ActivityPub
+# surface (backend/src/federation.rs, driven by `FEDERATION`, written from
+# estate.toml by the deploy script). For that refusal to be reachable, the paths
+# this app owns have to reach the app: `/u/`, `/c/`, `/comment/`, `/nodeinfo/`
+# and `/quote_boost_auth` were falling through to the SPA and answering an HTML
+# 200 to a peer. Those five blocks were added to the installed file on that date;
+# the previous file is at /etc/nginx/sites-available/piefed.bak-20261111-federation.
+#
+# If you change the installed file, change this one in the same commit.
+
+server {
+    include /etc/nginx/snippets/orbital-footer.conf; # orbital-footer
+    listen 8020;
+    server_name piefed.polarisocial.xyz;
+    include /etc/nginx/snippets/estate-federation-off.conf;
+    include /etc/nginx/snippets/estate-did-404.conf;
+    include /etc/nginx/snippets/estate-capabilities.conf;
+
+    # 8020 is the PUBLIC port: the Cloudflare route (piefed.polarisocial.xyz ->
+    # http://localhost:8020) targets nginx, not the app. The app is piefed-rs on
+    # loopback 8021 (BIND_ADDR=127.0.0.1:8021), so it is unreachable unproxied.
+    #
+    # ADR 0032. The SPA is static (leptos/wasm in frontend/dist, installed at /var/www/piefed) and the backend has NO route for
+    # "/" — it answers `Not found`. For months `location /` proxied everything to the app, so the front page a visitor opens was a
+    # 404 while the unit was active and `/healthz` was green (ledger 372, found by gate 66). The block that did it was added to fix
+    # a POST to `/inbox` being answered by the static server; that reason is gone — inbound federation is refused deliberately by
+    # `estate-federation-off.conf`, and the app's `/inbox` is a POST-only route that answers 405 to a GET.
+    #
+    # So the split is by prefix, not by catch-all: the app keeps exactly the paths it actually serves (`/api/`, `/uploads/`,
+    # `/post/{id}` HTML pages, `/.well-known/`), the wasm bundle is static, and everything else is the SPA shell so client-side
+    # routes deep-link instead of 404ing. A POST to an unenumerated path is refused as 405 rather than answered with an HTML 200,
+    # which is what the old `try_files` catch-all did and why it was replaced by a catch-all proxy in the first place.
+    root /var/www/piefed;
+    index index.html;
+
+    proxy_read_timeout 60s;
+    proxy_send_timeout 60s;
+    proxy_connect_timeout 10s;
+    client_max_body_size 25m;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /uploads/ {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_set_header Host $host;
+    }
+
+    # The app renders these itself (measured: /post/1 -> 200, 1997 B of HTML; /.well-known/nodeinfo -> 200). They are prefixes the
+    # app owns, so they are proxied rather than fed to the SPA — the difference between a working permalink and a shell that says
+    # "loading" forever.
+    location ^~ /post/ {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ^~ /.well-known/ {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Health is the app's answer (ADR 0013): a dead backend becomes a 502 at the proxy instead of the SPA index with a 200.
+    location = /healthz {
+        proxy_pass http://127.0.0.1:8021/api/health;
+        access_log off;
+    }
+
+    # The wasm bundle: hashed by the build, so a missing file must be a 404 rather than an index.html served as JavaScript.
+    location ^~ /pkg/ {
+        try_files $uri =404;
+        expires 7d;
+    }
+
+    # ── ActivityPub-shaped paths the app owns ──────────────────────────────────
+    # `estate-federation-off.conf` refuses the six paths the federation policy
+    # names (WebFinger, NodeInfo, the ATProto DID, /inbox, /actor, /outbox) plus
+    # the two regex shapes another site once leaked through. It cannot refuse the
+    # shapes THIS app serves, and measured 2026-11-11 those fell through to the
+    # SPA: `/u/{name}/outbox`, `/c/{name}/followers`, `/nodeinfo/2.1` and
+    # `/quote_boost_auth` answered an HTML 200, so a peer got a web page where
+    # the estate's contract promises a machine-readable refusal.
+    #
+    # These four prefixes belong to the app, which now applies the same policy
+    # (`backend/src/federation.rs`, driven by `FEDERATION` in the unit env, which
+    # the deploy script derives from estate.toml): a browser asking for
+    # `text/html` still gets the SPA shell for `/u/`, `/c/` and `/comment/`
+    # because `negotiate_html` runs before the policy; everything else gets the
+    # estate's 404 envelope, byte for byte the one the edge answers.
+    location ^~ /u/ {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ^~ /c/ {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ^~ /comment/ {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ^~ /nodeinfo/ {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /quote_boost_auth {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Everything else is the SPA. `$uri` first so real files (index.html, favicon, robots) win; the shell fallback is what makes a
+    # client-side route a page instead of a 404.
+    location / {
+        # Only the `return` form of `if` is used here, which is the one form nginx documents as safe. A POST to a path this host
+        # does not serve should say "not allowed here" (405), not answer with an HTML 200 — the old `try_files` catch-all did the
+        # latter, and that is the reason somebody replaced it with a catch-all proxy in the first place.
+        if ($request_method !~ ^(GET|HEAD)$) {
+            return 405;
+        }
+        try_files $uri /index.html;
+    }
+}
