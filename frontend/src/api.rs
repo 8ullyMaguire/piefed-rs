@@ -213,6 +213,11 @@ pub struct Community {
     pub post_reply_count: i32,
     pub nsfw: bool,
     pub nsfl: bool,
+    /// `_side_pane.html:93-101` prints a pill for each of these.
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
+    pub private: bool,
     pub rules: Option<String>,
     pub content_warning: Option<String>,
     #[serde(default)]

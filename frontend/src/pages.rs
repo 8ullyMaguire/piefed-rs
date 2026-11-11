@@ -12,8 +12,8 @@ use leptos_router::NavigateOptions;
 
 use crate::api::{self, PostList};
 use crate::components::{
-    plural, render_load, CommentThread, CommunityCard, EmptyState, PostCard, TagStrip, VoteButtons,
-    VoteKind,
+    render_load, CommentThread, CommunityCard, CommunitySidePane, EmptyState, PostCard, TagStrip,
+    VoteButtons, VoteKind,
 };
 use crate::state;
 use crate::Site;
@@ -538,7 +538,6 @@ fn stamp(iso: &str) -> String {
 
 #[component]
 pub fn CommunityPage() -> impl IntoView {
-    let auth = state::auth();
     let params = use_params_map();
     let name = move || params.read().get("name").unwrap_or_default();
 
@@ -565,93 +564,113 @@ pub fn CommunityPage() -> impl IntoView {
         },
     );
 
+    // `_community_nav.html` (the desktop block): `<column> <direction>` links in
+    // a `btn-group`. Only the orders this backend implements are links; `top`'s
+    // windows and `active` have no `order_clause_for` arm yet (ledger row 14), so
+    // they say so instead of reloading the same list.
+    let sort_buttons = [("hot", "Hot", true), ("new", "New", true), ("old", "Old", true)];
+
     view! {
-        {render_load(community.clone(), move |c| {
-            let cid = c.id;
-            let is_member = c.is_member.unwrap_or(false);
-            view! {
-                <section class="border-b border-slate-800 pb-4">
-                    <div class="flex flex-wrap items-baseline justify-between gap-2">
-                        <h1 class="text-2xl font-semibold text-slate-100">{c.title.clone()}</h1>
-                        <div class="flex items-center gap-2">
-                            <span class="text-xs text-slate-500">
-                                {format!("/c/{} · {} subscribers · {} posts", c.name, c.subscriptions_count, c.post_count)}
-                            </span>
-                            {auth.is_logged_in().then(|| view! {
-                                <button
-                                    class="rounded border border-slate-700 px-3 py-1 text-xs text-slate-200 hover:bg-slate-800"
-                                    on:click=move |_| {
-                                        let join = !is_member;
-                                        leptos::task::spawn_local(async move {
-                                            let _ = if join { api::join_community(cid).await } else { api::leave_community(cid).await };
-                                            version.update(|v| *v += 1);
-                                        });
-                                    }
-                                >{if is_member { "Leave" } else { "Join" }}</button>
+        // `community/community.html:17-18`
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                {render_load(community.clone(), move |c| {
+                    let community_name = c.name.clone();
+                    view! {
+                        // `:94-111` — the no-header-image branch, which is the
+                        // one this port can render: there is no header image
+                        // upload path, so `community.header_image()` is ''.
+                        <nav id="breadcrumb_nav" aria-label="Breadcrumbs">
+                            <ol class="breadcrumb">
+                                <li class="breadcrumb-item"><a href="/">"Home"</a></li>
+                                <li class="breadcrumb-item"><a href="/communities">"Communities"</a></li>
+                                <li class="breadcrumb-item active" aria-current="page">{c.title.clone()}</li>
+                            </ol>
+                        </nav>
+                        // `:112-123`
+                        <h1 class="mt-2">
+                            {c.title.clone()}
+                            {c.nsfw.then(|| view! {
+                                <span class="warning_badge nsfw" title="Not safe for work">"nsfw"</span>
                             })}
+                            {c.nsfl.then(|| view! {
+                                <span class="warning_badge nsfl" title="Not safe for life">"nsfl"</span>
+                            })}
+                        </h1>
+                        // `:124` — `community.lemmy_link()`; this port has no
+                        // remote domain on a local community, so the handle is
+                        // the plain one.
+                        <p class="text-muted">{format!("/c/{community_name}")}</p>
+
+                        // `_community_nav.html` desktop block
+                        <div class="d-xl-flex justify-content-between d-none my-1">
+                            <div class="btn-group me-lg-1">
+                                {sort_buttons
+                                    .into_iter()
+                                    .map(|(key, label, live)| {
+                                        let href_key = key.to_string();
+                                        let label_key = key.to_string();
+                                        let key = key.to_string();
+                                        let click_key = key.clone();
+                                        view! {
+                                            <a
+                                                href=format!("?sort={href_key}")
+                                                aria-label=format!("Sort by {label_key}")
+                                                rel="nofollow noindex"
+                                                class=move || {
+                                                    if sort.get() == key {
+                                                        "btn btn-primary"
+                                                    } else {
+                                                        "btn btn-outline-secondary"
+                                                    }
+                                                }
+                                                on:click=move |ev| {
+                                                    if live {
+                                                        ev.prevent_default();
+                                                        sort.set(click_key.clone());
+                                                    }
+                                                }
+                                            >{label}</a>
+                                        }
+                                    })
+                                    .collect_view()}
+                                // No `order_clause_for` arm for these two yet.
+                                <a
+                                    class="btn btn-outline-secondary disabled"
+                                    aria-disabled="true"
+                                    title="This backend has no active ordering yet"
+                                >"Active"</a>
+                            </div>
                         </div>
-                    </div>
-                    {c.description.clone().filter(|d| !d.trim().is_empty()).map(|d| view! {
-                        <p class="mt-2 text-sm text-slate-300">{d}</p>
-                    })}
-                    {c.content_warning.clone().filter(|w| !w.trim().is_empty()).map(|w| view! {
-                        <p class="mt-2 rounded bg-amber-950/50 px-3 py-2 text-sm text-amber-200">{w}</p>
-                    })}
-                    {(!c.posting_warnings.is_empty()).then(|| view! {
-                        <ul class="mt-2 space-y-1">
-                            {c.posting_warnings.clone().into_iter().map(|w| view! {
-                                <li class="rounded border border-amber-900 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">{w}</li>
-                            }).collect_view()}
-                        </ul>
-                    })}
-                    {c.rules.clone().filter(|r| !r.trim().is_empty()).map(|r| view! {
-                        <details class="mt-2 text-sm text-slate-400">
-                            <summary class="cursor-pointer text-xs text-slate-500">"Community rules"</summary>
-                            <div class="mt-1 whitespace-pre-wrap">{r}</div>
-                        </details>
-                    })}
-                </section>
+                    }.into_any()
+                })}
 
-                <div class="flex items-center gap-2 border-b border-slate-800 py-3">
-                    {["hot", "new", "top", "old"].into_iter().map(|s| {
-                        let label = match s { "hot" => "Hot", "new" => "New", "top" => "Top", _ => "Old" };
+                // `:150-165` — the list, or the one sentence.
+                {render_load(posts, move |list| {
+                    if list.posts.is_empty() {
+                        view! { <p>"No posts in this community yet."</p> }.into_any()
+                    } else {
                         view! {
-                            <button
-                                class=move || if sort.get() == s {
-                                    "rounded bg-slate-800 px-2.5 py-1 text-sm font-medium text-white"
-                                } else {
-                                    "rounded px-2.5 py-1 text-sm text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                                }
-                                on:click=move |_| sort.set(s.to_string())
-                            >{label}</button>
-                        }
-                    }).collect_view()}
-                    {move || auth.is_logged_in().then(|| view! {
-                        <A
-                            href=format!("/submit?community={}", name())
-                            attr:class="ml-auto rounded bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500"
-                        >"New post"</A>
-                    })}
-                </div>
-            }.into_any()
-        })}
+                            <div class="post_list">
+                                {list.posts.into_iter().map(|post| view! { <PostCard post=post /> }).collect_view()}
+                            </div>
+                        }.into_any()
+                    }
+                })}
 
-        {render_load(posts, move |list| {
-            if list.posts.is_empty() {
-                view! {
-                    {move || view! {
-                        <EmptyState
-                            title="Nothing posted here yet".to_string()
-                            hint="This community has no posts. Be the first — the first post is what makes a community feel alive.".to_string()
-                            action_href=format!("/submit?community={}", name())
-                            action_label="Write a post".to_string()
-                        />
-                    }}
-                }.into_any()
-            } else {
-                view! { <div>{list.posts.into_iter().map(|post| view! { <PostCard post=post /> }).collect_view()}</div> }.into_any()
-            }
-        })}
+                // `:181-192`
+                <nav aria-label="Pagination" class="mt-4" role="navigation"></nav>
+            </main>
+
+            <aside id="side_pane" class="col-12 col-lg-4 side_pane mt-3 mt-lg-0" role="complementary">
+                {render_load(community, move |c| view! {
+                    <CommunitySidePane
+                        community=c
+                        on_change=Callback::new(move |()| version.update(|v| *v += 1))
+                    />
+                })}
+            </aside>
+        </div>
     }
 }
 
@@ -740,19 +759,6 @@ pub fn PostPage() -> impl IntoView {
             }
         },
     );
-    // Membership is a write path, so it re-reads the community instead of
-    // trusting the button that was just pressed: the label then reads the
-    // server's answer, not the click.
-    let toggle_membership = Callback::new(move |(cid, joined): (i64, bool)| {
-        leptos::task::spawn_local(async move {
-            let _ = if joined {
-                api::leave_community(cid).await
-            } else {
-                api::join_community(cid).await
-            };
-            version.update(|v| *v += 1);
-        });
-    });
 
     view! {
         // `post/post.html:62-63`: the page is a `row` whose main column is
@@ -920,55 +926,17 @@ pub fn PostPage() -> impl IntoView {
                     if community_name.get().is_none() {
                         return ().into_any();
                     }
+                    // `_side_pane.html` — one component, shared with the
+                    // community page, so the card cannot drift between them.
                     render_load(community, move |c| {
-                        let cid = c.id;
-                        let name = c.name.clone();
-                        let title = c.title.clone();
-                        let description = c.description.clone().filter(|d| !d.trim().is_empty());
-                        let joined = c.is_member.unwrap_or(false);
-                        let posts = c.post_count;
-                        let members = c.subscriptions_count;
                         view! {
-                            // `_side_pane.html:4-40`, the `community_actions` card
-                            <div class="card" id="community_actions">
-                                <div class="card-body">
-                                    <div class="row mb-2">
-                                        <div class="col-6">
-                                            <a class="w-100 btn btn-primary" href=format!("/submit?community={name}")>
-                                                "Create post"
-                                            </a>
-                                        </div>
-                                        <div class="col-6">
-                                            {move || if !auth.is_logged_in() {
-                                                view! {
-                                                    <a class="w-100 btn btn-outline-secondary" href="/login">"Join"</a>
-                                                }.into_any()
-                                            } else if joined {
-                                                view! {
-                                                    <button
-                                                        class="w-100 btn btn-warning"
-                                                        on:click=move |_| toggle_membership.run((cid, true))
-                                                    >"Leave"</button>
-                                                }.into_any()
-                                            } else {
-                                                view! {
-                                                    <button
-                                                        class="w-100 btn btn-primary"
-                                                        on:click=move |_| toggle_membership.run((cid, false))
-                                                    >"Join"</button>
-                                                }.into_any()
-                                            }}
-                                        </div>
-                                    </div>
-                                    <h2 class="h5"><a href=format!("/c/{name}")>{title}</a></h2>
-                                    {description.map(|d| view! { <p class="small">{d}</p> })}
-                                    <p class="small text-muted mb-0">
-                                        {format!("{posts} {} · {members} {}", plural(posts as i64, "post", "posts"), plural(members as i64, "subscriber", "subscribers"))}
-                                    </p>
-                                </div>
-                            </div>
+                            <CommunitySidePane
+                                community=c
+                                on_change=Callback::new(move |()| version.update(|v| *v += 1))
+                            />
                         }
-                    }).into_any()
+                    })
+                    .into_any()
                 }}
             </aside>
         </div>

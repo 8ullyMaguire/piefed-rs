@@ -520,6 +520,111 @@ pub fn CommunityCard(community: Community) -> impl IntoView {
     }
 }
 
+/// pyfedi's community side pane: the `community_actions` card
+/// (`_side_pane.html:4-40`) and the `about_community` card (`:87-130`).
+///
+/// Extracted from the post page, which carried it inline, so the post page, the
+/// community page and any later page that includes `_side_pane.html` render one
+/// component instead of three copies that drift.
+#[component]
+pub fn CommunitySidePane(community: Community, on_change: Callback<()>) -> AnyView {
+    let auth = state::auth();
+    let cid = community.id;
+    let name = community.name.clone();
+    let title = community.title.clone();
+    let description = community
+        .description
+        .clone()
+        .filter(|d| !d.trim().is_empty());
+    let rules = community.rules.clone().filter(|r| !r.trim().is_empty());
+    let joined = community.is_member.unwrap_or(false);
+    let posts = community.post_count;
+    let members = community.subscriptions_count;
+    let local_only = community.local_only;
+    let private = community.private;
+
+    view! {
+        <div class="card" id="community_actions">
+            <div class="card-body">
+                <div class="row mb-2">
+                    <div class="col-6">
+                        <a class="w-100 btn btn-primary" href=format!("/submit?community={name}")>
+                            "Create post"
+                        </a>
+                    </div>
+                    <div class="col-6">
+                        {move || if !auth.is_logged_in() {
+                            view! {
+                                <a class="w-100 btn btn-outline-secondary" href="/login">"Join"</a>
+                            }.into_any()
+                        } else if joined {
+                            view! {
+                                <button
+                                    class="w-100 btn btn-warning"
+                                    on:click=move |_| {
+                                        leptos::task::spawn_local(async move {
+                                            let _ = api::leave_community(cid).await;
+                                            // Re-read rather than trusting the click.
+                                            on_change.run(());
+                                        });
+                                    }
+                                >"Leave"</button>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <button
+                                    class="w-100 btn btn-primary"
+                                    on:click=move |_| {
+                                        leptos::task::spawn_local(async move {
+                                            let _ = api::join_community(cid).await;
+                                            on_change.run(());
+                                        });
+                                    }
+                                >"Join"</button>
+                            }.into_any()
+                        }}
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        // `:87-130`
+        <div class="card mt-3" id="about_community">
+            <div class="card-header">
+                <h2>{title}</h2>
+            </div>
+            <div class="card-body">
+                {local_only.then(|| view! {
+                    <p class="border bg-body-secondary border-secondary rounded-pill text-center px-3 py-1">
+                        "This community does not federate with other instances."
+                    </p>
+                })}
+                {private.then(|| view! {
+                    <p class="border bg-body-secondary border-secondary rounded-pill text-center px-3 py-1">
+                        "This community is private and only visible to members."
+                    </p>
+                })}
+                {description.map(|d| view! { <p>{d}</p> })}
+                {rules.map(|r| view! {
+                    <div>
+                        <hr />
+                        <h3>"Rules"</h3>
+                        <div style="white-space: pre-wrap">{r}</div>
+                    </div>
+                })}
+                <p class="small text-muted mb-0">
+                    {format!(
+                        "{posts} {} · {members} {}",
+                        plural(posts as i64, "post", "posts"),
+                        plural(members as i64, "subscriber", "subscribers"),
+                    )}
+                </p>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
 /// One reply and the replies nested under it.
 ///
 /// pyfedi's thread is **nested**, not indented: `post/_post_replies.html:31-35`
