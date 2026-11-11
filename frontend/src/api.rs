@@ -374,10 +374,17 @@ pub async fn fetch_posts(
     sort: &str,
     community_id: Option<i64>,
     page: i64,
+    view_filter: Option<&str>,
 ) -> Result<PostList, ApiError> {
     let mut url = format!("/api/posts?sort={sort}&page={page}&per_page=25");
     if let Some(id) = community_id {
         url.push_str(&format!("&community_id={id}"));
+    }
+    // `all` is the server's default, so it is not sent: a filter that changes
+    // nothing should not change the URL either.
+    match view_filter {
+        Some(v) if !v.is_empty() && v != "all" => url.push_str(&format!("&view_filter={v}")),
+        _ => {}
     }
     get_json(&url).await
 }

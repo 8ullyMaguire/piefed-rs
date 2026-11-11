@@ -47,9 +47,12 @@ fn empty_post_list() -> PostList {
 pub fn Home() -> impl IntoView {
     let auth = state::auth();
     let sort = RwSignal::new("hot".to_string());
+    // `view_filter` is `_view_filter_nav.html`'s `filter_by`: all | local |
+    // popular | subscribed.
+    let filter_by = RwSignal::new("all".to_string());
     let posts = state::loader(
-        move || sort.get(),
-        move |s| async move { api::fetch_posts(&s, None, 1).await },
+        move || (sort.get(), filter_by.get()),
+        move |(s, f)| async move { api::fetch_posts(&s, None, 1, Some(&f)).await },
     );
     let communities = state::loader(|| (), |_| async { api::communities("popular", 1, None).await });
 
@@ -62,6 +65,26 @@ pub fn Home() -> impl IntoView {
             let _ = el.set_attribute("data-bs-toggle", "dropdown");
         }
     });
+
+    // `_view_filter_nav.html:24-33` — the same `btn` pair the sort bar uses, one
+    // per filter value.
+    let filter_btn = move |value: &'static str, label: &'static str, current: RwSignal<String>| {
+        let choice = value.to_string();
+        view! {
+            <a
+                href="#"
+                class=move || {
+                    if current.get() == value { "btn btn-primary" } else { "btn btn-outline-secondary" }
+                }
+                title=label
+                rel="nofollow noindex"
+                on:click=move |ev| {
+                    ev.prevent_default();
+                    current.set(choice.clone());
+                }
+            >{label}</a>
+        }
+    };
 
     let sort_btn = move |value: &'static str, label: &'static str, enabled: bool| {
         view! {
@@ -188,12 +211,57 @@ pub fn Home() -> impl IntoView {
                         </div>
                     </div>
                     <div class="col-6 ps-1">
+                        // `_view_filter_nav.html:14-` — the desktop group. The
+                        // three values are the ones a reader can always ask for;
+                        // `Subscribed` is added when signed in (`:8-11`), since
+                        // an anonymous reader has no memberships to list.
                         <div class="d-none d-xl-block view_filter btn-group mt-1 mb-2" role="group" aria-label="Post filter">
-                            <button type="button" class="btn btn-outline-secondary" disabled=true
-                                title="Not implemented on this instance yet">"Local"</button>
-                            <button type="button" class="btn btn-outline-secondary" disabled=true
-                                title="Not implemented on this instance yet">"Popular"</button>
-                            <button type="button" class="btn btn-primary" disabled=true>"All"</button>
+                            {move || auth
+                                .username
+                                .get()
+                                .is_some()
+                                .then(|| {
+                                    filter_btn("subscribed", "Subscribed", filter_by)
+                                })}
+                            {filter_btn("local", "Local", filter_by)}
+                            {filter_btn("popular", "Popular", filter_by)}
+                            {filter_btn("all", "All", filter_by)}
+                        </div>
+                        // `:1-33` — the phone select.
+                        <div class="d-xl-none">
+                            <select
+                                class="form-control form-select navigate_on_change"
+                                name="filter_by"
+                                aria-label="Post filter"
+                                on:change=move |ev| filter_by.set(event_target_value(&ev))
+                            >
+                                {move || auth
+                                    .username
+                                    .get()
+                                    .is_some()
+                                    .then(|| {
+                                        view! {
+                                            <option value="subscribed" selected=move || filter_by.get() == "subscribed">
+                                                "Subscribed"
+                                            </option>
+                                        }
+                                    })}
+                                {[
+                                    ("local", "Local"),
+                                    ("popular", "Popular"),
+                                    ("all", "All"),
+                                ]
+                                    .into_iter()
+                                    .map(|(value, label)| {
+                                        let selected = value;
+                                        view! {
+                                            <option value=value selected=move || filter_by.get() == selected>
+                                                {label}
+                                            </option>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </select>
                         </div>
                     </div>
                 </div>
@@ -656,7 +724,7 @@ pub fn CommunityPage() -> impl IntoView {
         move || (id.get(), sort.get(), version.get()),
         move |(id, s, _)| async move {
             match id {
-                Some(id) => api::fetch_posts(&s, Some(id), 1).await,
+                Some(id) => api::fetch_posts(&s, Some(id), 1, None).await,
                 // Do not list the whole instance while the community is still
                 // loading: the flash of unrelated posts reads as "this
                 // community is full of other people's posts".

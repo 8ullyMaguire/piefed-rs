@@ -15,10 +15,13 @@ use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
 pub struct ListPostsQuery {
-    pub sort: Option<String>, // hot | new | top | old
+    pub sort: Option<String>, // hot | new | top* | old | active | scaled
     pub community_id: Option<i64>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
+    /// `all` (default) | `local` | `popular` | `subscribed` — the web nav's
+    /// `filter_by` vocabulary (`_view_filter_nav.html`), applied to the listing.
+    pub view_filter: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +126,56 @@ pub(crate) const POST_PROJECTION: &str = r#"
         LEFT JOIN community c ON c.id = p.community_id
         LEFT JOIN "user" u ON u.id = p.user_id
 "#;
+
+/// The view filter — `app/main/routes.py:117-141`.
+///
+/// Upstream turns each value into a `community_sql` fragment appended to the
+/// post query: `local` keeps posts in communities on this instance that are not
+/// private, `popular` keeps communities flagged `show_popular` (and not private,
+/// not low quality), `subscribed` keeps communities the viewer joined without a
+/// ban, and `all` — also the default — adds nothing.
+///
+/// Upstream hard-codes `c.instance_id = 1` for `local` because a pyfedi install
+/// is the instance with id 1. That is not true here: this instance is id 3, and
+/// a port that assumed 1 would return an empty feed on every deployment whose
+/// instance table started differently. The id is read from the instance whose
+/// domain is this server's own (`post::local_instance_id`).
+///
+/// The viewer id is formatted into the fragment rather than bound, matching
+/// `viewer_visibility::post_predicates` and for the same reason: the value is an
+/// i64 straight from the session, so no text reaches the SQL.
+fn view_filter_sql(
+    view_filter: &str,
+    viewer_id: Option<i64>,
+    local_instance_id: Option<i64>,
+) -> String {
+    match view_filter {
+        "local" => match local_instance_id {
+            // No row for this server's own domain: nothing here is local.
+            None => "AND FALSE".to_string(),
+            Some(id) => format!("AND c.instance_id = {id} AND c.private = FALSE"),
+        },
+        "popular" => {
+            "AND c.show_popular = TRUE AND c.private = FALSE AND c.low_quality = FALSE".to_string()
+        }
+        // An anonymous reader subscribes to nothing, so the answer is empty
+        // rather than everything: "all" is the filter that means everything.
+        // Upstream reads `community_member.is_banned`. This port's ban is a row
+        // in `community_ban` with an expiry, so "joined and not banned" is a
+        // membership without a live ban. Same meaning, this schema's shape.
+        "subscribed" => match viewer_id {
+            None => "AND FALSE".to_string(),
+            Some(uid) => format!(
+                "AND EXISTS (SELECT 1 FROM community_member cm \
+                 WHERE cm.community_id = p.community_id AND cm.user_id = {uid}) \
+                 AND NOT EXISTS (SELECT 1 FROM community_ban cb \
+                 WHERE cb.community_id = p.community_id AND cb.user_id = {uid} \
+                 AND (cb.banned_until IS NULL OR cb.banned_until > now()))"
+            ),
+        },
+        _ => String::new(),
+    }
+}
 
 /// A listing order: the `ORDER BY` body plus the `WHERE` fragment that narrows
 /// the set — "top of the last hour" is not just a different order, it is a
@@ -1523,9 +1576,19 @@ pub async fn list_posts(
     // Viewer-dependent filtering: a logged-in reader who set bot or reposter
     // posts to "Hide" does not receive them (pyfedi filters the same way in
     // `app/api/alpha/utils/post.py`).
-    let visibility = viewer_visibility(&pool, auth.0.as_ref().map(|u| u.user_id)).await?;
+    let viewer_id = auth.0.as_ref().map(|u| u.user_id);
+    let visibility = viewer_visibility(&pool, viewer_id).await?;
 
     let sort = params.sort.as_deref().unwrap_or("hot");
+
+    // The view filter narrows the set to a group of communities
+    // (`app/main/routes.py:117-141`).
+    let view_filter = params.view_filter.as_deref().unwrap_or("all");
+    let view_sql = if view_filter == "all" || view_filter.is_empty() {
+        String::new()
+    } else {
+        view_filter_sql(view_filter, viewer_id, local_instance_id(&pool).await?)
+    };
 
     let ordering = order_clause_for(sort);
     let order_clause = ordering.order;
@@ -1537,15 +1600,20 @@ pub async fn list_posts(
     // otherwise `total` advertises posts the page deliberately withholds.
     let visibility_sql = visibility.predicates().join(" ");
 
+    // The count carries the community join too: `local` and `popular` are
+    // predicates on the community, so a count without it would advertise rows
+    // the page does not show.
     let count_sql = format!(
-        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE {} {} {}",
+        "SELECT COUNT(*) FROM post p LEFT JOIN community c ON c.id = p.community_id \
+         WHERE p.deleted = FALSE {} {} {} {}",
         if params.community_id.is_some() {
             "AND p.community_id = $1"
         } else {
             ""
         },
         visibility_sql,
-        sort_filter
+        sort_filter,
+        view_sql
     );
 
     let total: i64 = if let Some(cid) = params.community_id {
@@ -1566,9 +1634,9 @@ pub async fn list_posts(
     };
 
     let query_str = format!(
-        "{} WHERE p.deleted = FALSE {} {} {} ORDER BY {} LIMIT {} OFFSET {}",
-        POST_PROJECTION, community_filter, visibility_sql, sort_filter, order_clause, per_page,
-        offset
+        "{} WHERE p.deleted = FALSE {} {} {} {} ORDER BY {} LIMIT {} OFFSET {}",
+        POST_PROJECTION, community_filter, visibility_sql, sort_filter, view_sql, order_clause,
+        per_page, offset
     );
 
     let posts = if let Some(cid) = params.community_id {
@@ -2286,5 +2354,54 @@ mod scale_by_tests {
         // the largest community earns nothing
         assert_eq!(scale_by(100, Some(100.0)), 0);
         assert_eq!(scale_by(200, Some(100.0)), 0);
+    }
+}
+
+#[cfg(test)]
+mod view_filter_tests {
+    use super::view_filter_sql;
+
+    /// `app/main/routes.py:117-141`, value by value.
+    #[test]
+    fn each_filter_narrows_its_own_way() {
+        assert_eq!(view_filter_sql("all", Some(7), Some(3)), "");
+        assert_eq!(view_filter_sql("", Some(7), Some(3)), "");
+        // local: this instance's communities, not the hard-coded id 1 upstream
+        // uses — here the local instance is 3.
+        let local = view_filter_sql("local", None, Some(3));
+        assert!(local.contains("c.instance_id = 3"), "{local}");
+        assert!(local.contains("c.private = FALSE"), "{local}");
+        // popular
+        let popular = view_filter_sql("popular", None, Some(3));
+        assert!(popular.contains("c.show_popular = TRUE"), "{popular}");
+        assert!(popular.contains("c.low_quality = FALSE"), "{popular}");
+        // subscribed: the viewer's unbanned memberships
+        let sub = view_filter_sql("subscribed", Some(42), Some(3));
+        assert!(sub.contains("cm.user_id = 42"), "{sub}");
+        // Bans live in `community_ban` here, not on the membership row.
+        assert!(sub.contains("community_ban"), "{sub}");
+        assert!(sub.contains("cb.user_id = 42"), "{sub}");
+    }
+
+    /// A filter that cannot be satisfied must return nothing rather than
+    /// everything: an anonymous "subscribed" feed is empty, not "all".
+    #[test]
+    fn an_unanswerable_filter_is_empty() {
+        assert_eq!(view_filter_sql("subscribed", None, Some(3)), "AND FALSE");
+        assert_eq!(view_filter_sql("local", None, None), "AND FALSE");
+    }
+
+    /// These fragments are concatenated into a query whose positional parameters
+    /// are already in use ($1 is the community). A `$` here would shift them.
+    #[test]
+    fn no_fragment_uses_a_positional_parameter() {
+        for f in ["all", "local", "popular", "subscribed", "nonsense"] {
+            for uid in [None, Some(1)] {
+                for local in [None, Some(3)] {
+                    let sql = view_filter_sql(f, uid, local);
+                    assert!(!sql.contains('$'), "{f} emitted a placeholder: {sql}");
+                }
+            }
+        }
     }
 }
