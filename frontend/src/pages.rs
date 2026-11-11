@@ -53,6 +53,16 @@ pub fn Home() -> impl IntoView {
     );
     let communities = state::loader(|| (), |_| async { api::communities("popular", 1, None).await });
 
+    // `data-bs-toggle` cannot come from `attr:` (it emits nothing in this
+    // Leptos version), so the Top dropdown gets it on the node, as the account
+    // menu does.
+    let top_toggle = NodeRef::<leptos::html::Button>::new();
+    Effect::new(move |_| {
+        if let Some(el) = top_toggle.get() {
+            let _ = el.set_attribute("data-bs-toggle", "dropdown");
+        }
+    });
+
     let sort_btn = move |value: &'static str, label: &'static str, enabled: bool| {
         view! {
             <button
@@ -78,20 +88,69 @@ pub fn Home() -> impl IntoView {
             <main class="col-12 col-lg-8 position-relative main_pane">
                 <div class="row">
                     <div class="col-6 pe-1">
-                        // `_home_nav.html:47` — `d-none sort_methods
-                        // d-xl-inline-block btn-group`. Without the visibility
-                        // classes the five buttons stay in the DOM below xl and
-                        // overlap each other at 390px, which is what the phone
-                        // screenshot showed before this row.
+                        // `_home_nav.html:47-` — `d-none sort_methods
+                        // d-xl-inline-block btn-group`, with Hot as a link, Top
+                        // as a dropdown of the eight windows (`:51-105`), then
+                        // New, Active and Scaled as links. Without the
+                        // visibility classes the group stays in the flow at
+                        // every width and the five buttons overlap at 390px.
                         <div class="d-none sort_methods d-xl-inline-block btn-group mt-1 mb-2" aria-label="Sorting methods: ">
                             {sort_btn("hot", "Hot", true)}
-                            {sort_btn("top", "Top", true)}
+                            <div class="btn-group" role="group">
+                                <button
+                                    id="btnGroupDrop1"
+                                    type="button"
+                                    class=move || if sort.get().starts_with("top") {
+                                        "btn btn-primary dropdown-toggle"
+                                    } else {
+                                        "btn btn-outline-secondary dropdown-toggle"
+                                    }
+                                    node_ref=top_toggle
+                                    aria-expanded="false"
+                                >"Top"</button>
+                                <ul class="dropdown-menu" aria-labelledby="btnGroupDrop1">
+                                    {[
+                                        ("top_1h", "1 hour"),
+                                        ("top_6h", "6 hours"),
+                                        ("top_12h", "12 hours"),
+                                        ("top", "Day"),
+                                        ("top_1w", "Week"),
+                                        ("top_1m", "Month"),
+                                        ("top_1y", "Year"),
+                                        ("top_all", "All Time"),
+                                    ]
+                                        .into_iter()
+                                        .map(|(value, label)| {
+                                            let active = value;
+                                            let choice = value.to_string();
+                                            view! {
+                                                <li>
+                                                    <a
+                                                        class=move || {
+                                                            if sort.get() == active {
+                                                                "dropdown-item active"
+                                                            } else {
+                                                                "dropdown-item"
+                                                            }
+                                                        }
+                                                        href="#"
+                                                        on:click=move |ev| {
+                                                            ev.prevent_default();
+                                                            sort.set(choice.clone());
+                                                        }
+                                                    >{label}</a>
+                                                </li>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </ul>
+                            </div>
                             {sort_btn("new", "New", true)}
-                            {sort_btn("active", "Active", false)}
-                            {sort_btn("scaled", "Scaled", false)}
+                            {sort_btn("active", "Active", true)}
+                            {sort_btn("scaled", "Scaled", true)}
                         </div>
-                        // `_home_nav.html:1-45` — the phone gets a select, and it
-                        // offers only the orders this backend implements.
+                        // `_home_nav.html:1-45` — the phone gets a select with the
+                        // same vocabulary.
                         <div class="d-xl-none">
                             <select
                                 class="form-control form-select navigate_on_change"
@@ -99,9 +158,32 @@ pub fn Home() -> impl IntoView {
                                 aria-label="Sorting methods"
                                 on:change=move |ev| sort.set(event_target_value(&ev))
                             >
-                                <option value="hot" selected=move || sort.get() == "hot">"Hot"</option>
-                                <option value="new" selected=move || sort.get() == "new">"New"</option>
-                                <option value="old" selected=move || sort.get() == "old">"Old"</option>
+                                {[
+                                    ("hot", "Hot"),
+                                    ("new", "New"),
+                                    ("old", "Old"),
+                                    ("active", "Active"),
+                                    ("scaled", "Scaled"),
+                                    ("top_1h", "1 hour"),
+                                    ("top_6h", "6 hours"),
+                                    ("top_12h", "12 hours"),
+                                    ("top", "Day"),
+                                    ("top_1w", "Week"),
+                                    ("top_1m", "Month"),
+                                    ("top_1y", "Year"),
+                                    ("top_all", "All Time"),
+                                ]
+                                    .into_iter()
+                                    .map(|(value, label)| {
+                                        let selected = value;
+                                        view! {
+                                            <option
+                                                value=value
+                                                selected=move || sort.get() == selected
+                                            >{label}</option>
+                                        }
+                                    })
+                                    .collect_view()}
                             </select>
                         </div>
                     </div>
@@ -583,11 +665,15 @@ pub fn CommunityPage() -> impl IntoView {
         },
     );
 
-    // `_community_nav.html` (the desktop block): `<column> <direction>` links in
-    // a `btn-group`. Only the orders this backend implements are links; `top`'s
-    // windows and `active` have no `order_clause_for` arm yet (ledger row 14), so
-    // they say so instead of reloading the same list.
-    let sort_buttons = [("hot", "Hot", true), ("new", "New", true), ("old", "Old", true)];
+    // `_community_nav.html` (the desktop block): `?sort=` links in a `btn-group`.
+    // Every one of them now has an `order_clause_for` arm (ledger row 14), so
+    // they are all links.
+    let sort_buttons = [
+        ("hot", "Hot", true),
+        ("new", "New", true),
+        ("old", "Old", true),
+        ("active", "Active", true),
+    ];
 
     view! {
         // `community/community.html:17-18`
@@ -653,12 +739,6 @@ pub fn CommunityPage() -> impl IntoView {
                                         }
                                     })
                                     .collect_view()}
-                                // No `order_clause_for` arm for these two yet.
-                                <a
-                                    class="btn btn-outline-secondary disabled"
-                                    aria-disabled="true"
-                                    title="This backend has no active ordering yet"
-                                >"Active"</a>
                             </div>
                         </div>
                     }.into_any()

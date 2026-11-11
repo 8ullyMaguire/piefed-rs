@@ -167,6 +167,15 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
                                         node_ref=account_toggle
                                         aria-haspopup="true"
                                         aria-expanded="false"
+                                        // Upstream's toggle says "Account" and
+                                        // identifies the reader through the
+                                        // "View profile" item inside it. This
+                                        // port has no profile page, so the name
+                                        // rides on the toggle's title and
+                                        // accessible name instead of
+                                        // disappearing from the navbar.
+                                        title=name.clone()
+                                        aria-label=format!("Account, signed in as {name}")
                                     >"Account"</a>
                                     <ul class="dropdown-menu text-end text-lg-start">
                                         <li>

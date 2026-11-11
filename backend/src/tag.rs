@@ -224,7 +224,9 @@ pub async fn get_posts(
     let post_filter = visibility.predicates().join(" ");
 
     let sort = params.get("sort").map(String::as_str).unwrap_or("hot");
-    let order_clause = crate::post::order_clause_for(sort);
+    let ordering = crate::post::order_clause_for(sort);
+    let order_clause = ordering.order;
+    let sort_filter = ordering.filter;
 
     // A tag page is the listing with one more filter, not a second listing. The
     // tag arrives as an EXISTS rather than a join so that the projection building
@@ -240,18 +242,19 @@ pub async fn get_posts(
     // rows the page never shows — which it did: the page skipped deleted posts by
     // joining `post`, the count did not, so `total` was larger than the listing.
     let total: i64 = sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE {} {}",
-        tag_filter, post_filter
+        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE {} {} {}",
+        tag_filter, post_filter, sort_filter
     ))
     .bind(tag_id)
     .fetch_one(&pool)
     .await?;
 
     let query_str = format!(
-        "{} WHERE p.deleted = FALSE {} {} ORDER BY {} LIMIT $2 OFFSET $3",
+        "{} WHERE p.deleted = FALSE {} {} {} ORDER BY {} LIMIT $2 OFFSET $3",
         crate::post::POST_PROJECTION,
         tag_filter,
         post_filter,
+        sort_filter,
         order_clause
     );
 

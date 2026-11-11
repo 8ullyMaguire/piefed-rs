@@ -124,22 +124,68 @@ pub(crate) const POST_PROJECTION: &str = r#"
         LEFT JOIN "user" u ON u.id = p.user_id
 "#;
 
-/// The listing orders, in one place for the same reason: a tag page that sorted
+/// A listing order: the `ORDER BY` body plus the `WHERE` fragment that narrows
+/// the set — "top of the last hour" is not just a different order, it is a
+/// different set, and "active" means "has replies".
+pub(crate) struct Ordering {
+    pub order: &'static str,
+    /// A fragment that starts with `AND`, or `""`. It goes into the page query
+    /// *and* the count query, so `total` never advertises rows the page's sort
+    /// deliberately withholds.
+    pub filter: &'static str,
+}
+
+/// Every listing order, in one place for the same reason: a tag page that sorted
 /// by a different definition of "hot" than the feed would be a second answer,
 /// silently.
-pub(crate) fn order_clause_for(sort: &str) -> &'static str {
+///
+/// The vocabulary and each arm's rule are `app/utils.py:3678-3707`
+/// (`post_ids_query`): `hot`/`''` by `p.ranking`, `scaled` by
+/// `p.ranking_scaled` restricted to rows where it is set and the author is not a
+/// bot, `top*` by `p.score` restricted to a posted_at window (1h/6h/12h/24h/7d/
+/// 28d/365d, `top_all` unrestricted), `new`/`old` by `posted_at`, and `active`
+/// by `p.last_active` restricted to posts that have replies.
+pub(crate) fn order_clause_for(sort: &str) -> Ordering {
+    let plain = |order: &'static str| Ordering {
+        order,
+        filter: "",
+    };
+    let windowed = |window: &'static str| Ordering {
+        order: "p.score DESC, p.posted_at DESC",
+        filter: window,
+    };
     match sort {
-        "new" => "p.posted_at DESC",
-        "top" => "p.score DESC, p.posted_at DESC",
-        "old" => "p.posted_at ASC",
-        // Upstream sorts "hot" by `Post.ranking` (`app/models.py:1822`:
-        // `desc('instance_sticky'), desc('ranking'), desc('posted_at')`) and
-        // "scaled" by `ranking_scaled` (`:1827`). This read `ranking_scaled` until
-        // it was measured: nothing in this port ever wrote that column, so every
-        // post tied at its `DEFAULT 0.0` and "hot" silently fell through to
-        // `posted_at DESC` — i.e. "hot" was "new", and the tie-break was doing all
-        // the work. `ranking` is the column this port maintains.
-        "hot" | _ => "p.ranking DESC, p.posted_at DESC",
+        "new" => plain("p.posted_at DESC"),
+        "old" => plain("p.posted_at ASC"),
+        // `utils.py:3681`
+        "scaled" => Ordering {
+            order: "p.ranking_scaled DESC, p.ranking DESC, p.posted_at DESC",
+            filter: "AND p.ranking_scaled IS NOT NULL AND p.from_bot = FALSE",
+        },
+        // `utils.py:3700-3702`
+        "active" => Ordering {
+            order: "p.last_active DESC",
+            filter: "AND p.reply_count > 0",
+        },
+        // `utils.py:3687-3698`
+        "top_1h" => windowed("AND p.posted_at > now() - interval '1 hour'"),
+        "top_6h" => windowed("AND p.posted_at > now() - interval '6 hours'"),
+        "top_12h" => windowed("AND p.posted_at > now() - interval '12 hours'"),
+        "top" => windowed("AND p.posted_at > now() - interval '24 hours'"),
+        "top_1w" => windowed("AND p.posted_at > now() - interval '7 days'"),
+        "top_1m" => windowed("AND p.posted_at > now() - interval '28 days'"),
+        "top_1y" => windowed("AND p.posted_at > now() - interval '365 days'"),
+        "top_all" => Ordering {
+            order: "p.score DESC, p.posted_at DESC",
+            filter: "",
+        },
+        // `utils.py:3679` — and the fallback, which used to be `posted_at DESC`
+        // for anything unrecognised. An unknown sort now means "hot", the same
+        // thing upstream's `sort == '' or sort == 'hot'` arm does.
+        "hot" | "" | _ => Ordering {
+            order: "p.ranking DESC, p.posted_at DESC",
+            filter: "",
+        },
     }
 }
 
@@ -182,20 +228,73 @@ pub fn post_ranking(hot_score: i32, posted_at: DateTime<Utc>) -> f64 {
 /// `app/models.py:2153`) and the vote recalc. Writing it from the row rather than
 /// from parameters is what keeps the two callers from disagreeing.
 pub async fn refresh_post_ranking(pool: &PgPool, post_id: i64) -> AppResult<()> {
-    let row: Option<(i32, i32, DateTime<Utc>)> =
-        sqlx::query_as("SELECT score, reply_count, posted_at FROM post WHERE id = $1")
-            .bind(post_id)
-            .fetch_optional(pool)
-            .await?;
-    if let Some((score, reply_count, posted_at)) = row {
+    let row: Option<(i32, i32, DateTime<Utc>, Option<i32>)> = sqlx::query_as(
+        "SELECT p.score, p.reply_count, p.posted_at, c.subscriptions_count \
+         FROM post p LEFT JOIN community c ON c.id = p.community_id WHERE p.id = $1",
+    )
+    .bind(post_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((score, reply_count, posted_at, subscriptions_count)) = row {
         let ranking = post_ranking(score + reply_count, posted_at);
-        sqlx::query("UPDATE post SET ranking = $2 WHERE id = $1")
+        // `post.ranking_scaled = int(post.ranking + post.community.scale_by())`
+        // — `app/shared/post.py:220`, `app/models.py:2163` and `:2789` all write
+        // it on the same three occasions `ranking` is written.
+        let largest = large_community_subscribers(pool).await?;
+        let scaled = (ranking + f64::from(scale_by(i64::from(subscriptions_count.unwrap_or(0)), largest)))
+            as i32;
+        sqlx::query("UPDATE post SET ranking = $2, ranking_scaled = $3 WHERE id = $1")
             .bind(post_id)
             .bind(ranking)
+            .bind(scaled)
             .execute(pool)
             .await?;
     }
     Ok(())
+}
+
+/// `Community.scale_by()` — `app/models.py:897-913`. A small community cannot
+/// bury a good post, so it earns a bonus of up to four ranking units (one unit
+/// is 45000/1.92 ≈ 6.5 hours of age, since `post_ranking` divides seconds by
+/// 45000).
+pub(crate) fn scale_by(subscriptions_count: i64, largest: Option<f64>) -> i32 {
+    if subscriptions_count <= 1 {
+        return 3;
+    }
+    match largest {
+        None | Some(0.0) => 0,
+        Some(largest) => {
+            let influence = subscriptions_count as f64 / largest;
+            if influence < 0.05 {
+                4
+            } else if influence < 0.25 {
+                3
+            } else if influence < 0.60 {
+                2
+            } else if influence < 1.0 {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// `_large_community_subscribers()` — `app/models.py:4429-4442`: the mean
+/// subscriber count of the communities in the top 15% by subscribers. Upstream
+/// caches it for an hour; the value moves by a whole community at a time and
+/// every caller tolerates a stale one, so this reads it live.
+pub(crate) async fn large_community_subscribers(pool: &PgPool) -> AppResult<Option<f64>> {
+    let value: Option<f64> = sqlx::query_scalar(
+        "SELECT AVG(subscriptions_count)::float8 FROM ( \
+             SELECT subscriptions_count, \
+                    PERCENT_RANK() OVER (ORDER BY subscriptions_count DESC) AS percentile \
+             FROM community WHERE banned = FALSE AND subscriptions_count > 0 \
+         ) ranked WHERE percentile <= 0.15",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(value)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1428,20 +1527,25 @@ pub async fn list_posts(
 
     let sort = params.sort.as_deref().unwrap_or("hot");
 
-    let order_clause = order_clause_for(sort);
+    let ordering = order_clause_for(sort);
+    let order_clause = ordering.order;
+    // A sort may narrow the set as well as order it (`utils.py:3681-3702`), so
+    // the fragment has to reach the count query too.
+    let sort_filter = ordering.filter;
 
     // Count query. The viewer's filters apply here as well as to the page —
     // otherwise `total` advertises posts the page deliberately withholds.
     let visibility_sql = visibility.predicates().join(" ");
 
     let count_sql = format!(
-        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE {} {}",
+        "SELECT COUNT(*) FROM post p WHERE p.deleted = FALSE {} {} {}",
         if params.community_id.is_some() {
             "AND p.community_id = $1"
         } else {
             ""
         },
-        visibility_sql
+        visibility_sql,
+        sort_filter
     );
 
     let total: i64 = if let Some(cid) = params.community_id {
@@ -1462,8 +1566,9 @@ pub async fn list_posts(
     };
 
     let query_str = format!(
-        "{} WHERE p.deleted = FALSE {} {} ORDER BY {} LIMIT {} OFFSET {}",
-        POST_PROJECTION, community_filter, visibility_sql, order_clause, per_page, offset
+        "{} WHERE p.deleted = FALSE {} {} {} ORDER BY {} LIMIT {} OFFSET {}",
+        POST_PROJECTION, community_filter, visibility_sql, sort_filter, order_clause, per_page,
+        offset
     );
 
     let posts = if let Some(cid) = params.community_id {
@@ -2098,4 +2203,88 @@ pub async fn cross_posts(
     }
 
     Ok(Json(results))
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::order_clause_for;
+
+    /// The vocabulary is `app/utils.py:3678-3707` in full. A missing arm would
+    /// fall into the `hot` catch-all and silently serve the feed order under
+    /// another name — which is exactly what `active`, `scaled` and the eight
+    /// `top*` values did before this row.
+    const VOCABULARY: [&str; 13] = [
+        "hot", "scaled", "top_1h", "top_6h", "top_12h", "top", "top_1w", "top_1m", "top_1y",
+        "top_all", "new", "old", "active",
+    ];
+
+    #[test]
+    fn every_sort_has_its_own_arm() {
+        for sort in VOCABULARY {
+            let o = order_clause_for(sort);
+            assert!(
+                !o.order.is_empty(),
+                "{sort} produced an empty ORDER BY"
+            );
+        }
+        // The catch-all must be `hot`'s order and not `new`'s: before the row,
+        // `hot` fell through to `posted_at DESC` and "hot" was "new".
+        assert_eq!(order_clause_for("hot").order, order_clause_for("").order);
+        assert_eq!(order_clause_for("nonsense").order, order_clause_for("hot").order);
+        assert_ne!(order_clause_for("hot").order, order_clause_for("new").order);
+    }
+
+    #[test]
+    fn the_orders_disagree_with_each_other() {
+        // Two sorts that order by the same clause are one sort with two names.
+        let mut seen: Vec<&str> = vec![];
+        for sort in VOCABULARY {
+            let o = order_clause_for(sort);
+            let key = format!("{}|{}", o.order, o.filter);
+            assert!(!seen.contains(&key.as_str()), "{sort} duplicates {key}");
+            seen.push(&*Box::leak(key.into_boxed_str()));
+        }
+    }
+
+    #[test]
+    fn a_windowed_sort_narrows_its_set() {
+        for sort in ["top_1h", "top_6h", "top_12h", "top", "top_1w", "top_1m", "top_1y"] {
+            let o = order_clause_for(sort);
+            assert!(
+                o.filter.contains("p.posted_at >"),
+                "{sort} must restrict the window, got {:?}",
+                o.filter
+            );
+        }
+        assert_eq!(order_clause_for("top_all").filter, "");
+        assert!(order_clause_for("active").filter.contains("p.reply_count > 0"));
+        assert!(order_clause_for("scaled").filter.contains("p.ranking_scaled IS NOT NULL"));
+    }
+}
+
+#[cfg(test)]
+mod scale_by_tests {
+    use super::scale_by;
+
+    /// `app/models.py:897-913`, boundary by boundary.
+    #[test]
+    fn the_buckets_are_upstreams() {
+        // A community with one subscriber or none is always worth three.
+        assert_eq!(scale_by(0, Some(100.0)), 3);
+        assert_eq!(scale_by(1, Some(100.0)), 3);
+        // No large community to compare against: no bonus.
+        assert_eq!(scale_by(50, None), 0);
+        assert_eq!(scale_by(50, Some(0.0)), 0);
+        // influence < 0.05 -> 4
+        assert_eq!(scale_by(4, Some(100.0)), 4);
+        // < 0.25 -> 3
+        assert_eq!(scale_by(20, Some(100.0)), 3);
+        // < 0.60 -> 2
+        assert_eq!(scale_by(50, Some(100.0)), 2);
+        // < 1.0 -> 1
+        assert_eq!(scale_by(99, Some(100.0)), 1);
+        // the largest community earns nothing
+        assert_eq!(scale_by(100, Some(100.0)), 0);
+        assert_eq!(scale_by(200, Some(100.0)), 0);
+    }
 }
