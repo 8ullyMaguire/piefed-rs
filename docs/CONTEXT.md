@@ -16,6 +16,28 @@ cargo test -p ferrisfeed-backend --lib
 cargo build --workspace
 ```
 
+## Measuring parity (start here, not from the source)
+
+Four instruments answer "does it match pyfedi", and every parity claim cites one.
+`docs/parity.md` explains each; this is the short version.
+
+```bash
+deploy/parity-check.sh                 # all four, one exit code (needs Chrome)
+deploy/parity-check.sh --no-browser    # manifest + budget, no browser
+deploy/shell_parity.py                 # base.html class for class, per state
+deploy/dom-parity.sh /about            # one route; 0 match · 1 missing · 2 not mounted · 3 not comparable
+```
+
+Today's numbers: **630 routes** in the spec (415 GET, 364 page-shaped), **10/364
+answered (2.7%)**, shell **0 missing** for the anonymous state, **2/8** routes'
+DOM matching. Handoff with the reasoning and the traps:
+`docs/SESSION_HANDOFF_2026-11-11.md`.
+
+Two rules that keep this honest: never compare base.html's flat class list to a
+page (every class sits in a Jinja branch — the tool evaluates per state), and never
+hash the reference DOM (nonces and per-post ids make it differ every load — the
+snapshot hashes the vocabulary).
+
 ## Project Identity
 
 **piefed-rs** is a Rust port of [PieFed](https://codeberg.org/rimu/pyfedi) — a federated social media platform (like Lemmy/Mbin). Uses Axum 0.8 backend + Leptos 0.8 CSR frontend (skeleton). The port aims for **one-to-one parity with pyfedi's tagged releases (v1.0.0→v1.7.8)** — see docs/PARITY_MATRIX.md for the gap matrix.

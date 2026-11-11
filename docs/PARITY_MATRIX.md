@@ -6,6 +6,14 @@
 >
 > **Generated**: 2026-08-14 · **Survey only** — no source modified.
 >
+> **Superseded on route counts (2026-11-11).** The "~576 route decorators / ~486 unique"
+> figure below came from a grep that only matches the blueprint named `bp` and counts
+> commented-out decorators. Measured with `ast` (`deploy/route_manifest.py`, see
+> `docs/route-manifest.csv`): **630 decorators, 415 answer GET, 364 page-shaped**. The
+> port's own coverage is `docs/parity-budget.md` (10/364 today), and the method — plus
+> the two traps in comparing against a live reference — is `docs/parity.md`. Everything
+> else in this survey (what upstream has, per feature area) still stands.
+>
 > **Sources**:
 > - Upstream: `/path/to/pyfedi` @ `v1.7.8` (74 v1.x tags; junk tags `v1.7.10`/`v1.7.91` ignored)
 > - Port: `/path/to/piefed-rs` (Axum backend `backend/src/*.rs`, 32 files; Leptos CSR skeleton `frontend/`; 81-table schema `migrations/000_clean_schema.sql`)
