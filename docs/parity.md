@@ -148,7 +148,12 @@ list in a file with reasons instead of in the code.
 | `/login` | **ok** — every reference token present, 3 allowed |
 | `/tags` | 4 missing: `pt-4`, `table`, `table-responsive-sm`, `table-striped` — the *data* is missing, not the markup |
 | `/statistics` | 3 missing: `table`, `table-responsive`, `fe-external` — same |
-| `/` | 52 missing (ref 173c/393i, port 126c/32i) — the post teaser, i.e. S2 |
+| `/` | 32–52 missing depending on the run (ref 156c/111i, then 173c/393i) — the post teaser, i.e. S2 |
+
+`/`'s number moves because the reference serves a different feed each load: a
+page with 12 posts has more of the teaser's vocabulary than one with 3. The count
+is a lower bound, not a constant, and it is the same reason the snapshot records
+a vocabulary rather than a hash.
 
 The two red pages are red for a measured reason, checked against the database
 rather than guessed at:
