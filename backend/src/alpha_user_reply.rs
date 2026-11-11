@@ -1098,7 +1098,7 @@ async fn user_register(
     let hash = hash_password(&password)?;
     // Stamp the instance, for the reason `auth::register` does: a local user
     // with no instance_id is a user whose posts carry no origin.
-    let local_instance = crate::post::stamp_local_instance(&pool).await?;
+    let local_instance = crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
     let row = sqlx::query(
         r#"
         INSERT INTO "user" (user_name, password_hash, email, instance_id, created, banned)
@@ -1282,7 +1282,7 @@ async fn create_comment(
     };
     // Provenance, as in `comment::create_comment` and `post::insert_post`. The
     // alpha reply list filters on this column; without it the filter is inert.
-    let (from_bot, _from_reposter) = crate::post::author_provenance(&pool, auth.user_id).await?;
+    let (from_bot, _from_reposter) = crate::post::author_provenance(&mut *pool.acquire().await?, auth.user_id).await?;
 
     let row = sqlx::query(
         r#"

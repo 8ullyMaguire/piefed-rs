@@ -119,7 +119,7 @@ pub async fn register(
     // it for the author of a post), and the port's own post/reply stamps copy
     // the author's instance -- so a local user with no instance_id is a user
     // whose posts claim to come from nowhere.
-    let local_instance = crate::post::stamp_local_instance(&pool).await?;
+    let local_instance = crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
 
     let user = sqlx::query_as::<_, UserRow>(
         r#"

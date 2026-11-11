@@ -350,7 +350,7 @@ async fn create_post_from_entry(
     let body = shorten_string(&html_to_text(&raw_body), BODY_LIMIT);
 
     let post_id = crate::post::insert_post(
-        pool,
+        &mut *pool.acquire().await?,
         feed_bot_id,
         // community_id comes from the feed row; DueFeed does not carry it
         // because the join supplies the name only, so read it here.
@@ -470,7 +470,7 @@ pub async fn ensure_feed_bot(pool: &PgPool) -> AppResult<i64> {
     // The feed bot is a local user: it lives on this instance and posts here.
     // Its instance_id says so, for the same reason every other local row
     // carries one.
-    let local_instance = crate::post::stamp_local_instance(pool).await?;
+    let local_instance = crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
     let id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO "user"

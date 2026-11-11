@@ -112,6 +112,15 @@ pub const SOFTWARE: &str = "piefed-rs";
 /// only a database with pre-existing residue shows: the row is found, the test
 /// asserting its software fails, and the fix looks applied.
 pub async fn ensure_local_instance(pool: &PgPool, domain: &str) -> AppResult<i64> {
+    ensure_local_instance_in(&mut *pool.acquire().await?, domain).await
+}
+
+/// The same upsert on a caller's connection, so a post insert can create the
+/// local instance row inside its own transaction rather than in a second one.
+pub async fn ensure_local_instance_in(
+    conn: &mut sqlx::PgConnection,
+    domain: &str,
+) -> AppResult<i64> {
     let id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO instance (domain, software) VALUES ($1, $2)
@@ -121,7 +130,7 @@ pub async fn ensure_local_instance(pool: &PgPool, domain: &str) -> AppResult<i64
     )
     .bind(domain)
     .bind(SOFTWARE)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     Ok(id)
 }

@@ -608,7 +608,7 @@ pub async fn create_comment(
     // reply carries `from_bot` and no reposter flag (upstream's `PostReply`),
     // and the viewer filter in `list_comments` reads that column — so a reply
     // written without this is a reply no viewer can ever hide.
-    let (from_bot, _from_reposter) = crate::post::author_provenance(&pool, auth.user_id).await?;
+    let (from_bot, _from_reposter) = crate::post::author_provenance(&mut *pool.acquire().await?, auth.user_id).await?;
 
     // Insert the comment
     // Stamp the author's instance on the reply, for the same reason
@@ -617,7 +617,7 @@ pub async fn create_comment(
     // "unknown" — which the filter cannot distinguish from "remote and
     // blocked". Upstream stamps it too (app/models.py:2933's neighbourhood:
     // the PostReply row carries the author's instance).
-    let local_instance = crate::post::stamp_local_instance(&pool).await?;
+    let local_instance = crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
 
     let row = sqlx::query_as::<_, CommentRow>(
         r#"

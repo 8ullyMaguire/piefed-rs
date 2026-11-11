@@ -1316,7 +1316,7 @@ async fn admin_registration_approve(
         // promote the pending registration to a real user account.
         // The instance_id is stamped because the approved account is a local
         // user, for the reason every other local user carries one.
-        let local_instance = crate::post::stamp_local_instance(&pool).await?;
+        let local_instance = crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
         sqlx::query(
             r#"
             INSERT INTO "user" (user_name, email, instance_id, created, banned, deleted)

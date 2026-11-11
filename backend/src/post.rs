@@ -4,7 +4,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::auth_middleware::{AuthUser, OptionalAuthUser};
 use crate::error::{AppError, AppResult};
@@ -280,27 +280,27 @@ pub fn post_ranking(hot_score: i32, posted_at: DateTime<Utc>) -> f64 {
 /// `post.ranking = post.post_ranking(post.score, post.posted_at)` as it inserts —
 /// `app/models.py:2153`) and the vote recalc. Writing it from the row rather than
 /// from parameters is what keeps the two callers from disagreeing.
-pub async fn refresh_post_ranking(pool: &PgPool, post_id: i64) -> AppResult<()> {
+pub async fn refresh_post_ranking(conn: &mut PgConnection, post_id: i64) -> AppResult<()> {
     let row: Option<(i32, i32, DateTime<Utc>, Option<i32>)> = sqlx::query_as(
         "SELECT p.score, p.reply_count, p.posted_at, c.subscriptions_count \
          FROM post p LEFT JOIN community c ON c.id = p.community_id WHERE p.id = $1",
     )
     .bind(post_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     if let Some((score, reply_count, posted_at, subscriptions_count)) = row {
         let ranking = post_ranking(score + reply_count, posted_at);
         // `post.ranking_scaled = int(post.ranking + post.community.scale_by())`
         // — `app/shared/post.py:220`, `app/models.py:2163` and `:2789` all write
         // it on the same three occasions `ranking` is written.
-        let largest = large_community_subscribers(pool).await?;
+        let largest = large_community_subscribers(&mut *conn).await?;
         let scaled = (ranking + f64::from(scale_by(i64::from(subscriptions_count.unwrap_or(0)), largest)))
             as i32;
         sqlx::query("UPDATE post SET ranking = $2, ranking_scaled = $3 WHERE id = $1")
             .bind(post_id)
             .bind(ranking)
             .bind(scaled)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
     }
     Ok(())
@@ -337,7 +337,7 @@ pub(crate) fn scale_by(subscriptions_count: i64, largest: Option<f64>) -> i32 {
 /// subscriber count of the communities in the top 15% by subscribers. Upstream
 /// caches it for an hour; the value moves by a whole community at a time and
 /// every caller tolerates a stale one, so this reads it live.
-pub(crate) async fn large_community_subscribers(pool: &PgPool) -> AppResult<Option<f64>> {
+pub(crate) async fn large_community_subscribers(conn: &mut PgConnection) -> AppResult<Option<f64>> {
     let value: Option<f64> = sqlx::query_scalar(
         "SELECT AVG(subscriptions_count)::float8 FROM ( \
              SELECT subscriptions_count, \
@@ -345,7 +345,7 @@ pub(crate) async fn large_community_subscribers(pool: &PgPool) -> AppResult<Opti
              FROM community WHERE banned = FALSE AND subscriptions_count > 0 \
          ) ranked WHERE percentile <= 0.15",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(value)
 }
@@ -1310,7 +1310,7 @@ pub async fn local_instance_id(pool: &PgPool) -> Result<Option<i64>, sqlx::Error
 /// `ensure_local_instance` is what guarantees the row exists; if the instance
 /// row is missing, the stamp is skipped and the row stays NULL rather than
 /// pointing at an id that does not exist.
-pub async fn stamp_local_instance(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
+pub async fn stamp_local_instance(conn: &mut PgConnection) -> Result<Option<i64>, sqlx::Error> {
     let domain = crate::activitypub::base_url()
         .trim_start_matches("https://")
         .trim_start_matches("http://")
@@ -1341,7 +1341,7 @@ pub async fn stamp_local_instance(pool: &PgPool) -> Result<Option<i64>, sqlx::Er
     // question, and the two would drift — as they did once already, when a
     // copy of this function named the software 'ferrisfeed' and the local row
     // had to say 'piefed-rs'.
-    let id = crate::instance::ensure_local_instance(pool, &domain)
+    let id = crate::instance::ensure_local_instance_in(conn, &domain)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
     Ok(Some(id))
@@ -1365,7 +1365,7 @@ pub async fn stamp_local_instance(pool: &PgPool) -> Result<Option<i64>, sqlx::Er
 ///
 /// This runs once at startup and is idempotent, so it is safe to re-run.
 pub async fn backfill_local_instances(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let Some(local_id) = stamp_local_instance(pool).await? else {
+    let Some(local_id) = stamp_local_instance(&mut *pool.acquire().await?).await? else {
         return Ok(());
     };
 
@@ -1439,7 +1439,10 @@ pub async fn admin_ids(pool: &PgPool) -> Result<Vec<i64>, sqlx::Error> {
 ///      from_reposter=user.reposter or user.reposter_override`
 /// The `*_override` flags exist so a moderator can mark an account that does not
 /// self-identify as one.
-pub(crate) async fn author_provenance(pool: &PgPool, user_id: i64) -> AppResult<(bool, bool)> {
+pub(crate) async fn author_provenance(
+    conn: &mut PgConnection,
+    user_id: i64,
+) -> AppResult<(bool, bool)> {
     let row: Option<(bool, bool)> = sqlx::query_as(
         r#"
         SELECT COALESCE(bot, FALSE) OR COALESCE(bot_override, FALSE),
@@ -1448,7 +1451,7 @@ pub(crate) async fn author_provenance(pool: &PgPool, user_id: i64) -> AppResult<
         "#,
     )
     .bind(user_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
     Ok(row.unwrap_or((false, false)))
@@ -1475,21 +1478,21 @@ fn normalise_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 /// Attach hashtags to a post, creating any tag that does not exist yet.
-async fn attach_tags(pool: &PgPool, post_id: i64, tags: &[String]) -> AppResult<()> {
+async fn attach_tags(conn: &mut PgConnection, post_id: i64, tags: &[String]) -> AppResult<()> {
     for name in tags {
         let tag_id = sqlx::query_scalar::<_, i64>(
             "INSERT INTO tag (name) VALUES ($1) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
         )
         .bind(name)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await?;
         sqlx::query(
             "INSERT INTO post_tag (post_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
         .bind(post_id)
         .bind(tag_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     }
     Ok(())
@@ -1695,8 +1698,18 @@ pub async fn create_post(
     // creation rather than at read time on purpose: the flag describes the post
     // as it was posted, so un-flagging an account does not retroactively change
     // posts that were already marked.
+    // One transaction over the writes that make a post: the row, its ranking,
+    // and its tags. The insert used to commit on its own and the ranking was a
+    // second statement, so a failure between them (a ranking expression that
+    // raises, a full disk) left a committed post that no listing could sort —
+    // posts 20 and 21 in this database are exactly that, from row 14.
+    //
+    // `insert_post` takes the connection rather than the pool so the same
+    // definition serves this transaction and RSS ingestion; there is one
+    // "create a post", not two that drift.
+    let mut tx = pool.begin().await?;
     let post_id = insert_post(
-        &pool,
+        &mut tx,
         auth.user_id,
         req.community_id,
         &req.title,
@@ -1724,8 +1737,10 @@ pub async fn create_post(
         }
     }
     if !tags.is_empty() {
-        attach_tags(&pool, post_id, &tags).await?;
+        attach_tags(&mut tx, post_id, &tags).await?;
     }
+
+    tx.commit().await?;
 
     let full_post = fetch_post(&pool, post_id).await?;
 
@@ -1742,7 +1757,7 @@ pub async fn create_post(
 /// exactly that reason (see `markdown.rs`).
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_post(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     author_id: i64,
     community_id: i64,
     title: &str,
@@ -1753,7 +1768,7 @@ pub async fn insert_post(
     language_id: Option<i64>,
     flair_id: Option<i64>,
 ) -> AppResult<i64> {
-    let (from_bot, from_reposter) = author_provenance(pool, author_id).await?;
+    let (from_bot, from_reposter) = author_provenance(&mut *conn, author_id).await?;
     let slug = slugify(title);
 
     // Stamp the author's instance before writing, so every local post carries a
@@ -1761,7 +1776,7 @@ pub async fn insert_post(
     // filters treat NULL as "remote, unblocked" only because the post filter
     // keeps NULL posts visible (see comment at HideFilter::predicates). Without
     // this stamp, every local post is NULL and the post listing hides them all.
-    let local_instance = crate::post::stamp_local_instance(pool).await?;
+    let local_instance = crate::post::stamp_local_instance(&mut *conn).await?;
 
     let post_id = sqlx::query_scalar::<_, i64>(
         r#"
@@ -1796,7 +1811,7 @@ pub async fn insert_post(
     .bind(from_bot)
     .bind(from_reposter)
     .bind(flair_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
 
     // Upstream ranks the post as it inserts (`app/models.py:2153`). Doing it here
@@ -1804,7 +1819,7 @@ pub async fn insert_post(
     // (`post_ranking`), and it matters for the listing: a post left at the
     // column's `DEFAULT 0.0` sorts below every voted post in "hot" no matter how
     // new it is.
-    refresh_post_ranking(pool, post_id).await?;
+    refresh_post_ranking(&mut *conn, post_id).await?;
 
     Ok(post_id)
 }

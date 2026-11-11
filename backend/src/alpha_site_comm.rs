@@ -1286,7 +1286,7 @@ async fn create_community(
     // blocked any instance simply cannot see. The port left it NULL, which
     // made every local community invisible to exactly the readers who had
     // used the instance-block feature.
-    let local_instance = crate::post::stamp_local_instance(&pool).await?;
+    let local_instance = crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
     let id: i64 = sqlx::query_scalar(
         r#"
         INSERT INTO community (name, title, description, user_id, instance_id, nsfw, nsfl, topic_id, searchable)

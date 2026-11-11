@@ -169,7 +169,7 @@ pub(crate) async fn update_post_vote_counts(pool: &PgPool, post_id: i64) -> AppR
     .execute(pool)
     .await?;
 
-    crate::post::refresh_post_ranking(pool, post_id).await?;
+    crate::post::refresh_post_ranking(&mut *pool.acquire().await?, post_id).await?;
 
     Ok(())
 }
