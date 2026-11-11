@@ -5,10 +5,22 @@
 //! renders an empty list for all three is how "the instance has no communities
 //! yet" becomes indistinguishable from "the API is down" — the confusion this
 //! frontend exists to remove.
+//!
+//! ## Why these class names
+//!
+//! This is a port of pyfedi, so the layout, navbar, post teaser and side pane
+//! are written in **pyfedi's own DOM vocabulary** and styled by **pyfedi's own
+//! stylesheet** (`app/static/styles.css`, vendored at `frontend/public/static/`)
+//! plus Bootstrap 5.3.5. `post_teaser`, `post_utilities_bar`, `voting_buttons_new`,
+//! `main_pane`, `side_pane`, `card` are pyfedi's, not invented here, so a change
+//! upstream can be diffed against this file instead of guessed at.
+//!
+//! Pages not yet ported (the post page, the comment thread, every form) still
+//! use Tailwind utilities, which is why `deploy-piefed.sh` still runs the
+//! Tailwind CLI. M2/M3 of `docs/spec/2026-11-11-ui-parity.md` retire them.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::components::A;
 use leptos_router::hooks::use_location;
 
 use crate::api::{self, ApiError, Comment, Community, Post};
@@ -16,64 +28,147 @@ use crate::state::{self, Load};
 
 // ─────────────────────────── layout ───────────────────────────
 
+/// The site navbar — `app/templates/base.html:159-320`.
+///
+/// Differences from upstream, all deliberate for now:
+/// * no `htmx` dropdowns (Communities/Explore menus are loaded from a partial);
+///   the links navigate instead, which is what a CSR app has to do anyway;
+/// * no notification bell / settings icons, because the endpoints behind them
+///   are not ported (roadmap M4);
+/// * the collapse is a signal rather than `bootstrap.bundle.js`. Bootstrap's
+///   JS owns one attribute (`class="show"`) and does it by mutating a node
+///   Leptos also renders, which is the classic way a hydrated app fights its
+///   own DOM.
 #[component]
 pub fn Nav(site_name: Memo<String>) -> impl IntoView {
     let auth = state::auth();
     let location = use_location();
+    let open = RwSignal::new(false);
 
-    let link_class = move |path: &'static str| {
+    let active = move |path: &'static str| {
         let here = location.pathname.get();
-        let active = if path == "/" {
+        if path == "/" {
             here == "/"
         } else {
             here.starts_with(path)
-        };
-        if active {
-            "px-2 py-1 rounded text-sm font-medium bg-slate-800 text-white"
+        }
+    };
+    let item_class = move |path: &'static str| {
+        if active(path) {
+            "nav-item active"
         } else {
-            "px-2 py-1 rounded text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800"
+            "nav-item"
         }
     };
 
     view! {
-        <header class="sticky top-0 z-10 border-b border-slate-800 bg-slate-900/80 backdrop-blur">
-            <nav class="mx-auto flex max-w-5xl flex-wrap items-center gap-1 px-4 py-2">
-                <A href="/" attr:class="mr-2 font-bold text-lg text-emerald-400 hover:text-emerald-300">
+        <div class="navbar navbar-expand-lg sticky-lg-top">
+            <div class="container-lg pl-lg-0" role="banner">
+                <a class="navbar-brand" href="/" aria-label="To home page">
+                    <img
+                        src="/static/images/piefed_logo_full_t_300x300.svg"
+                        alt="Logo"
+                        width="50"
+                        height="50"
+                    />
                     {move || site_name.get()}
-                </A>
-                <A href="/" attr:class=move || link_class("/")>"Feed"</A>
-                <A href="/communities" attr:class=move || link_class("/communities")>"Communities"</A>
-                <A href="/tags" attr:class=move || link_class("/tags")>"Tags"</A>
-                <A href="/about" attr:class=move || link_class("/about")>"About"</A>
+                </a>
+                <button
+                    id="navbar-toggler"
+                    class="navbar-toggler"
+                    type="button"
+                    aria-controls="navbarSupportedContent"
+                    aria-expanded=move || if open.get() { "true" } else { "false" }
+                    aria-label="Toggle navigation"
+                    on:click=move |_| open.update(|o| *o = !*o)
+                >
+                    <span class="navbar-toggler-icon"></span>
+                </button>
 
-                <div class="ml-auto flex items-center gap-2">
-                    {move || match auth.username.get() {
-                        Some(name) => view! {
-                            <A href="/submit" attr:class="rounded border border-slate-700 px-2 py-1 text-sm text-slate-300 hover:bg-slate-800">
-                                "New post"
-                            </A>
-                            <span class="text-sm text-slate-400">{format!("u/{name}")}</span>
-                            <button
-                                class="rounded border border-slate-700 px-2 py-1 text-sm text-slate-300 hover:bg-slate-800"
-                                on:click=move |_| {
-                                    auth.end_session();
-                                    spawn_local(async move { let _ = api::logout().await; });
-                                }
-                            >"Log out"</button>
-                        }.into_any(),
-                        // Until the stored token has been checked, show nothing
-                        // rather than flashing "Log in" at a signed-in user.
-                        None if !auth.checked.get() => view! {
-                            <span class="text-sm text-slate-600">"…"</span>
-                        }.into_any(),
-                        None => view! {
-                            <A href="/login" attr:class="rounded px-2 py-1 text-sm text-slate-300 hover:bg-slate-800">"Log in"</A>
-                            <A href="/register" attr:class="rounded bg-emerald-600 px-2 py-1 text-sm font-medium text-white hover:bg-emerald-500">"Register"</A>
-                        }.into_any(),
-                    }}
+                <div
+                    class=move || if open.get() {
+                        "collapse navbar-collapse show"
+                    } else {
+                        "collapse navbar-collapse"
+                    }
+                    id="navbarSupportedContent"
+                    role="navigation"
+                >
+                    <ul class="nav navbar-nav text-end text-lg-start">
+                        <li class=item_class("/communities")>
+                            <a class="nav-link" href="/communities">"Communities"</a>
+                        </li>
+                        <li class=item_class("/tags")>
+                            <a class="nav-link" href="/tags">"Tags"</a>
+                        </li>
+                        <li class=item_class("/about")>
+                            <a class="nav-link" href="/about">"About"</a>
+                        </li>
+                        {move || match auth.username.get() {
+                            Some(name) => view! {
+                                <li class="nav-item content-center create_menu_parent">
+                                    <a class="nav-link" href="/submit" title="Create post">
+                                        <span class="fe fe-plus"></span>
+                                    </a>
+                                </li>
+                                <li class="nav-item dropdown account_menu_parent">
+                                    <a class="nav-link dropdown-toggle" href="#" role="button">
+                                        {name}
+                                    </a>
+                                </li>
+                                <li class="nav-item content-center" aria-label="Settings">
+                                    <a
+                                        class="nav-link"
+                                        href="#"
+                                        title="Log out"
+                                        on:click=move |ev| {
+                                            ev.prevent_default();
+                                            auth.end_session();
+                                            spawn_local(async move { let _ = api::logout().await; });
+                                        }
+                                    >
+                                        <span class="fe fe-logout"></span>
+                                    </a>
+                                </li>
+                            }.into_any(),
+                            // Until the stored token has been checked, show nothing
+                            // rather than flashing "Log in" at a signed-in user.
+                            None if !auth.checked.get() => view! {
+                                <li class="nav-item right"><span class="nav-link">&hellip;</span></li>
+                            }.into_any(),
+                            None => view! {
+                                <li class="nav-item right">
+                                    <a class="nav-link" href="/login">"Log in"</a>
+                                </li>
+                                <li class="nav-item">
+                                    <a class="nav-link" href="/register">"Register"</a>
+                                </li>
+                            }.into_any(),
+                        }}
+                    </ul>
                 </div>
-            </nav>
-        </header>
+            </div>
+        </div>
+    }
+}
+
+/// pyfedi's footer — `app/templates/base.html:333-350`, reduced to the links the
+/// port actually has. A link to `/modlog` that 404s would be worse than its
+/// absence.
+#[component]
+pub fn Footer() -> impl IntoView {
+    view! {
+        <footer class="footer mt-auto" role="contentinfo">
+            <div class="text-center">
+                <p>
+                    <a href="/about">"About"</a>
+                    {" | "}
+                    <a href="/communities">"Communities"</a>
+                    {" | "}
+                    <a href="/tags">"Tags"</a>
+                </p>
+            </div>
+        </footer>
     }
 }
 
@@ -82,14 +177,14 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
 #[component]
 pub fn Loading() -> impl IntoView {
     view! {
-        <p class="py-8 text-center text-sm text-slate-500" role="status">"Loading…"</p>
+        <p class="text-center my-4" role="status">"Loading…"</p>
     }
 }
 
 #[component]
 pub fn ErrorNote(error: ApiError) -> impl IntoView {
     view! {
-        <div class="my-4 rounded border border-red-900 bg-red-950/50 px-4 py-3 text-sm text-red-200" role="alert">
+        <div class="alert alert-danger" role="alert">
             {error.message}
         </div>
     }
@@ -107,13 +202,11 @@ pub fn EmptyState(
     #[prop(optional)] action_label: Option<String>,
 ) -> impl IntoView {
     view! {
-        <div class="my-6 rounded border border-dashed border-slate-800 px-6 py-10 text-center">
-            <h3 class="text-lg font-semibold text-slate-200">{title}</h3>
-            <p class="mx-auto mt-2 max-w-md text-sm text-slate-400">{hint}</p>
+        <div class="my-4 text-center">
+            <h3>{title}</h3>
+            <p>{hint}</p>
             {action_href.map(|href| view! {
-                <A href=href attr:class="mt-4 inline-block rounded bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500">
-                    {action_label.unwrap_or_else(|| "Continue".to_string())}
-                </A>
+                <a class="btn btn-primary" href=href>{action_label.unwrap_or_else(|| "Continue".to_string())}</a>
             })}
         </div>
     }
@@ -147,7 +240,7 @@ pub enum VoteKind {
     Comment,
 }
 
-/// Up/down voting, owned entirely by this component.
+/// Up/down voting — `post/post_teaser/_macros.html:104-145` (`render_utilities_bar`).
 ///
 /// It calls the API itself rather than taking a callback, because the vote
 /// response `{score, user_vote}` is the only place the viewer's own vote is
@@ -205,28 +298,28 @@ pub fn VoteButtons(
     };
 
     view! {
-        <div class="flex items-center gap-1 text-sm">
-            <button
-                class=move || if mine.get() == 1 {
-                    "rounded bg-emerald-950 px-1.5 py-0.5 font-bold text-emerald-400"
-                } else {
-                    "rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-800 hover:text-emerald-400"
-                }
-                aria-label="Upvote"
+        <div class="voting_buttons_new" aria-live="assertive">
+            <div
+                class=move || if mine.get() == 1 { "upvote_button voted_up" } else { "upvote_button" }
+                role="button"
+                tabindex="0"
+                aria-label="UpVote button."
                 on:click=move |_| cast(1)
-            >"▲"</button>
-            <span class="min-w-6 text-center font-medium text-slate-300">{move || score.get()}</span>
-            <button
-                class=move || if mine.get() == -1 {
-                    "rounded bg-red-950 px-1.5 py-0.5 font-bold text-red-400"
-                } else {
-                    "rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-800 hover:text-red-400"
-                }
-                aria-label="Downvote"
+            >
+                <span class="fe fe-arrow-up"></span>
+            </div>
+            <span class="score" aria-live="assertive">{move || score.get()}</span>
+            <div
+                class=move || if mine.get() == -1 { "downvote_button voted_down" } else { "downvote_button" }
+                role="button"
+                tabindex="0"
+                aria-label="DownVote button."
                 on:click=move |_| cast(-1)
-            >"▼"</button>
+            >
+                <span class="fe fe-arrow-down"></span>
+            </div>
             {move || error.get().map(|e| view! {
-                <span class="ml-1 text-xs text-amber-400">{e}</span>
+                <span class="small text-warning ms-1">{e}</span>
             })}
         </div>
     }
@@ -240,90 +333,164 @@ pub fn VoteButtons(
 #[component]
 pub fn TagStrip(tags: Vec<String>) -> impl IntoView {
     view! {
-        <div class="mt-2 flex flex-wrap gap-2 text-xs">
+        <div class="post_tags mt-1">
             {tags.into_iter().map(|tag| {
-                let href = format!("/tags/{}", tag);
+                let href = format!("/tags/{tag}");
                 view! {
-                    <A href=href attr:class="rounded bg-slate-800 px-2 py-0.5 text-slate-300 hover:bg-slate-700 hover:text-emerald-300">
-                        {format!("#{tag}")}
-                    </A>
+                    <span class="post_tag"><a href=href>{format!("#{tag}")}</a></span>
                 }
             }).collect_view()}
         </div>
     }
 }
 
+/// The first paragraph of a sanitised HTML body.
+///
+/// Upstream passes `first_paragraph(post.body_html)` into the teaser
+/// (`post/post_teaser/_macros.html:309`); a teaser that shows the whole body is
+/// a different page. Cutting at the first `</p>` keeps the markup balanced,
+/// which a character count cannot promise.
+fn first_paragraph(html: &str) -> Option<String> {
+    let trimmed = html.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find("</p>") {
+        Some(end) => Some(trimmed[..end + 4].to_string()),
+        // No paragraph element (a bare inline fragment): the first line is the
+        // only honest clip.
+        None => Some(trimmed.lines().next().unwrap_or_default().to_string()),
+    }
+}
+
+/// A post in the feed — `post/_post_teaser.html` + `post/post_teaser/_macros.html`
+/// `render_link` (`:290-315`) and `render_title` (`:32-84`).
+///
+/// Deviations from upstream markup, named:
+/// * no `@instance` suffix after the community/author name: the API does not
+///   publish `ap_domain` for either, and inventing one would be a lie about
+///   federation (the port declares no federation today);
+/// * no flair, emoji reactions, cross-post count or options dropdown: those
+///   endpoints are unported (roadmap M2);
+/// * a post whose `community_id`/`user_id` is NULL renders `[deleted]` labels
+///   rather than failing to deserialize. Three such rows exist in the deployed
+///   database and one of them blanked the entire feed.
 #[component]
 pub fn PostCard(post: Post) -> impl IntoView {
     let href = format!("/post/{}", post.id);
     let community = post
         .community_name
         .clone()
-        .unwrap_or_else(|| "unknown".into());
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "[deleted]".into());
     let author = post
         .author_username
         .clone()
+        .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "[deleted]".into());
+    let when_iso = post.created_at.clone();
     let when = api::relative_time(&post.created_at);
-    // Prefer the rendered body over the markdown source.
-    //
-    // `body` is markdown, so cutting it to 220 characters put the *source* on the
-    // card: "**Axum** and *PostgreSQL*", "## What works", "- a live feed". The
-    // backend already returns sanitised HTML (`body_html`), and the clip is CSS
-    // (`line-clamp-3`) rather than a character cut, so a preview cannot end
-    // inside a tag.
-    let preview = post
-        .body_html
-        .clone()
-        .filter(|html| !html.trim().is_empty());
+    let score = post.score;
+    let reply_count = post.reply_count;
+    let preview = post.body_html.as_deref().and_then(first_paragraph);
+    // pyfedi splits the teaser by post type (`_post_teaser.html:9-30`); the only
+    // difference that shows today is the thumbnail column's icon, so that is the
+    // only split made here.
+    let is_link = post.url.is_some();
+    let external = post.url.clone().unwrap_or_else(|| href.clone());
 
     view! {
-        <article class="flex gap-3 border-b border-slate-800 py-4">
-            <div class="shrink-0 text-center">
-                <div class="rounded bg-slate-900 px-2 py-1 text-sm font-semibold text-slate-300">
-                    {post.score}
+        <div class=format!("h-entry pb-0 post_teaser type_{}", post.kind) id=format!("post_{}", post.id)>
+            <div class="row">
+                <div class="col post_teaser_body">
+                    // The thumbnail column is INSIDE the body, not a sibling of it:
+                    // `post/post_teaser/_macros.html:290-305` opens
+                    // `<div class="col post_teaser_body">` first and only then
+                    // `<div class="col_thumbnail thumbnail lbw">`. That nesting is
+                    // what makes `float: right` matter — as a flex sibling the
+                    // float is ignored and the column became a 170px empty gutter
+                    // on the LEFT (measured at 1440px, against piefed.social's
+                    // thumbnail sitting at x=749 of an 878px column).
+                    //
+                    // `lbw` is pyfedi's low-bandwidth variant (icon instead of a
+                    // thumbnail image), which is the only one this port can render:
+                    // the API publishes no image for a post.
+                    <div class="col_thumbnail thumbnail lbw" aria-hidden="true">
+                        <a
+                            class="post_link"
+                            href=external.clone()
+                            rel="nofollow ugc"
+                            target="_blank"
+                            aria-label="Follow link"
+                        >
+                            <span class=if is_link { "fe fe-external fe-external-noimg" } else { "fe fe-reply" }></span>
+                        </a>
+                    </div>
+                    <h3>
+                        {post.sticky.then(|| view! { <span class="fe fe-sticky-left"></span> })}
+                        <a class="post_teaser_title_a" href=href.clone()>{post.title.clone()}</a>
+                        {post.url.clone().map(|url| view! {
+                            <span class="domain_link">
+                                "("
+                                <a href=url rel="nofollow ugc" target="_blank">{host_of(&url)}</a>
+                                ")"
+                            </span>
+                        })}
+                        {post.nsfw.then(|| view! { <span class="warning_badge nsfw" title="Not safe for work">"nsfw"</span> })}
+                        {post.nsfl.then(|| view! { <span class="warning_badge nsfl" title="Potentially emotionally scarring content">"nsfl"</span> })}
+                    </h3>
+                    <div class="author small">
+                        <a href=format!("/c/{community}")>
+                            {community.clone()}
+                        </a>
+                        {" by "}
+                        <a href=format!("/u/{author}") class="author_link" rel="author">
+                            {author.clone()}
+                        </a>
+                        {" "}
+                        <time datetime=when_iso.clone() title=when_iso>{when}</time>
+                    </div>
+                    {preview.map(|html| view! {
+                        <div class="post_teaser_link_preview small post_teaser_clickable" inner_html=html></div>
+                    })}
+                    {(!post.tags.is_empty()).then(|| view! { <TagStrip tags=post.tags.clone() /> })}
+                    <div class="post_utilities_bar">
+                        <div class="post_replies_link">
+                            <a href=format!("{href}#post_replies") aria-label="View comments">
+                                <span class="fe fe-reply"></span>
+                                {" "}
+                                <span>{reply_count}</span>
+                                <span class="visually-hidden">" comments"</span>
+                            </a>
+                        </div>
+                        <VoteButtons kind=VoteKind::Post id=post.id initial_score=Signal::derive(move || score) />
+                    </div>
                 </div>
-                <div class="mt-1 text-[11px] text-slate-500">"points"</div>
             </div>
-            <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                    <A href=format!("/c/{community}") attr:class="font-medium text-emerald-400 hover:text-emerald-300">
-                        {format!("/c/{community}")}
-                    </A>
-                    <span>"·"</span>
-                    <span>{format!("u/{author}")}</span>
-                    <span>"·"</span>
-                    <span>{when}</span>
-                    {post.sticky.then(|| view! {
-                        <span class="rounded bg-amber-900/60 px-1.5 py-0.5 text-amber-200">"pinned"</span>
-                    })}
-                    {post.nsfw.then(|| view! {
-                        <span class="rounded bg-red-900/60 px-1.5 py-0.5 text-red-200">"NSFW"</span>
-                    })}
-                    {post.from_bot.then(|| view! {
-                        <span class="rounded bg-slate-700 px-1.5 py-0.5 text-slate-300">"bot"</span>
-                    })}
-                </div>
-                <h2 class="mt-1 text-lg font-medium leading-snug text-slate-100">
-                    <A href=href.clone() attr:class="hover:text-emerald-300">{post.title.clone()}</A>
-                </h2>
-                {post.url.clone().map(|url| view! {
-                    <a class="mt-1 block truncate text-xs text-sky-400 hover:underline" href=url.clone() target="_blank" rel="noopener noreferrer">
-                        {url.clone()}
-                    </a>
-                })}
-                {preview.map(|html| view! {
-                    <div class="prose mt-1 line-clamp-3 overflow-hidden text-sm text-slate-400" inner_html=html></div>
-                })}
-                {(!post.tags.is_empty()).then(|| view! { <TagStrip tags=post.tags.clone() /> })}
-                <div class="mt-2 text-xs text-slate-500">
-                    <A href=href attr:class="hover:text-slate-300">
-                        {format!("{} comments", post.reply_count)}
-                    </A>
-                </div>
-            </div>
-        </article>
+        </div>
     }
+}
+
+/// pyfedi's `ngettext` for the two counts a community shows. English-only, which
+/// is what this port is until i18n (roadmap M6).
+fn plural(n: i64, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 {
+        one
+    } else {
+        many
+    }
+}
+
+/// The host of a URL, for pyfedi's `(domain)` link in a teaser title.
+fn host_of(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .trim_start_matches("www.")
+        .to_string()
 }
 
 #[component]
@@ -335,18 +502,21 @@ pub fn CommunityCard(community: Community) -> impl IntoView {
         .filter(|d| !d.trim().is_empty())
         .map(|d| d.chars().take(200).collect::<String>());
     view! {
-        <div class="border-b border-slate-800 py-3">
-            <div class="flex items-baseline justify-between gap-2">
-                <A href=format!("/c/{name}") attr:class="font-medium text-emerald-400 hover:text-emerald-300">
-                    {format!("/c/{name}")}
-                </A>
-                <span class="text-xs text-slate-500">
-                    {format!("{} posts · {} subscribers", community.post_count, community.subscriptions_count)}
-                </span>
+        <li class="list-group-item">
+            <span class="render_community">
+                <a href=format!("/c/{name}")>{community.title.clone()}</a>
+            </span>
+            <div class="small">
+                {format!(
+                    "{} {} · {} {}",
+                    community.post_count,
+                    plural(community.post_count as i64, "post", "posts"),
+                    community.subscriptions_count,
+                    plural(community.subscriptions_count as i64, "subscriber", "subscribers"),
+                )}
             </div>
-            <p class="mt-1 text-sm text-slate-300">{community.title.clone()}</p>
-            {description.map(|d| view! { <p class="mt-1 text-xs text-slate-500">{d}</p> })}
-        </div>
+            {description.map(|d| view! { <div class="small text-muted">{d}</div> })}
+        </li>
     }
 }
 
@@ -357,6 +527,9 @@ pub fn CommunityCard(community: Community) -> impl IntoView {
 /// wherever its timestamp falls; `depth` — the backend's own answer for how deep
 /// the comment sits — is what decides the indent, so the tree and the indentation
 /// cannot disagree.
+///
+/// Markup is still Tailwind: `post/_post_replies.html` is milestone M2, and a
+/// half-ported thread would be harder to diff than an unported one.
 #[component]
 pub fn CommentThread(
     comments: Vec<Comment>,

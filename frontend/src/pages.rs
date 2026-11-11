@@ -29,127 +29,110 @@ fn empty_post_list() -> PostList {
 
 // ─────────────────────────── home ───────────────────────────
 
+/// The front page — `app/templates/index.html`.
+///
+/// pyfedi's home is: the anonymous alert, two `col-6` button groups (sort, view
+/// filter), the `post_list` of teasers inside `main_pane`, and the side pane
+/// cards. The instance description and counts that used to head this page are
+/// not pyfedi's home — they belong to `/about` — so they are gone.
+///
+/// Two honest gaps, marked in the UI rather than faked:
+/// * `Active` and `Scaled` are unavailable because the backend's ordering has no
+///   `active`/`scaled` clause (`backend/src/post.rs:130`, `order_clause_for`);
+/// * `Local`/`Popular` are unavailable because `/api/posts` takes no view filter
+///   (`ListPostsQuery` has sort/community/page/per_page only). The buttons are
+///   rendered disabled instead of silently answering the same list for every
+///   filter, which is what a fake filter does. Roadmap M6 owns both.
 #[component]
 pub fn Home() -> impl IntoView {
     let auth = state::auth();
-    let site = use_context::<Site>();
     let sort = RwSignal::new("hot".to_string());
-    let counts = state::loader(|| (), |_| async { api::instance_counts().await });
     let posts = state::loader(
         move || sort.get(),
         move |s| async move { api::fetch_posts(&s, None, 1).await },
     );
     let communities = state::loader(|| (), |_| async { api::communities("popular", 1).await });
 
-    view! {
-        <section class="border-b border-slate-800 pb-6">
-            <h1 class="text-2xl font-semibold text-slate-100">
-                {move || site.map(|s| s.name.get()).unwrap_or_else(|| "PieFed-RS".to_string())}
-            </h1>
-            <p class="mt-1 text-sm text-slate-400">
-                {move || site
-                    .and_then(|s| s.load.get())
-                    .and_then(|l| l.ok())
-                    .map(|s| s.site.description)
-                    .filter(|d| !d.trim().is_empty())
-                    .unwrap_or_else(|| "A federated community platform, in Rust.".to_string())}
-            </p>
-            <div class="mt-3 flex flex-wrap gap-4 text-xs text-slate-500">
-                {move || counts.get().and_then(|c| c.ok()).map(|c| view! {
-                    <>
-                        <span>{format!("{} posts", c.posts)}</span>
-                        <span>{format!("{} comments", c.comments)}</span>
-                        <span>{format!("{} communities", c.communities)}</span>
-                        <span>{format!("{} users", c.users)}</span>
-                    </>
-                })}
-            </div>
-        </section>
+    let sort_btn = move |value: &'static str, label: &'static str, enabled: bool| {
+        view! {
+            <button
+                type="button"
+                class=move || if sort.get() == value { "btn btn-primary" } else { "btn btn-outline-secondary" }
+                disabled=!enabled
+                title=if enabled { "" } else { "Not implemented on this instance yet" }
+                on:click=move |_| sort.set(value.to_string())
+            >
+                {label}
+            </button>
+        }
+    };
 
-        <div class="grid gap-8 md:grid-cols-[1fr_16rem]">
-            <section>
-                <div class="flex items-center gap-2 border-b border-slate-800 py-3">
-                    {["hot", "new", "top", "old"].into_iter().map(|s| {
-                        let label = match s { "hot" => "Hot", "new" => "New", "top" => "Top", _ => "Old" };
-                        view! {
-                            <button
-                                class=move || if sort.get() == s {
-                                    "rounded bg-slate-800 px-2.5 py-1 text-sm font-medium text-white"
-                                } else {
-                                    "rounded px-2.5 py-1 text-sm text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                                }
-                                on:click=move |_| sort.set(s.to_string())
-                            >{label}</button>
-                        }
-                    }).collect_view()}
+    view! {
+        {move || (!auth.is_logged_in()).then(|| view! {
+            <div class="alert alert-info" role="alert">
+                "Create an account to tailor this feed to your interests."
+            </div>
+        })}
+
+        <div class="row home">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                <div class="row">
+                    <div class="col-6 pe-1">
+                        <div class="btn-group mt-1 mb-2" role="group" aria-label="Sorting methods: ">
+                            {sort_btn("hot", "Hot", true)}
+                            {sort_btn("top", "Top", true)}
+                            {sort_btn("new", "New", true)}
+                            {sort_btn("active", "Active", false)}
+                            {sort_btn("scaled", "Scaled", false)}
+                        </div>
+                    </div>
+                    <div class="col-6 ps-1">
+                        <div class="btn-group mt-1 mb-2" role="group" aria-label="Post filter">
+                            <button type="button" class="btn btn-outline-secondary" disabled=true
+                                title="Not implemented on this instance yet">"Local"</button>
+                            <button type="button" class="btn btn-outline-secondary" disabled=true
+                                title="Not implemented on this instance yet">"Popular"</button>
+                            <button type="button" class="btn btn-primary" disabled=true>"All"</button>
+                        </div>
+                    </div>
                 </div>
 
-                {render_load(posts, move |list| {
-                    if list.posts.is_empty() {
-                        view! {
-                            {move || {
-                                let (hint, href, label) = if auth.is_logged_in() {
-                                    (
-                                        "This instance is brand new. Create a community, then write the first post in it.",
-                                        "/communities",
-                                        "Create a community",
-                                    )
-                                } else {
-                                    (
-                                        "This instance is brand new. Register to create the first community.",
-                                        "/register",
-                                        "Register",
-                                    )
-                                };
-                                view! {
-                                    <EmptyState
-                                        title="No posts yet".to_string()
-                                        hint=hint.to_string()
-                                        action_href=href.to_string()
-                                        action_label=label.to_string()
-                                    />
-                                }
-                            }}
-                        }.into_any()
-                    } else {
-                        view! {
-                            <div>{list.posts.into_iter().map(|post| view! { <PostCard post=post /> }).collect_view()}</div>
-                        }.into_any()
-                    }
-                })}
-            </section>
+                <div class="post_list h-feed hide_flair">
+                    {render_load(posts, move |list| {
+                        if list.posts.is_empty() {
+                            view! {
+                                <p>"No posts yet. Join some communities to see more."</p>
+                                <p><a class="btn btn-primary" href="/communities">"More communities"</a></p>
+                            }.into_any()
+                        } else {
+                            view! {
+                                {list.posts.into_iter().map(|post| view! { <PostCard post=post /> }).collect_view()}
+                            }.into_any()
+                        }
+                    })}
+                </div>
+            </main>
 
-            <aside class="md:pt-3">
-                <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">"Communities"</h2>
-                {render_load(communities, |list| {
-                    if list.communities.is_empty() {
-                        view! {
-                            <p class="mt-2 text-xs text-slate-500">"None yet."</p>
-                        }.into_any()
-                    } else {
-                        view! {
-                            <div>
-                                {list.communities.into_iter().take(8).map(|c| {
-                                    let name = c.name.clone();
-                                    let title = c.title.clone();
-                                    let count = c.post_count;
-                                    view! {
-                                        <div class="border-b border-slate-800 py-2">
-                                            <A href=format!("/c/{name}") attr:class="text-sm font-medium text-emerald-400 hover:text-emerald-300">
-                                                {format!("/c/{name}")}
-                                            </A>
-                                            <div class="text-xs text-slate-500">{title}</div>
-                                            <div class="text-[11px] text-slate-600">{format!("{count} posts")}</div>
-                                        </div>
-                                    }
-                                }).collect_view()}
-                                <A href="/communities" attr:class="mt-2 inline-block text-xs text-slate-400 hover:text-slate-200">
-                                    "Browse all →"
-                                </A>
-                            </div>
-                        }.into_any()
-                    }
-                })}
+            <aside id="side_pane" class="col-12 col-lg-4 side_pane" role="complementary">
+                <div id="active_communities_card" class="card">
+                    <div class="card-header">
+                        <h2>"Active communities"</h2>
+                    </div>
+                    <div class="card-body">
+                        {render_load(communities, |list| {
+                            view! {
+                                <ul class="list-group list-group-flush">
+                                    {list.communities.into_iter().take(8)
+                                        .map(|c| view! { <CommunityCard community=c /> })
+                                        .collect_view()}
+                                </ul>
+                                <p class="mt-4 mb-0">
+                                    <a class="btn btn-primary" href="/communities">"More communities"</a>
+                                </p>
+                            }.into_any()
+                        })}
+                    </div>
+                </div>
             </aside>
         </div>
     }

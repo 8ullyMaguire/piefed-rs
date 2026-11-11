@@ -11,6 +11,52 @@
  * a future Vite/trunk build must not need to know that. */
 @source "./src";
 
+/* ── Collisions between Tailwind's utilities and pyfedi's class vocabulary ──
+ *
+ * Tailwind 4 generates a utility for any single word its scanner finds in a
+ * source file, and this frontend now writes pyfedi's own class names. One of
+ * them is also a Tailwind utility, and it lost silently:
+ *
+ *   `.collapse` — a Bootstrap navbar STATE class. Tailwind's `.collapse` is
+ *   `visibility: collapse`, and `"collapse navbar-collapse"` in components.rs
+ *   is enough for the scanner to emit it. Bootstrap keeps the box
+ *   (`.navbar-expand-lg .navbar-collapse{display:flex!important}`), so at
+ *   ≥992px every nav link occupied its space and was invisible: measured as
+ *   `visibility: collapse` on `#navbarSupportedContent` with the links' rects
+ *   present and `innerText` empty.
+ *
+ * These rules are unlayered, and unlayered CSS beats `@layer utilities`, so
+ * they win without `!important`. Bootstrap hides a collapsed element with
+ * `display: none`, so restoring `visibility` cannot break a collapse.
+ *
+ * The real fix is M7 of docs/spec/2026-11-11-ui-parity.md: delete Tailwind. */
+.collapse {
+  visibility: visible;
+}
+
+/* Tailwind's preflight is a reset written for a greenfield app; pyfedi's markup
+ * and stylesheet were written against **Bootstrap's reboot**, where an `<img>` is
+ * `inline` (its `.navbar-brand` puts the logo beside the wordmark). Preflight
+ * sets `display: block`, so the logo stacked above the brand text and the navbar
+ * grew to 129px against piefed.social's 81px — measured, not guessed.
+ *
+ * In `@layer base` so it beats preflight (same layer, later source) while still
+ * losing to any unlayered rule: Bootstrap's reboot and pyfedi's own
+ * `.thumbnail img { display: block }` both keep working. */
+@layer base {
+  img,
+  svg,
+  video,
+  canvas,
+  audio,
+  iframe,
+  embed,
+  object {
+    display: inline;
+    vertical-align: middle;
+  }
+}
+
 /* Post bodies.
  *
  * `body_html` arrives as ammonia-sanitised HTML from the backend's markdown

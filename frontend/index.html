@@ -1,13 +1,63 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PieFed-RS</title>
-    <link rel="stylesheet" href="/pkg/pyfedi.css?v=__BUILD__" />
-    <link rel="modulepreload" href="/pkg/pyfedi_bg.wasm?v=__BUILD__" />
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, user-scalable=yes, initial-scale=1.0, shrink-to-fit=no">
+    <meta http-equiv="Content-Language" content="en" />
+    <meta name="theme-color" content="#007BBF">
+    <meta name="color-scheme" content="light dark">
+    <title>PieFed</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="/static/images/favicon-32x32.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="/static/images/piefed_logo_full_t_300x300.svg">
+
+    <!-- pyfedi's own stylesheets, in pyfedi's own order (app/templates/base.html:46-48):
+         Bootstrap 5.3.5 served from the same path flask-bootstrap uses, then
+         app/static/styles.css verbatim. Both are vendored under frontend/public/
+         and copied to dist/ by stamp-shell.sh, which is what makes the absolute
+         /static/... urls INSIDE styles.css (the feather icon font, collapsed.svg)
+         resolve without rewriting pyfedi's file. -->
+    <link rel="stylesheet" href="/bootstrap/static/css/bootstrap.min.css?v=__BUILD__">
+    <link rel="stylesheet" href="/static/styles.css?v=__BUILD__">
+
+    <!-- The only stylesheet of ours left: pages not yet ported (post page,
+         comments, forms) are still written in Tailwind utilities. Loaded after
+         pyfedi's so a utility always wins its property, and it carries the
+         .prose rules for markdown post bodies. -->
+    <link rel="stylesheet" href="/pkg/pyfedi.css?v=__BUILD__">
+    <link rel="modulepreload" href="/pkg/pyfedi_bg.wasm?v=__BUILD__">
+
+    <!-- Bootstrap 5.3 colour mode, set before first paint so a dark-preferring
+         reader never sees a white flash. The logic is pyfedi's static/js/set_theme.js
+         (localStorage 'theme' wins, then Linux -> dark, then prefers-color-scheme),
+         inlined because a blocking extra script is a second round trip for six lines. -->
+    <script>
+      (function () {
+        var stored = null;
+        try { stored = localStorage.getItem('theme'); } catch (e) {}
+        var theme = stored || ((navigator.platform || '').toLowerCase().indexOf('linux') === 0
+          ? 'dark'
+          : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+        document.documentElement.setAttribute('data-bs-theme', theme);
+      })();
+    </script>
 </head>
-<body>
+<body class="d-flex flex-column">
+    <!-- pyfedi's skip links (base.html:151-152): the two landmarks a keyboard
+         reader reaches first are the content and the side pane. -->
+    <a href="#outer_container" class="skip-link" role="navigation">Skip to main content</a>
+    <a href="#side_pane" class="skip-link" role="navigation">Go to side pane</a>
+
+    <!-- app/templates/svg_sprites.html, inlined: pyfedi's templates reference
+         these symbols with <use href="#smiley">. -->
+    <svg width="0" height="0" class="hidden">
+      <symbol version="1.1" id="smiley" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" fill="currentColor">
+        <defs id="defs2"></defs>
+        <g aria-label="&#9786;" id="text113">
+          <path d="m 2.4924419,3.2887802 q 0,-0.30489 0.206705,-0.511595 0.211872,-0.211873 0.516762,-0.211873 0.299723,0 0.511595,0.211873 0.211873,0.206705 0.211873,0.511595 0,0.30489 -0.211873,0.516763 -0.211872,0.211872 -0.511595,0.211872 -0.30489,0 -0.516762,-0.211872 -0.206705,-0.217041 -0.206705,-0.516763 z m 2.986888,0 q 0,-0.30489 0.211873,-0.511595 0.211872,-0.211873 0.511595,-0.211873 0.299722,0 0.511595,0.211873 0.21704,0.206705 0.21704,0.511595 0,0.299722 -0.21704,0.516763 -0.211873,0.211872 -0.511595,0.211872 -0.30489,0 -0.516763,-0.211872 -0.206705,-0.217041 -0.206705,-0.516763 z m -5.426008,1.421097 q 0,-1.927524 1.359086,-3.28661 1.359086,-1.36425396 3.281443,-1.36425396 1.927524,0 3.281443,1.36425396 1.353918,1.359086 1.353918,3.28661 0,1.922358 -1.353918,3.276276 -1.353919,1.353918 -3.281443,1.353918 -1.922357,0 -3.281443,-1.353918 -1.359086,-1.353918 -1.359086,-3.276276 z m 0.69762897,0 q 0,1.63297 1.15238103,2.785351 1.157549,1.147213 2.790519,1.147213 1.638137,0 2.785351,-1.147213 1.15238,-1.152381 1.15238,-2.785351 0,-1.638137 -1.15238,-2.795686 -1.147214,-1.15754799 -2.785351,-1.15754799 -1.63297,0 -2.790519,1.15754799 -1.15238103,1.157549 -1.15238103,2.795686 z m 1.21956003,1.452104 0.594277,-0.366902 q 0.144694,0.222208 0.351399,0.423745 0.733803,0.733803 1.777664,0.733803 1.04386,0 1.777663,-0.733803 0.201538,-0.201537 0.351399,-0.428913 l 0.594277,0.37207 q -0.191202,0.289387 -0.449584,0.552936 -0.940508,0.93534 -2.273755,0.93534 -1.333248,0 -2.273756,-0.93534 -0.263549,-0.263549 -0.449584,-0.552936 z"></path>
+        </g>
+      </symbol>
+    </svg>
+
     <main id="root"></main>
     <!-- pyfedi.js is a wasm-bindgen `--target web` module: it EXPORTS its
          initialiser as the default export and never calls it. A plain

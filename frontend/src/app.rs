@@ -4,7 +4,7 @@ use leptos_router::components::*;
 use leptos_router::path;
 
 use crate::api;
-use crate::components::Nav;
+use crate::components::{Footer, Nav};
 use crate::pages::*;
 use crate::state::{self, Auth, Load};
 
@@ -39,24 +39,28 @@ pub fn App() -> impl IntoView {
     view! {
         <Title text=move || name.get() />
         <Router>
-            <div class="min-h-screen bg-slate-950 text-slate-100">
-                <Nav site_name=name />
-                <main class="mx-auto max-w-5xl px-4 pb-16">
-                    <Routes fallback=|| view! { <NotFound /> }>
-                        <Route path=path!("/") view=Home />
-                        <Route path=path!("/communities") view=Communities />
-                        <Route path=path!("/c/:name") view=CommunityPage />
-                        <Route path=path!("/post/:id") view=PostPage />
-                        <Route path=path!("/submit") view=Submit />
-                        <Route path=path!("/login") view=Login />
-                        <Route path=path!("/register") view=Register />
-                        <Route path=path!("/tags") view=Tags />
-                        <Route path=path!("/tags/:name") view=TagPage />
-                        <Route path=path!("/about") view=About />
-                        <Route path=path!("/*any") view=NotFound />
-                    </Routes>
-                </main>
+            // pyfedi's app shell (app/templates/base.html:159-333): the navbar,
+            // then `#outer_container` — the container the skip link targets and
+            // the element every pyfedi page lays its `row` out inside — then the
+            // footer pinned by `mt-auto`. The wasm mounts into `<main id="root">`,
+            // which is why this wrapper is a `<div>` and not a second `<main>`.
+            <Nav site_name=name />
+            <div id="outer_container" class="container-lg flex-shrink-0" role="main">
+                <Routes fallback=|| view! { <NotFound /> }>
+                    <Route path=path!("/") view=Home />
+                    <Route path=path!("/communities") view=Communities />
+                    <Route path=path!("/c/:name") view=CommunityPage />
+                    <Route path=path!("/post/:id") view=PostPage />
+                    <Route path=path!("/submit") view=Submit />
+                    <Route path=path!("/login") view=Login />
+                    <Route path=path!("/register") view=Register />
+                    <Route path=path!("/tags") view=Tags />
+                    <Route path=path!("/tags/:name") view=TagPage />
+                    <Route path=path!("/about") view=About />
+                    <Route path=path!("/*any") view=NotFound />
+                </Routes>
             </div>
+            <Footer />
         </Router>
     }
 }

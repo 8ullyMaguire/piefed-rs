@@ -76,6 +76,20 @@ echo "wasm-bindgen $CLI_WB matches Cargo.lock"
 sh "$REPO/frontend/stamp-shell.sh"
 ls -l "$REPO/frontend/dist/pkg"
 
+# ------------------------------------------------- 0a. install the SPA files
+# Building is not deploying. nginx serves the SPA from /var/www/piefed and NOT
+# from the repo (ADR 0032: the backend has no route for "/"), so without this
+# copy the unit runs the new binary while every browser keeps loading the
+# previous wasm bundle — a deploy that reads as successful and changes nothing a
+# visitor can see. `rm -rf` the three asset trees first: `cp -rL` without
+# --delete leaves files that were removed from public/ behind forever.
+say "install the SPA into /var/www/piefed"
+sudo install -d -o www-data -g www-data /var/www/piefed
+sudo rm -rf /var/www/piefed/pkg /var/www/piefed/static /var/www/piefed/bootstrap
+sudo cp -rL "$REPO/frontend/dist/." /var/www/piefed/
+sudo chown -R www-data:www-data /var/www/piefed
+printf 'installed: %s files\n' "$(sudo find /var/www/piefed -type f | wc -l)"
+
 # ------------------------------------------------- 0b. backend release binary
 # This step used to be manual, and the failure mode is silent: the service keeps
 # serving the previous binary, so a deploy "succeeds" while nothing changed.
@@ -170,6 +184,16 @@ echo "wrote $UNIT"
 
 # --------------------------------------------------------------- 4. nginx site
 say "nginx site on :$PUBLIC_PORT -> 127.0.0.1:$APP_PORT"
+# The vhost this script would write is the pre-ADR-0032 shape: `location /` proxies
+# EVERYTHING to the app, which has no route for "/" — that is ledger 372, the front
+# page answering 404 while the unit was healthy. The live host runs the split
+# version (static SPA at /var/www/piefed, /api/ + /uploads/ + /post/ +
+# /.well-known/ proxied). Overwriting it silently would re-break the front door,
+# so the write is skipped when the installed vhost already serves the SPA.
+if sudo grep -q 'root /var/www/piefed' /etc/nginx/sites-available/piefed 2>/dev/null; then
+  echo "existing vhost serves the SPA from /var/www/piefed (ADR 0032) — left untouched"
+  echo "  to re-write it from this script (the OLD shape), run: sudo rm /etc/nginx/sites-available/piefed"
+else
 sudo tee /etc/nginx/sites-available/piefed >/dev/null <<EOF
 server {
     listen $PUBLIC_PORT;
@@ -201,6 +225,7 @@ server {
     }
 }
 EOF
+fi
 sudo ln -sfn /etc/nginx/sites-available/piefed /etc/nginx/sites-enabled/piefed
 echo "enabled /etc/nginx/sites-enabled/piefed"
 

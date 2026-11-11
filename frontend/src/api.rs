@@ -151,7 +151,15 @@ pub struct Post {
     pub body: Option<String>,
     pub body_html: Option<String>,
     pub url: Option<String>,
-    pub community_id: i64,
+    /// `NULL` when the row was written without a community (the deployed
+    /// instance has three such rows: `blive thread`, ids 12–14). The summary
+    /// struct declared this `i64`, so the FIRST such row failed the whole list's
+    /// deserialization and the feed rendered
+    /// "invalid type: null, expected i64 at line 1 column 140" instead of eight
+    /// posts. The backend's own `PostResponse` has always been `Option<i64>`
+    /// (`backend/src/post.rs`), and pyfedi's teaser renders `[deleted]` for a
+    /// post whose relations are gone (`_macros.html:14-21`).
+    pub community_id: Option<i64>,
     pub community_name: Option<String>,
     pub author_username: Option<String>,
     pub created_at: String,
