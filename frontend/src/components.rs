@@ -211,6 +211,49 @@ pub fn Footer() -> impl IntoView {
     }
 }
 
+/// pyfedi's bottom navigation (`base.html:341-353`), the `d-lg-none` bar below
+/// 992px. It is rendered outside the collapse container, so it is the only nav a
+/// phone reader gets without opening the hamburger.
+///
+/// Two of upstream's five entries have no page here: `/explore` and `/search`
+/// are not built, and `Settings` is not either. The bar carries the entries that
+/// answer — Home, Communities, Tags, and Login (or nothing) — because a bottom
+/// bar whose links 404 is worse than a shorter one.
+#[component]
+pub fn MobileNav() -> impl IntoView {
+    let auth = state::auth();
+    view! {
+        <nav class="d-lg-none mobilenav nav nav-pills nav-fill border-top">
+            <a class="nav-link py-2 small" href="/">
+                <span class="fe fe-home"></span>
+                <br />
+                "Home"
+            </a>
+            <a class="nav-link py-2 small" href="/communities">
+                <span class="fe fe-communities"></span>
+                <br />
+                "Communities"
+            </a>
+            <a class="nav-link py-2 small" href="/tags">
+                <span class="fe fe-label"></span>
+                <br />
+                "Tags"
+            </a>
+            {move || if auth.username.get().is_some() {
+                ().into_any()
+            } else {
+                view! {
+                    <a class="nav-link py-2 small" href="/login">
+                        <span class="fe fe-join"></span>
+                        <br />
+                        "Login"
+                    </a>
+                }.into_any()
+            }}
+        </nav>
+    }
+}
+
 // ─────────────────────────── states ───────────────────────────
 
 #[component]

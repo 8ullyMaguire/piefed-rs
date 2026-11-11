@@ -78,16 +78,35 @@ pub fn Home() -> impl IntoView {
             <main class="col-12 col-lg-8 position-relative main_pane">
                 <div class="row">
                     <div class="col-6 pe-1">
-                        <div class="btn-group mt-1 mb-2" role="group" aria-label="Sorting methods: ">
+                        // `_home_nav.html:47` — `d-none sort_methods
+                        // d-xl-inline-block btn-group`. Without the visibility
+                        // classes the five buttons stay in the DOM below xl and
+                        // overlap each other at 390px, which is what the phone
+                        // screenshot showed before this row.
+                        <div class="d-none sort_methods d-xl-inline-block btn-group mt-1 mb-2" aria-label="Sorting methods: ">
                             {sort_btn("hot", "Hot", true)}
                             {sort_btn("top", "Top", true)}
                             {sort_btn("new", "New", true)}
                             {sort_btn("active", "Active", false)}
                             {sort_btn("scaled", "Scaled", false)}
                         </div>
+                        // `_home_nav.html:1-45` — the phone gets a select, and it
+                        // offers only the orders this backend implements.
+                        <div class="d-xl-none">
+                            <select
+                                class="form-control form-select navigate_on_change"
+                                name="sort_by"
+                                aria-label="Sorting methods"
+                                on:change=move |ev| sort.set(event_target_value(&ev))
+                            >
+                                <option value="hot" selected=move || sort.get() == "hot">"Hot"</option>
+                                <option value="new" selected=move || sort.get() == "new">"New"</option>
+                                <option value="old" selected=move || sort.get() == "old">"Old"</option>
+                            </select>
+                        </div>
                     </div>
                     <div class="col-6 ps-1">
-                        <div class="btn-group mt-1 mb-2" role="group" aria-label="Post filter">
+                        <div class="d-none d-xl-block view_filter btn-group mt-1 mb-2" role="group" aria-label="Post filter">
                             <button type="button" class="btn btn-outline-secondary" disabled=true
                                 title="Not implemented on this instance yet">"Local"</button>
                             <button type="button" class="btn btn-outline-secondary" disabled=true

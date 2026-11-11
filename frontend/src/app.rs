@@ -4,7 +4,7 @@ use leptos_router::components::*;
 use leptos_router::path;
 
 use crate::api;
-use crate::components::{Footer, Nav};
+use crate::components::{Footer, MobileNav, Nav};
 use crate::pages::*;
 use crate::state::{self, Auth, Load};
 
@@ -61,6 +61,8 @@ pub fn App() -> impl IntoView {
                 </Routes>
             </div>
             <Footer />
+            // `base.html:341` — the phone-only bottom bar, after the footer.
+            <MobileNav />
         </Router>
     }
 }
