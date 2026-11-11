@@ -68,6 +68,10 @@ pub struct InstanceRow {
     pub domain: String,
     pub software: Option<String>,
     pub version: Option<String>,
+    /// `instance.active_1mo` / `active_6mo` (`app/models.py:113-114`) — what
+    /// `/statistics` sorts and renders.
+    pub active_1mo: Option<i32>,
+    pub active_6mo: Option<i32>,
     pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
     pub failures: Option<i32>,
     pub dormant: bool,
@@ -135,11 +139,92 @@ pub async fn ensure_local_instance_in(
     Ok(id)
 }
 
+/// `activitypub/util.py:71-73` — local accounts seen in the last month.
+///
+/// The predicate is upstream's, not an approximation: `ap_id IS NULL` means the
+/// account was created here (a federated account's `ap_id` is its remote URL),
+/// and the three flags keep banned, deleted and unverified accounts out of the
+/// count. The partial index `idx_user_local_active_last_seen` exists for exactly
+/// this WHERE clause.
+pub async fn active_month(conn: &mut sqlx::PgConnection) -> AppResult<i64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM \"user\" \
+         WHERE last_seen >= CURRENT_DATE - INTERVAL '1 month' \
+           AND ap_id IS NULL AND verified IS TRUE AND banned IS FALSE AND deleted IS FALSE",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n)
+}
+
+/// `activitypub/util.py:66-68` — the same count over six months.
+pub async fn active_half_year(conn: &mut sqlx::PgConnection) -> AppResult<i64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM \"user\" \
+         WHERE last_seen >= CURRENT_DATE - INTERVAL '6 months' \
+           AND ap_id IS NULL AND verified IS TRUE AND banned IS FALSE AND deleted IS FALSE",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n)
+}
+
+/// `main/routes.py:1326-1331` — refresh this instance's own row before it is
+/// published: the counts are cached on the row and recomputed at most once a
+/// day, because they are a full scan of the local accounts and `/statistics` is
+/// a public page.
+///
+/// Upstream's condition is `active_1mo is None or updated_at < utcnow() -
+/// timedelta(days=1)`; both arms are kept. The row is the local one, resolved by
+/// domain rather than by `id = 1` — this database has more than one instance row
+/// and only one of them is this server.
+pub async fn refresh_local_activity(pool: &PgPool) -> AppResult<()> {
+    let domain = site_domain();
+    let mut tx = pool.begin().await?;
+    let stale: Option<(Option<i32>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT active_1mo, updated_at FROM instance WHERE domain = $1",
+    )
+    .bind(&domain)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let needs = match stale {
+        None => false, // no row: `ensure_local_instance` creates it elsewhere
+        Some((active_1mo, updated_at)) => {
+            active_1mo.is_none()
+                || updated_at < chrono::Utc::now() - chrono::Duration::days(1)
+        }
+    };
+
+    if needs {
+        let month = active_month(&mut tx).await?;
+        let half = active_half_year(&mut tx).await?;
+        sqlx::query(
+            "UPDATE instance SET active_1mo = $2, active_6mo = $3, updated_at = now() \
+             WHERE domain = $1",
+        )
+        .bind(&domain)
+        .bind(month as i32)
+        .bind(half as i32)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn list_instances(
     State(pool): State<PgPool>,
     Query(params): Query<InstanceListParams>,
 ) -> AppResult<Json<InstanceListResponse>> {
     let (offset, limit) = params.offset_limit();
+
+    // The local row's cached activity counts are refreshed at most once a day,
+    // so a caller never reads a value that the instance itself has moved past
+    // (`main/routes.py:1326-1331`).
+    if let Err(e) = refresh_local_activity(&pool).await {
+        tracing::warn!("could not refresh this instance's activity counts: {e}");
+    }
 
     let mut where_clauses = Vec::new();
     let mut param_idx = 0;
@@ -165,8 +250,8 @@ pub async fn list_instances(
 
     let data_sql = format!(
         r#"
-        SELECT i.id, i.domain, i.software, i.version, i.last_seen,
-               i.failures, i.dormant, i.gone_forever, i.created_at
+        SELECT i.id, i.domain, i.software, i.version, i.active_1mo, i.active_6mo,
+               i.last_seen, i.failures, i.dormant, i.gone_forever, i.created_at
         FROM instance i
         WHERE 1=1 {}
         ORDER BY i.domain ASC
