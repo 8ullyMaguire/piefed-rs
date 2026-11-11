@@ -63,14 +63,24 @@ pub async fn list(
     let offset = (page - 1) * per_page;
 
     if search.is_empty() {
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tag")
-            .fetch_one(&pool)
-            .await?;
+        // `tag/routes.py:260-266` is an INNER join through `post_tag` to
+        // `post`, so a tag with no live posts is not in the list at all — not a
+        // row reading "0". A tag keeps existing after its last post is deleted
+        // (the row is referenced by history), and the LEFT JOIN here used to
+        // publish exactly those.
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tag t \
+             WHERE EXISTS (SELECT 1 FROM post_tag pt JOIN post p ON p.id = pt.post_id \
+                           WHERE pt.tag_id = t.id AND p.deleted = FALSE)",
+        )
+        .fetch_one(&pool)
+        .await?;
 
         let tags = sqlx::query_as::<_, TagRow>(
             "SELECT t.id, t.name, COUNT(pt.post_id) as post_count \
              FROM tag t \
-             LEFT JOIN post_tag pt ON t.id = pt.tag_id \
+             JOIN post_tag pt ON t.id = pt.tag_id \
+             JOIN post p ON p.id = pt.post_id AND p.deleted = FALSE \
              GROUP BY t.id, t.name \
              ORDER BY post_count DESC, t.name ASC \
              LIMIT $1 OFFSET $2",
@@ -95,15 +105,22 @@ pub async fn list(
         }))
     } else {
         let pattern = format!("%{}%", search);
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tag WHERE name ILIKE $1")
-            .bind(&pattern)
-            .fetch_one(&pool)
-            .await?;
+        // Same rule as the unfiltered list: a tag is listed only while a live
+        // post carries it.
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tag t WHERE t.name ILIKE $1 \
+             AND EXISTS (SELECT 1 FROM post_tag pt JOIN post p ON p.id = pt.post_id \
+                         WHERE pt.tag_id = t.id AND p.deleted = FALSE)",
+        )
+        .bind(&pattern)
+        .fetch_one(&pool)
+        .await?;
 
         let tags = sqlx::query_as::<_, TagRow>(
             "SELECT t.id, t.name, COUNT(pt.post_id) as post_count \
              FROM tag t \
-             LEFT JOIN post_tag pt ON t.id = pt.tag_id \
+             JOIN post_tag pt ON t.id = pt.tag_id \
+             JOIN post p ON p.id = pt.post_id AND p.deleted = FALSE \
              WHERE t.name ILIKE $3 \
              GROUP BY t.id, t.name \
              ORDER BY post_count DESC, t.name ASC \

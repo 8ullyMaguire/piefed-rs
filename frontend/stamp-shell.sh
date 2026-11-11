@@ -15,7 +15,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-for f in dist/pkg/pyfedi.js dist/pkg/pyfedi_bg.wasm dist/pkg/pyfedi.css; do
+for f in dist/pkg/pyfedi.js dist/pkg/pyfedi_bg.wasm; do
   [ -s "$f" ] || { echo "missing $f — build the assets first"; exit 1; }
 done
 
@@ -34,7 +34,7 @@ else
   exit 1
 fi
 
-STAMP=$({ cat dist/pkg/pyfedi.js dist/pkg/pyfedi_bg.wasm dist/pkg/pyfedi.css; \
+STAMP=$({ cat dist/pkg/pyfedi.js dist/pkg/pyfedi_bg.wasm; \
           find public -type f -exec cat {} +; } | sha256sum | cut -c1-12)
 
 sed "s/__BUILD__/$STAMP/g" index.html > dist/index.html

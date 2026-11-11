@@ -304,6 +304,16 @@ pub struct AlphaSite {
     pub site: SiteInfo,
     #[serde(default)]
     pub version: String,
+    /// `/api/alpha/site`'s `admins` — the accounts `about.html:19-20` names on
+    /// the "Team" line.
+    #[serde(default)]
+    pub admins: Vec<SiteAdmin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SiteAdmin {
+    pub id: i64,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

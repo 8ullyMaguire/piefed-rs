@@ -38,12 +38,11 @@ say "frontend assets (Leptos CSR: JS + wasm + Tailwind CSS)"
 export PATH=$H/.local/share/cargo/bin:$H/.local/bin:$PATH
 FE_TARGET=$H/.cargo-target/piefed-frontend
 
-for t in wasm-bindgen tailwindcss; do
+for t in wasm-bindgen; do
   command -v "$t" >/dev/null || {
     echo "MISSING $t on PATH. It is not installed by this script:"
     echo "  rustup target add wasm32-unknown-unknown"
     echo "  wasm-bindgen: https://github.com/wasm-bindgen/wasm-bindgen/releases  (version MUST match Cargo.lock)"
-    echo "  tailwindcss:  https://github.com/tailwindlabs/tailwindcss/releases (standalone, linux-x64)"
     exit 1
   }
 done
@@ -64,11 +63,6 @@ echo "wasm-bindgen $CLI_WB matches Cargo.lock"
   mkdir -p dist/pkg
   wasm-bindgen --target web --no-typescript --out-dir dist/pkg --out-name pyfedi \
     "$FE_TARGET/wasm32-unknown-unknown/release/ferrisfeed-frontend.wasm"
-  # The class names are Tailwind utilities written in src/*.rs, and the input
-  # file is versioned (it also carries the hand-written CSS for markdown post
-  # bodies). A generated /tmp input is what the frontend had before, and it is
-  # why the CSS was one import and nothing else.
-  tailwindcss -i styles.css -o dist/pkg/pyfedi.css
 )
 # dist/index.html is derived: it rewrites the shell's __BUILD__ stamp with
 # a hash of the assets, so a deploy changes the asset URLs and the edge

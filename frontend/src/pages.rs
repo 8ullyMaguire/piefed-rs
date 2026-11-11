@@ -1058,13 +1058,15 @@ pub fn PostPage() -> impl IntoView {
                     })}
 
                     {move || comment_error.get().map(|e| view! {
-                        <p class="mt-2 text-sm text-red-300" role="alert">{e}</p>
+                        <div class="alert alert-danger mt-2" role="alert">{e}</div>
                     })}
 
                     {render_load(comments, move |list| {
                         if list.comments.is_empty() {
                             view! {
-                                <p class="py-6 text-sm text-slate-500">"No comments yet."</p>
+                                // `community/community_moderate_comments.html:47` — the same
+                                // sentence pyfedi prints when the thread is empty.
+                                <p class="mt-4">"No comments yet."</p>
                             }.into_any()
                         } else {
                             let can_reply = Signal::derive(move || auth.is_logged_in());
@@ -1246,132 +1248,188 @@ pub fn Submit() -> impl IntoView {
     });
 
     view! {
-        <h1 class="border-b border-slate-800 py-4 text-xl font-semibold text-slate-100">"New post"</h1>
+        // `community/add_post.html` extends `post/post_edit.html`, and both sit
+        // in base.html's `div.row > main.col-12.col-lg-8.main_pane`.
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                // `community/add_post.html:3` — the page's own heading.
+                <h1 class="mt-2">"Create post"</h1>
 
-        // `move ||`: without it this is evaluated once, while the session is
-        // still resolving, and the notice stays for a signed-in user.
-        {move || (!auth.is_logged_in()).then(|| view! {
-            <div class="my-4 rounded border border-slate-800 bg-slate-900/50 px-4 py-3 text-sm text-slate-300">
-                "You need an account to post. "
-                <A href="/login" attr:class="text-emerald-400 hover:underline">"Log in"</A>
-                " or "
-                <A href="/register" attr:class="text-emerald-400 hover:underline">"register"</A>
-                "."
-            </div>
-        })}
+                // `move ||`: without it this is evaluated once, while the session
+                // is still resolving, and the notice stays for a signed-in user.
+                {move || (!auth.is_logged_in()).then(|| view! {
+                    <div class="alert alert-secondary mt-3" role="alert">
+                        "You need an account to post. "
+                        <A href="/login" attr:class="alert-link">"Log in"</A>
+                        " or "
+                        <A href="/register" attr:class="alert-link">"register"</A>
+                        "."
+                    </div>
+                })}
 
-        {move || render_load(communities, move |list| {
-            if list.communities.is_empty() {
-                view! {
-                    <EmptyState
-                        title="No community to post in".to_string()
-                        hint="Posts live in communities, and this instance has none yet. Create one first.".to_string()
-                        action_href="/communities".to_string()
-                        action_label="Create a community".to_string()
-                    />
-                }.into_any()
-            } else {
-                view! {
-                    <form class="mt-4 space-y-3" on:submit=move |ev| submit.run(ev)>
-                        <label class="block">
-                            <span class="text-xs text-slate-400">"Find a community (optional)"</span>
-                            <input
-                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                placeholder="type part of a name…"
-                                prop:value=move || search.get()
-                                on:input=move |ev| search.set(event_target_value(&ev))
+                {move || render_load(communities, move |list| {
+                    if list.communities.is_empty() {
+                        view! {
+                            <EmptyState
+                                title="No community to post in".to_string()
+                                hint="Posts live in communities, and this instance has none yet. Create one first.".to_string()
+                                action_href="/communities".to_string()
+                                action_label="Create a community".to_string()
                             />
-                        </label>
-                        <label class="block">
-                            <span class="text-xs text-slate-400">"Community"</span>
-                            <select
-                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                prop:value=move || selected.get()
-                                on:change=move |ev| selected.set(event_target_value(&ev))
-                            >
-                                {move || options().into_iter().map(|c| view! {
-                                    <option value=c.name.clone()>{format!("/c/{} — {}", c.name, c.title)}</option>
-                                }).collect_view()}
-                            </select>
-                            {move || {
-                                let q = search.get();
-                                let empty = options().is_empty();
-                                (empty && !q.trim().is_empty() && found.get().is_some()).then(|| view! {
-                                    <span class="mt-1 block text-[11px] text-amber-300">
-                                        {format!("No community matches \"{q}\".")}
-                                    </span>
-                                })
-                            }}
-                        </label>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <form class="mt-4" on:submit=move |ev| submit.run(ev)>
+                                // Not pyfedi's field: it has one `communities` select
+                                // filled from the side pane's community picker. This
+                                // instance has few communities, so the picker is a
+                                // filter in front of the same select.
+                                <div class="mb-3">
+                                    <label class="form-label" for="community_filter">
+                                        "Find a community (optional)"
+                                    </label>
+                                    <input
+                                        class="form-control"
+                                        id="community_filter"
+                                        name="community_filter"
+                                        type="text"
+                                        placeholder="type part of a name…"
+                                        prop:value=move || search.get()
+                                        on:input=move |ev| search.set(event_target_value(&ev))
+                                    />
+                                    <small class="field_hint">"Filters the list below."</small>
+                                </div>
+                                // `post_edit.html` `render_field(form.communities)` —
+                                // bootstrap5 renders `div.mb-3 > label.form-label` +
+                                // `select.form-control.form-select`.
+                                <div class="mb-3 required">
+                                    <label class="form-label" for="communities">"Community"</label>
+                                    <select
+                                        class="form-control form-select"
+                                        id="communities"
+                                        name="communities"
+                                        prop:value=move || selected.get()
+                                        on:change=move |ev| selected.set(event_target_value(&ev))
+                                    >
+                                        {move || options().into_iter().map(|c| view! {
+                                            <option value=c.name.clone()>{format!("/c/{} — {}", c.name, c.title)}</option>
+                                        }).collect_view()}
+                                    </select>
+                                    {move || {
+                                        let q = search.get();
+                                        let empty = options().is_empty();
+                                        (empty && !q.trim().is_empty() && found.get().is_some()).then(|| view! {
+                                            <div class="text-danger small mt-1">
+                                                {format!("No community matches \"{q}\".")}
+                                            </div>
+                                        })
+                                    }}
+                                </div>
 
-                        {move || (!warnings().is_empty()).then(|| view! {
-                            <ul class="space-y-1">
-                                {warnings().into_iter().map(|w| view! {
-                                    <li class="rounded border border-amber-900 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">{w}</li>
-                                }).collect_view()}
-                            </ul>
-                        })}
+                                // A community's posting warning, as the alert pyfedi
+                                // shows on the community page
+                                // (`community/community.html`): this instance's
+                                // vocabulary, not a bespoke box.
+                                {move || (!warnings().is_empty()).then(|| view! {
+                                    <div class="alert alert-warning" role="alert">
+                                        {warnings().into_iter().map(|w| view! {
+                                            <p class="mb-1">{w}</p>
+                                        }).collect_view()}
+                                    </div>
+                                })}
 
-                        <label class="block">
-                            <span class="text-xs text-slate-400">"Title"</span>
-                            <input
-                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                prop:value=move || title.get()
-                                on:input=move |ev| title.set(event_target_value(&ev))
-                            />
-                        </label>
-                        <label class="block">
-                            <span class="text-xs text-slate-400">"Text (markdown)"</span>
-                            <textarea
-                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                rows="6"
-                                prop:value=move || body.get()
-                                on:input=move |ev| body.set(event_target_value(&ev))
-                            ></textarea>
-                        </label>
-                        <label class="block">
-                            <span class="text-xs text-slate-400">"Link (instead of, or as well as, text)"</span>
-                            <input
-                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                placeholder="https://…"
-                                prop:value=move || url.get()
-                                on:input=move |ev| url.set(event_target_value(&ev))
-                            />
-                        </label>
-                        <label class="block">
-                            <span class="text-xs text-slate-400">"Tags"</span>
-                            <input
-                                class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100"
-                                placeholder="space separated, # optional"
-                                prop:value=move || tags.get()
-                                on:input=move |ev| tags.set(event_target_value(&ev))
-                            />
-                            <span class="mt-1 block text-[11px] text-slate-500">
-                                "Pre-filled with this community's default hashtag; replace it with your own."
-                            </span>
-                        </label>
-                        <label class="flex items-center gap-2 text-sm text-slate-300">
-                            <input
-                                type="checkbox"
-                                prop:checked=move || nsfw.get()
-                                on:change=move |ev| nsfw.set(event_target_checked(&ev))
-                            />
-                            "Not safe for work"
-                        </label>
+                                // `post_edit.html`'s fields, one `render_field` each:
+                                // `div.mb-3 > label.form-label + input.form-control`.
+                                <div class="mb-3 required">
+                                    <label class="form-label" for="title">"Title"</label>
+                                    <input
+                                        class="form-control"
+                                        id="title"
+                                        name="title"
+                                        type="text"
+                                        prop:value=move || title.get()
+                                        on:input=move |ev| title.set(event_target_value(&ev))
+                                    />
+                                </div>
+                                <div class="mb-3">
+                                    <label class="form-label" for="body">"Body"</label>
+                                    <textarea
+                                        class="form-control"
+                                        id="body"
+                                        name="body"
+                                        rows="6"
+                                        prop:value=move || body.get()
+                                        on:input=move |ev| body.set(event_target_value(&ev))
+                                    ></textarea>
+                                </div>
+                                <div class="mb-3">
+                                    <label class="form-label" for="link_url">"URL"</label>
+                                    <input
+                                        class="form-control"
+                                        id="link_url"
+                                        name="link_url"
+                                        type="text"
+                                        placeholder="https://…"
+                                        prop:value=move || url.get()
+                                        on:input=move |ev| url.set(event_target_value(&ev))
+                                    />
+                                </div>
+                                <div class="mb-3">
+                                    <label class="form-label" for="tags">"Tags"</label>
+                                    <input
+                                        class="form-control"
+                                        id="tags"
+                                        name="tags"
+                                        type="text"
+                                        placeholder="space separated, # optional"
+                                        prop:value=move || tags.get()
+                                        on:input=move |ev| tags.set(event_target_value(&ev))
+                                    />
+                                    <small class="field_hint">
+                                        "Pre-filled with this community's default hashtag; replace it with your own."
+                                    </small>
+                                </div>
 
-                        {move || error.get().map(|e| view! {
-                            <p class="text-sm text-red-300" role="alert">{e}</p>
-                        })}
+                                // `post_edit.html:319` — `fieldset#post_more_options`
+                                // carries the switches, NSFW among them.
+                                <fieldset id="post_more_options" class="mt-4 mb-4 coolfieldset collapsed">
+                                    <legend class="w-auto">"More options"</legend>
+                                    <div class="mb-3 form-check">
+                                        <input
+                                            type="checkbox"
+                                            class="form-check-input"
+                                            id="nsfw"
+                                            name="nsfw"
+                                            prop:checked=move || nsfw.get()
+                                            on:change=move |ev| nsfw.set(event_target_checked(&ev))
+                                        />
+                                        <label class="form-check-label" for="nsfw">
+                                            "Not safe for work"
+                                        </label>
+                                    </div>
+                                </fieldset>
 
-                        <button
-                            type="submit"
-                            class="rounded bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-                            disabled=move || busy.get()
-                        >{move || if busy.get() { "Posting…" } else { "Post" }}</button>
-                    </form>
-                }.into_any()
-            }
-        })}
+                                {move || error.get().map(|e| view! {
+                                    <div class="alert alert-danger" role="alert">{e}</div>
+                                })}
+
+                                // `{{ render_field(form.submit) }}`.
+                                <div class="mb-3">
+                                    <input
+                                        class="btn btn-primary"
+                                        id="submit"
+                                        name="submit"
+                                        type="submit"
+                                        value="Create post"
+                                        disabled=move || busy.get()
+                                    />
+                                </div>
+                            </form>
+                        }.into_any()
+                    }
+                })}
+            </main>
+        </div>
     }
 }
 
@@ -1717,35 +1775,50 @@ pub fn Tags() -> impl IntoView {
     let tags = state::loader(|| (), |_| async { api::fetch_tags().await });
 
     view! {
-        <h1 class="border-b border-slate-800 py-4 text-xl font-semibold text-slate-100">"Tags"</h1>
-        {render_load(tags, move |list| {
-            if list.tags.is_empty() {
-                view! {
-                    <EmptyState
-                        title="No tags yet".to_string()
-                        hint="Tags appear here as soon as a post is tagged — with a hashtag in the text, or in the tags field of the compose box.".to_string()
-                        action_href="/submit".to_string()
-                        action_label="Write a tagged post".to_string()
-                    />
-                }.into_any()
-            } else {
-                let total = list.total;
-                view! {
-                    <div class="mt-4 flex flex-wrap gap-2">
-                        {list.tags.into_iter().map(|tag| {
-                            let href = format!("/tags/{}", tag.name);
-                            view! {
-                                <A href=href attr:class="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-slate-200 hover:border-emerald-700 hover:text-emerald-300">
-                                    {format!("#{}", tag.name)}
-                                    <span class="ml-2 text-xs text-slate-500">{tag.post_count}</span>
-                                </A>
-                            }
-                        }).collect_view()}
-                    </div>
-                    <p class="mt-4 text-xs text-slate-500">{format!("{total} tags")}</p>
-                }.into_any()
-            }
-        })}
+        // `tag/tag_cloud.html:10-19` — the page frame and heading, and `:53-70`
+        // — the Tag List tab's table. The Tag Cloud tab is not ported: it is a
+        // 3D canvas built by `static/js/tag_cloud.js` from a co-occurrence
+        // matrix the API does not publish.
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                <h1 class="mt-2">"Tags"</h1>
+                {render_load(tags, move |list| {
+                    if list.tags.is_empty() {
+                        // `tag/tag_cloud.html:138-140`.
+                        view! { <p class="mt-4">"There are no tags to display"</p> }.into_any()
+                    } else {
+                        let total = list.total;
+                        view! {
+                            <div class="table-responsive-md mt-4">
+                                <table class="tags_table table table-striped table-hover text-center">
+                                    <caption class="visually-hidden">"Tags"</caption>
+                                    <thead>
+                                        <tr>
+                                            <th>"Tag"</th>
+                                            <th>"Number of Posts"</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {list.tags.into_iter().map(|tag| {
+                                            let href = format!("/tags/{}", tag.name);
+                                            view! {
+                                                <tr>
+                                                    <td>
+                                                        <A href=href>{format!("#{}", tag.name)}</A>
+                                                    </td>
+                                                    <td>{tag.post_count}</td>
+                                                </tr>
+                                            }
+                                        }).collect_view()}
+                                    </tbody>
+                                </table>
+                                <p class="mt-4 text-muted">{format!("{total} tags")}</p>
+                            </div>
+                        }.into_any()
+                    }
+                })}
+            </main>
+        </div>
     }
 }
 
@@ -1807,54 +1880,75 @@ pub fn TagPage() -> impl IntoView {
 pub fn About() -> impl IntoView {
     let site = use_context::<Site>();
     let counts = state::loader(|| (), |_| async { api::instance_counts().await });
+    // `templates/about.html` — a prose page, not a table of fields. What this
+    // instance serves decides which sentences it can print. Upstream also states
+    // the creation date, the monthly-active users, the number of source domains
+    // and a contact address; `/api/alpha/site` publishes none of those four, and
+    // a made-up number here would be a lie on a page whose whole job is to
+    // describe the instance truthfully, so those clauses are absent.
     view! {
-        <h1 class="py-4 text-xl font-semibold text-slate-100">"About this instance"</h1>
-        {move || site.and_then(|s| s.load.get()).and_then(|l| l.ok()).map(|s| view! {
-            <dl class="max-w-prose space-y-2 text-sm">
-                <div class="flex gap-2">
-                    <dt class="w-32 text-slate-500">"Name"</dt>
-                    <dd class="text-slate-200">{s.site.name.clone()}</dd>
-                </div>
-                <div class="flex gap-2">
-                    <dt class="w-32 text-slate-500">"Version"</dt>
-                    <dd class="text-slate-200">{s.version.clone()}</dd>
-                </div>
-                <div class="flex gap-2">
-                    <dt class="w-32 text-slate-500">"Registration"</dt>
-                    <dd class="text-slate-200">{s.site.registration_mode.clone()}</dd>
-                </div>
-                <div class="flex gap-2">
-                    <dt class="w-32 text-slate-500">"Description"</dt>
-                    <dd class="text-slate-200">
-                        {if s.site.description.trim().is_empty() { "—".to_string() } else { s.site.description.clone() }}
-                    </dd>
-                </div>
-            </dl>
-        })}
-        <div class="mt-4 text-sm text-slate-400">
-            {move || counts.get().and_then(|c| c.ok()).map(|c| view! {
-                <p>{format!("{} users · {} communities · {} posts · {} comments",
-                    c.users, c.communities, c.posts, c.comments)}</p>
-            })}
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                {move || site.and_then(|s| s.load.get()).and_then(|l| l.ok()).map(|s| {
+                    let name = s.site.name.clone();
+                    let description = s.site.description.clone();
+                    let admins: Vec<String> = s.admins.iter().map(|a| a.name.clone()).collect();
+                    view! {
+                        // `about.html:10`.
+                        <h1 class="mt-2">{format!("About {name}")}</h1>
+                        // `about.html:11-18`, the clauses this instance can
+                        // answer: how many accounts, how many communities, how
+                        // many posts.
+                        <p>
+                            "This site is a "
+                            <a href="https://join.piefed.social/">"PieFed"</a>
+                            " instance. "
+                            {move || counts.get().and_then(|c| c.ok()).map(|c| view! {
+                                <>
+                                    {format!("It is home to {} users. In {} communities we discussed {} posts.", c.users, c.communities, c.posts)}
+                                </>
+                            })}
+                        </p>
+                        // `about.html:19-20`.
+                        <h2>"Team"</h2>
+                        <p>
+                            "This instance is administered by "
+                            {admins.into_iter().map(|a| {
+                                let href = format!("/u/{a}");
+                                view! { <a href=href>{a}</a> }
+                            }).collect_view()}
+                            "."
+                        </p>
+                        // `about.html:31-32` — "About Us" is the site description,
+                        // shown only when there is one.
+                        {(!description.trim().is_empty()).then(|| view! {
+                            <>
+                                <h2>"About Us"</h2>
+                                <p>{description}</p>
+                            </>
+                        })}
+                        // The footer that used to sit here (`/api/alpha/site`,
+                        // `/api/v3/site`, the version, the registration mode) is
+                        // not pyfedi's about page; it lives on the API and in
+                        // `/api/alpha/site`, where a reader who wants it can go.
+                        <p class="mt-4"><small class="text-muted">{format!("piefed-rs {}", s.version.clone())}</small></p>
+                    }
+                })}
+            </main>
         </div>
-        <p class="mt-6 max-w-prose text-sm text-slate-400">
-            "A Rust port of PieFed: Axum and PostgreSQL behind a Leptos client, speaking ActivityPub to the wider fediverse."
-        </p>
-        <p class="mt-2 text-xs text-slate-600">
-            <a class="hover:text-slate-400" href="/api/alpha/site">"/api/alpha/site"</a>
-            " · "
-            <a class="hover:text-slate-400" href="/api/v3/site">"/api/v3/site"</a>
-        </p>
     }
 }
 
 #[component]
 pub fn NotFound() -> impl IntoView {
     view! {
-        <div class="py-16 text-center">
-            <h1 class="text-2xl font-semibold text-slate-200">"Not found"</h1>
-            <p class="mt-2 text-sm text-slate-400">"That page does not exist on this instance."</p>
-            <A href="/" attr:class="mt-4 inline-block text-sm text-emerald-400 hover:underline">"Back to the feed"</A>
+        // `errors/404.html:1-4` — two sentences, no custom card.
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                <p>"Oops, something is broken!"</p>
+                <p>"The page your browser tried to load could not be found."</p>
+                <p><A href="/">"Back to the feed"</A></p>
+            </main>
         </div>
     }
 }

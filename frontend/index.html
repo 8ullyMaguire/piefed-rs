@@ -18,12 +18,6 @@
          resolve without rewriting pyfedi's file. -->
     <link rel="stylesheet" href="/bootstrap/static/css/bootstrap.min.css?v=__BUILD__">
     <link rel="stylesheet" href="/static/styles.css?v=__BUILD__">
-
-    <!-- The only stylesheet of ours left: pages not yet ported (post page,
-         comments, forms) are still written in Tailwind utilities. Loaded after
-         pyfedi's so a utility always wins its property, and it carries the
-         .prose rules for markdown post bodies. -->
-    <link rel="stylesheet" href="/pkg/pyfedi.css?v=__BUILD__">
     <link rel="modulepreload" href="/pkg/pyfedi_bg.wasm?v=__BUILD__">
 
     <!-- Bootstrap 5.3 colour mode, set before first paint so a dark-preferring
