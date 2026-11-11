@@ -351,6 +351,10 @@ pub fn build_router(pool: PgPool) -> Router {
         .nest("/modlog", modlog_routes)
         .nest("/admin", admin_routes)
         .nest("/instances", instance_routes)
+        // `main/routes.py:1315` serves `/statistics` as a page; this is that
+        // page's query. A sibling of `/instances`, not a child of it: the
+        // reference URL has no `instances` segment.
+        .route("/statistics", get(instance::statistics))
         .nest("/hashtags", hashtag_routes)
         .nest("/settings", user_settings_routes)
         .nest("/alpha", alpha_site_comm::router())

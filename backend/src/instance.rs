@@ -200,17 +200,98 @@ pub async fn refresh_local_activity(pool: &PgPool) -> AppResult<()> {
         let month = active_month(&mut tx).await?;
         let half = active_half_year(&mut tx).await?;
         sqlx::query(
-            "UPDATE instance SET active_1mo = $2, active_6mo = $3, updated_at = now() \
+            "UPDATE instance SET active_1mo = $2, active_6mo = $3, version = $4, \
+                                updated_at = now() \
              WHERE domain = $1",
         )
         .bind(&domain)
         .bind(month as i32)
         .bind(half as i32)
+        // `main/routes.py:1330` writes `version = VERSION` in the same branch:
+        // the row is the instance's advertisement of itself, so its version is
+        // refreshed wherever its counts are.
+        .bind(env!("CARGO_PKG_VERSION"))
         .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;
     Ok(())
+}
+
+// ===========================================================================
+// GET /api/statistics — the instance table `/statistics` renders
+// ===========================================================================
+#[derive(Debug, Deserialize)]
+pub struct StatisticsParams {
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+    /// pyfedi's `software` argument, matched case-insensitively against the
+    /// whole value (`main/routes.py:1335-1338`).
+    pub software: Option<String>,
+}
+
+/// `main/routes.py:1318-1353`.
+///
+/// Two differences from `/api/instances` are the point of the endpoint, so they
+/// live here and not as flags on that one:
+///
+/// * the filters — `gone_forever = false AND active_1mo IS NOT NULL AND
+///   active_1mo > 0` — are what make the page a list of *live* instances rather
+///   than of every host ever seen;
+/// * the order is `active_1mo DESC`, the page's own sort.
+///
+/// `software` is compared with `LOWER(software) = LOWER($1)`, not `ILIKE
+/// '%…%'`: upstream lowercases the argument and compares for equality, so
+/// `software=pie` is an empty list there and must be one here.
+pub async fn statistics(
+    State(pool): State<PgPool>,
+    Query(params): Query<StatisticsParams>,
+) -> AppResult<Json<InstanceListResponse>> {
+    let per_page = params.per_page.unwrap_or(100).max(1).min(200);
+    let page = params.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * per_page;
+
+    if let Err(e) = refresh_local_activity(&pool).await {
+        tracing::warn!("could not refresh this instance's activity counts: {e}");
+    }
+
+    let software = params
+        .software
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM instance i \
+         WHERE i.gone_forever = FALSE AND i.active_1mo IS NOT NULL AND i.active_1mo > 0 \
+           AND ($1::text IS NULL OR LOWER(i.software) = $1)",
+    )
+    .bind(&software)
+    .fetch_one(&pool)
+    .await?;
+
+    let rows = sqlx::query_as::<_, InstanceRow>(
+        "SELECT i.id, i.domain, i.software, i.version, i.active_1mo, i.active_6mo, \
+                i.last_seen, i.failures, i.dormant, i.gone_forever, i.created_at \
+         FROM instance i \
+         WHERE i.gone_forever = FALSE AND i.active_1mo IS NOT NULL AND i.active_1mo > 0 \
+           AND ($1::text IS NULL OR LOWER(i.software) = $1) \
+         ORDER BY i.active_1mo DESC, i.domain ASC \
+         LIMIT $2 OFFSET $3",
+    )
+    .bind(&software)
+    .bind(per_page)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
+
+    Ok(Json(InstanceListResponse {
+        instances: rows,
+        total,
+        page,
+        per_page,
+    }))
 }
 
 pub async fn list_instances(

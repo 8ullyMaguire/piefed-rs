@@ -1939,6 +1939,209 @@ pub fn About() -> impl IntoView {
     }
 }
 
+/// `templates/statistics.html` — the estate-wide instance table: who is alive,
+/// how many locals each one has active this month, and on what software.
+///
+/// Every class and every cell's formatting comes from that template:
+/// `h1` with no class (`:8`), the `mb-3 d-flex gap-3 align-items-center` form
+/// (`:9`) whose `<select>` carries `submit_on_change` (`:10`) and whose options
+/// are *capitalised* while the query string is lowercased (`:12-18`), the
+/// `table-responsive-md mt-4` wrapper that also holds the empty message
+/// (`:22-50`), `numberformat` on the count (`:39`), `localize_datetime` on
+/// "Last seen" (`:40`), `| lower` on software (`:41`) and `shorten(15)` on the
+/// version (`:42`).
+#[component]
+pub fn Statistics() -> impl IntoView {
+    let params = use_query_map();
+    // `main/routes.py:1322-1325`: the title is built from the raw argument, so
+    // the heading echoes what was submitted, not its lowercased form.
+    let heading = RwSignal::new(
+        params.with_untracked(|p| p.get("software")).unwrap_or_default(),
+    );
+    let page = RwSignal::new(
+        params
+            .with_untracked(|p| p.get("page").and_then(|v| v.parse::<i64>().ok()))
+            .unwrap_or(1),
+    );
+    let page_load = state::loader(
+        move || (heading.get().to_lowercase(), page.get()),
+        move |(sw, p): (String, i64)| async move { api::fetch_statistics(Some(&sw), p).await },
+    );
+
+    let title = move || {
+        let sw = heading.get();
+        if sw.is_empty() {
+            "Statistics".to_string()
+        } else {
+            format!("Statistics for {sw}")
+        }
+    };
+
+    view! {
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                <h1>{title}</h1>
+
+                // `:9-21`. The values are the template's, capitalised as written
+                // there — "Peertube", not "PeerTube", which is the label's job.
+                <form method="get" class="mb-3 d-flex gap-3 align-items-center">
+                    <select
+                        name="software"
+                        class="form-select submit_on_change"
+                        on:change=move |ev| {
+                            heading.set(event_target_value(&ev));
+                            page.set(1);
+                        }
+                    >
+                        <option value="" selected=move || heading.get().is_empty()>
+                            "All software"
+                        </option>
+                        {[
+                            ("PieFed", "PieFed"),
+                            ("Lemmy", "Lemmy"),
+                            ("Mbin", "Mbin"),
+                            ("Mastodon", "Mastodon"),
+                            ("Pixelfed", "Pixelfed"),
+                            ("Peertube", "PeerTube"),
+                            ("NodeBB", "NodeBB"),
+                        ]
+                            .into_iter()
+                            .map(|(value, label)| {
+                                let chosen = value.to_lowercase();
+                                view! {
+                                    <option
+                                        value=value
+                                        selected=move || heading.get().to_lowercase() == chosen
+                                    >
+                                        {label}
+                                    </option>
+                                }
+                            })
+                            .collect_view()}
+                    </select>
+                    <input type="submit" name="submit_form" value="Search" class="btn btn-primary" />
+                </form>
+
+                {move || render_load(page_load, move |list| {
+                    // `:22` — one wrapper for both branches, as in the template.
+                    let body = if list.instances.is_empty() {
+                        // `:47-49`.
+                        view! { <p>"There are no instances to show."</p> }.into_any()
+                    } else {
+                        view! {
+                            <table class="table table-responsive">
+                                <thead>
+                                    <tr>
+                                        <th>"Instance"</th>
+                                        <th>"Monthly active users"</th>
+                                        <th>"Last seen"</th>
+                                        <th>"Software"</th>
+                                        <th>"Version"</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {list.instances.into_iter().map(|i| {
+                                        // `:37-38` — the domain links to this
+                                        // instance's page for it; the second link
+                                        // opens the site itself.
+                                        let instance_href = format!("/instance/{}", i.domain);
+                                        let external = format!("https://{}", i.domain);
+                                        // `:40` — a missing `last_seen` renders
+                                        // empty rather than inventing a phrase.
+                                        let seen = i
+                                            .last_seen
+                                            .as_deref()
+                                            .map(api::diff_for_humans)
+                                            .unwrap_or_default();
+                                        let software = i
+                                            .software
+                                            .as_deref()
+                                            .map(str::to_lowercase)
+                                            .unwrap_or_default();
+                                        let version = i
+                                            .version
+                                            .as_deref()
+                                            .map(|v| api::shorten(v, 15))
+                                            .unwrap_or_default();
+                                        view! {
+                                            <tr>
+                                                <td>
+                                                    <a
+                                                        href=instance_href
+                                                        rel="ugc noopener nofollow noindex noreferrer"
+                                                    >
+                                                        {i.domain.clone()}
+                                                    </a>
+                                                    " "
+                                                    <a
+                                                        href=external
+                                                        rel="noopener nofollow noindex noreferrer"
+                                                    >
+                                                        <span class="fe fe-external"></span>
+                                                    </a>
+                                                </td>
+                                                <td>{api::number_format(i.active_1mo.unwrap_or(0) as i64)}</td>
+                                                <td>{seen}</td>
+                                                <td>{software}</td>
+                                                <td>{version}</td>
+                                            </tr>
+                                        }
+                                    }).collect_view()}
+                                </tbody>
+                            </table>
+                        }.into_any()
+                    };
+                    view! { <div class="table-responsive-md mt-4">{body}</div> }.into_any()
+                })}
+
+                // `:51-62`. The reference's own links point at `/modlog`
+                // (`main/routes.py:1347-1348` calls `url_for('main.modlog')`,
+                // which is an upstream bug); these point at this page with the
+                // same two arguments, `page` and `software`, which is what the
+                // template's `prev_url`/`next_url` are meant to be.
+                <nav aria-label="Pagination" class="mt-4" role="navigation">
+                    {move || {
+                        let p = page.get();
+                        let sw = heading.get().to_lowercase();
+                        let mut items = Vec::new();
+                        let list = page_load.get();
+                        let pages = list
+                            .as_ref()
+                            .and_then(|r| r.as_ref().ok())
+                            .map(|l| (l.total + l.per_page - 1) / l.per_page.max(1))
+                            .unwrap_or(1);
+                        if p > 1 {
+                            items.push(view! {
+                                <a
+                                    href=format!("/statistics?page={}&software={}", p - 1, sw)
+                                    class="btn btn-primary"
+                                    rel="nofollow"
+                                >
+                                    <span aria-hidden="true">"←"</span>
+                                    " Previous page"
+                                </a>
+                            }.into_any());
+                        }
+                        if p < pages {
+                            items.push(view! {
+                                <a
+                                    href=format!("/statistics?page={}&software={}", p + 1, sw)
+                                    class="btn btn-primary"
+                                    rel="nofollow"
+                                >
+                                    "Next page "
+                                    <span aria-hidden="true">"→"</span>
+                                </a>
+                            }.into_any());
+                        }
+                        items
+                    }}
+                </nav>
+            </main>
+        </div>
+    }
+}
+
 #[component]
 pub fn NotFound() -> impl IntoView {
     view! {
