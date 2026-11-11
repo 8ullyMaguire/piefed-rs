@@ -654,10 +654,14 @@ pub async fn create_comment(
     .fetch_one(&pool)
     .await?;
 
-    // Update parent comment's child_count if this is a reply
-    if let Some(pid) = parent_id {
-        sqlx::query("UPDATE post_reply SET child_count = child_count + 1 WHERE id = $1")
-            .bind(pid)
+    // Every ancestor counts the reply, not just its parent. pyfedi increments
+    // `child_count` for the whole `in_reply_to.path` on insert
+    // (`app/models.py:2989-2993`) and decrements the same set on delete
+    // (`app/shared/reply.py:255-257`), so a grandparent knows the size of the
+    // subtree it holds — which is the number its collapsed reply shows.
+    if parent_id.is_some() && !path.is_empty() {
+        sqlx::query("UPDATE post_reply SET child_count = child_count + 1 WHERE id = ANY($1::bigint[])")
+            .bind(&path)
             .execute(&pool)
             .await?;
     }
@@ -824,6 +828,29 @@ pub async fn delete_comment(
     .bind(comment_id)
     .execute(&pool)
     .await?;
+
+    // Every ancestor stops counting the reply (`app/shared/reply.py:255-257`:
+    // `child_count - 1 where id in reply.path[:-1]`). Without this a deleted
+    // reply leaves every ancestor one reply too high for good.
+    let ancestors: Vec<i64> = sqlx::query_scalar::<_, Vec<Option<i64>>>(
+        "SELECT COALESCE(path, ARRAY[]::bigint[]) FROM post_reply WHERE id = $1",
+    )
+    .bind(comment_id)
+    .fetch_optional(&pool)
+    .await?
+    .unwrap_or_default()
+    .into_iter()
+    .flatten()
+    .chain(existing.parent_id)
+    .collect();
+    if !ancestors.is_empty() {
+        sqlx::query(
+            "UPDATE post_reply SET child_count = GREATEST(child_count - 1, 0) WHERE id = ANY($1::bigint[])",
+        )
+        .bind(&ancestors)
+        .execute(&pool)
+        .await?;
+    }
 
     // Decrement reply_count on the post
     sqlx::query("UPDATE post SET reply_count = GREATEST(reply_count - 1, 0) WHERE id = $1")
