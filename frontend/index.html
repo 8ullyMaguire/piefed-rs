@@ -18,7 +18,11 @@
          resolve without rewriting pyfedi's file. -->
     <link rel="stylesheet" href="/bootstrap/static/css/bootstrap.min.css?v=__BUILD__">
     <link rel="stylesheet" href="/static/styles.css?v=__BUILD__">
-    <link rel="modulepreload" href="/pkg/pyfedi_bg.wasm?v=__BUILD__">
+    <!-- The wasm is fetched by wasm-bindgen's JS loader, not imported as a module script. `modulepreload`
+         makes Chromium demand a JavaScript MIME type and reject the correct `application/wasm`, which is the
+         console error a browser crawl of the live site reported on every page. `as=fetch` matches the loader's
+         own request, so the hint still warms the cache without mis-declaring the type. -->
+    <link rel="preload" href="/pkg/pyfedi_bg.wasm?v=__BUILD__" as="fetch" type="application/wasm" crossorigin="anonymous">
 
     <!-- Bootstrap 5.3 colour mode, set before first paint so a dark-preferring
          reader never sees a white flash. The logic is pyfedi's static/js/set_theme.js
