@@ -1991,6 +1991,7 @@ pub fn Statistics() -> impl IntoView {
                 <form method="get" class="mb-3 d-flex gap-3 align-items-center">
                     <select
                         name="software"
+                        aria-label="Software"
                         class="form-select submit_on_change"
                         on:change=move |ev| {
                             heading.set(event_target_value(&ev));
