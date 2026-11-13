@@ -639,8 +639,12 @@ pub fn Communities() -> impl IntoView {
                                         </td>
                                         // `:305-310` — the icon cell. No public media
                                         // route in this port yet, so the cell is empty
-                                        // rather than an <img> that 404s.
-                                        <td style="width: 46px"><a href=format!("/c/{name}")></a></td>
+                                        // rather than an <img> that 404s. The anchor that
+                                        // used to wrap the absent image is gone with it: an
+                                        // <a> with nothing inside is a focusable link with no
+                                        // accessible name, which axe reported on /communities
+                                        // ("Links must have discernible text", 2 nodes).
+                                        <td style="width: 46px"></td>
                                         <th scope="row" class="pl-0">
                                             <a href=format!("/c/{name}") aria-label=format!("Browse {name}")>{title}</a>
                                         </th>

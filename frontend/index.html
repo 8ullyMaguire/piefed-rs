@@ -7,6 +7,11 @@
     <meta name="theme-color" content="#007BBF">
     <meta name="color-scheme" content="light dark">
     <title>PieFed</title>
+    <!-- One description for the shell. This is a client-rendered app, so the only description a
+         crawler or a chat unfurler ever sees is this one — a per-route description would be a promise
+         the architecture cannot keep (the same reasoning the whitebois shell writes down). axe and the
+         crawl both reported "no meta[name=description]" on all twelve crawled pages. -->
+    <meta name="description" content="PieFed — a federated link-aggregator and forum that speaks ActivityPub, so its threads show up in the wider fediverse.">
     <link rel="icon" type="image/png" sizes="32x32" href="/static/images/favicon-32x32.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/static/images/piefed_logo_full_t_300x300.svg">
 
@@ -18,6 +23,19 @@
          resolve without rewriting pyfedi's file. -->
     <link rel="stylesheet" href="/bootstrap/static/css/bootstrap.min.css?v=__BUILD__">
     <link rel="stylesheet" href="/static/styles.css?v=__BUILD__">
+    <!-- Ours, not pyfedi's: both files above are vendored verbatim, so a contrast fix cannot live in
+         them without breaking that claim. Measured on the live site with axe on 2026-11-13:
+
+           #btnGroupDrop1 ("Top", .btn-outline-secondary)  rgb(108,117,125) on the dark page
+           .author a                                       rgb(110,168,254) against rgb(222,226,230)
+                                                           — 1.85:1, i.e. colour is the only cue
+
+         Bootstrap's outline variant is a *light-mode* colour; in dark mode the muted secondary is the
+         readable one. And an in-text link below 3:1 needs a non-colour cue, which is an underline. -->
+    <style>
+      [data-bs-theme="dark"] .btn-outline-secondary { color: var(--bs-secondary-color, #adb5bd); }
+      p a, .author a, .post_teaser_body a, .teaser_body a { text-decoration: underline; text-underline-offset: 2px; }
+    </style>
     <!-- The wasm is fetched by wasm-bindgen's JS loader, not imported as a module script. `modulepreload`
          makes Chromium demand a JavaScript MIME type and reject the correct `application/wasm`, which is the
          console error a browser crawl of the live site reported on every page. `as=fetch` matches the loader's
@@ -45,16 +63,24 @@
 </head>
 <body class="d-flex flex-column">
     <!-- pyfedi's skip links (base.html:151-152): the two landmarks a keyboard
-         reader reaches first are the content and the side pane. -->
-    <a href="#outer_container" class="skip-link" role="navigation">Skip to main content</a>
-    <a href="#side_pane" class="skip-link" role="navigation">Go to side pane</a>
+         reader reaches first are the content and the side pane.
+
+         No `role="navigation"` on them. pyfedi has it, and axe reports what it costs: a role of
+         navigation on an <a> is not allowed ("aria-allowed-role"), it overrides the link role so the
+         anchor ends up with no accessible name ("link-name"), and two identical navigation landmarks
+         make the landmark list ambiguous ("landmark-unique"). The href already says what it is. -->
+    <a href="#outer_container" class="skip-link">Skip to main content</a>
+    <a href="#side_pane" class="skip-link">Go to side pane</a>
 
     <!-- app/templates/svg_sprites.html, inlined: pyfedi's templates reference
          these symbols with <use href="#smiley">. -->
     <svg width="0" height="0" class="hidden">
       <symbol version="1.1" id="smiley" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" fill="currentColor">
         <defs id="defs2"></defs>
-        <g aria-label="&#9786;" id="text113">
+        <!-- `role="img"` because `aria-label` on a <g> with no role is prohibited (axe:
+             aria-prohibited-attr). The label is worth keeping: this sprite is instantiated with
+             <use href="#smiley"> wherever a post carries the emoji. -->
+        <g role="img" aria-label="&#9786;" id="text113">
           <path d="m 2.4924419,3.2887802 q 0,-0.30489 0.206705,-0.511595 0.211872,-0.211873 0.516762,-0.211873 0.299723,0 0.511595,0.211873 0.211873,0.206705 0.211873,0.511595 0,0.30489 -0.211873,0.516763 -0.211872,0.211872 -0.511595,0.211872 -0.30489,0 -0.516762,-0.211872 -0.206705,-0.217041 -0.206705,-0.516763 z m 2.986888,0 q 0,-0.30489 0.211873,-0.511595 0.211872,-0.211873 0.511595,-0.211873 0.299722,0 0.511595,0.211873 0.21704,0.206705 0.21704,0.511595 0,0.299722 -0.21704,0.516763 -0.211873,0.211872 -0.511595,0.211872 -0.30489,0 -0.516763,-0.211872 -0.206705,-0.217041 -0.206705,-0.516763 z m -5.426008,1.421097 q 0,-1.927524 1.359086,-3.28661 1.359086,-1.36425396 3.281443,-1.36425396 1.927524,0 3.281443,1.36425396 1.353918,1.359086 1.353918,3.28661 0,1.922358 -1.353918,3.276276 -1.353919,1.353918 -3.281443,1.353918 -1.922357,0 -3.281443,-1.353918 -1.359086,-1.353918 -1.359086,-3.276276 z m 0.69762897,0 q 0,1.63297 1.15238103,2.785351 1.157549,1.147213 2.790519,1.147213 1.638137,0 2.785351,-1.147213 1.15238,-1.152381 1.15238,-2.785351 0,-1.638137 -1.15238,-2.795686 -1.147214,-1.15754799 -2.785351,-1.15754799 -1.63297,0 -2.790519,1.15754799 -1.15238103,1.157549 -1.15238103,2.795686 z m 1.21956003,1.452104 0.594277,-0.366902 q 0.144694,0.222208 0.351399,0.423745 0.733803,0.733803 1.777664,0.733803 1.04386,0 1.777663,-0.733803 0.201538,-0.201537 0.351399,-0.428913 l 0.594277,0.37207 q -0.191202,0.289387 -0.449584,0.552936 -0.940508,0.93534 -2.273755,0.93534 -1.333248,0 -2.273756,-0.93534 -0.263549,-0.263549 -0.449584,-0.552936 z"></path>
         </g>
       </symbol>

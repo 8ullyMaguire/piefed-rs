@@ -733,7 +733,7 @@ pub fn PostCard(post: Post) -> impl IntoView {
                     // `lbw` is pyfedi's low-bandwidth variant (icon instead of a
                     // thumbnail image), which is the only one this port can render:
                     // the API publishes no image for a post.
-                    <div class="col_thumbnail thumbnail lbw" aria-hidden="true">
+                    <div class="col_thumbnail thumbnail lbw">
                         <a
                             class="post_link"
                             href=external.clone()
@@ -741,7 +741,11 @@ pub fn PostCard(post: Post) -> impl IntoView {
                             target="_blank"
                             aria-label="Follow link"
                         >
-                            <span class=if is_link { "fe fe-external fe-external-noimg" } else { "fe fe-reply" }></span>
+                            // The icon is decoration; the link is not. `aria-hidden` used to sit on the
+                            // wrapper, which hid a focusable link from assistive technology and is what
+                            // axe reports as aria-hidden-focus (5 nodes on the front page). It belongs
+                            // on the glyph.
+                            <span aria-hidden="true" class=if is_link { "fe fe-external fe-external-noimg" } else { "fe fe-reply" }></span>
                         </a>
                     </div>
                     <h3>
