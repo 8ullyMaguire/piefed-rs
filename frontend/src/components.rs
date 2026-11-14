@@ -1471,7 +1471,6 @@ pub fn CommentItem(
             })}
             {(!can_reply.get() && child_count > 0).then(|| view! { <span></span> })}
         </div>
-        <hr class="visually-hidden" />
     }
     .into_any()
 }
