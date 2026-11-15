@@ -406,6 +406,47 @@ pub async fn provision_local_actor(pool: &PgPool, kind: &str, id: i64) -> AppRes
     Ok(())
 }
 
+/// The URL this instance publishes for a local user — `ap_public_url` when the row
+/// has one, then `ap_profile_id`, and finally `{base}/u/{user_name}`.
+///
+/// Three columns can name the same actor and different writers fill different ones
+/// (`provision_local_actor` fills all three, a directly-provisioned fixture only the
+/// name). An empty string means the user does not exist.
+pub async fn user_public_url_for_id(pool: &PgPool, user_id: i64) -> AppResult<String> {
+    let row: Option<(Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT ap_public_url, ap_profile_id, user_name FROM \"user\" WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((public_url, profile_id, name)) = row else {
+        return Ok(String::new());
+    };
+    if let Some(url) = public_url.filter(|u| !u.is_empty()) {
+        return Ok(url);
+    }
+    if let Some(url) = profile_id.filter(|u| !u.is_empty()) {
+        return Ok(url);
+    }
+    Ok(format!("{}/u/{}", base_url(), name))
+}
+
+/// The `user.id` an actor URL names, local or remote. `ap_profile_id` is the column
+/// registration freezes the URL into; `ap_id` is the `name@domain` form a remote actor
+/// stores. Both are compared case-insensitively because a peer may publish either
+/// case and the column holds what the peer sent.
+pub async fn user_id_by_ap_id(pool: &PgPool, ap_id: &str) -> AppResult<Option<i64>> {
+    let url = ap_id.trim().to_lowercase();
+    Ok(sqlx::query_scalar(
+        r#"SELECT id FROM "user"
+           WHERE deleted = FALSE AND (LOWER(ap_profile_id) = $1 OR LOWER(ap_id) = $1 OR LOWER(ap_public_url) = $1)
+           LIMIT 1"#,
+    )
+    .bind(&url)
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// Find a local actor row by URL, returning (kind, id, name, ap_profile_id).
 pub async fn find_local_actor_by_url(
     pool: &PgPool,
@@ -2704,6 +2745,48 @@ pub async fn webfinger(
 
     let base = base_url();
 
+    // `acct:%name@host` is a shared blocklist, not a person: the `%` prefix is
+    // upstream's discriminator and is what lets a list and a user share a name
+    // (`app/activitypub/routes.py:78-88`). Checked first, or a list named after a user
+    // would answer with the user's actor and a peer would subscribe to the wrong thing.
+    if let Some(name) = username.strip_prefix('%') {
+        let blocklist: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM blocklist WHERE LOWER(machine_name) = $1 AND ap_id IS NULL",
+        )
+        .bind(name)
+        .fetch_optional(&pool)
+        .await?;
+        if blocklist.is_none() {
+            return Err(AppError::NotFound("Resource not found".into()));
+        }
+        let actor_url = format!("{}/b/{}", base, name);
+        let href = format!("{}/b/{}", base, name);
+        let webfinger_response = json!({
+            "subject": format!("acct:%{}@{}", name, my_domain),
+            "aliases": [actor_url],
+            "links": [
+                {
+                    "rel": "self",
+                    "type": "application/activity+json",
+                    "href": format!("{}/b/{}", base, name),
+                    "properties": {
+                        "https://www.w3.org/ns/activitystreams#type": "Blocklist"
+                    }
+                },
+                {
+                    "rel": "http://webfinger.net/rel/profile-page",
+                    "type": "text/html",
+                    "href": href
+                }
+            ]
+        });
+        return Ok((
+            StatusCode::OK,
+            [("content-type", "application/jrd+json; charset=utf-8")],
+            Json(webfinger_response),
+        ));
+    }
+
     // Try a user first, then a community
     let user: Option<(i64,)> = sqlx::query_as(
         r#"SELECT id FROM "user" WHERE LOWER(user_name) = $1 AND ap_id IS NULL AND deleted = FALSE AND banned = FALSE"#,
@@ -3304,18 +3387,51 @@ async fn handle_follow(
         .ok_or_else(|| AppError::BadRequest("Follow has no object id".into()))?
         .to_string();
 
+    let activity_id = activity
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // A Follow of a shared blocklist is a subscription to the list, not to a person
+    // or a community (pyfedi v1.9.0, `app/activitypub/routes.py:1027-1046`). It is
+    // checked before the local-actor lookup because a blocklist actor is not in the
+    // `user` or `community` table at all.
+    if let Some(blocklist) =
+        crate::blocklist::blocklist_actor_for_url(pool, &target_ap_id).await?
+    {
+        let follower = remote_actor
+            .ap_profile_id
+            .clone()
+            .or_else(|| remote_actor.ap_public_url.clone())
+            .unwrap_or_default();
+        crate::blocklist::handle_follow(
+            pool,
+            &blocklist,
+            &follower,
+            &activity_id,
+            remote_actor.ap_inbox_url.clone(),
+        )
+        .await?;
+        log_activity(
+            pool,
+            &activity_id,
+            "Follow",
+            remote_actor.instance_id,
+            false,
+            Some(activity),
+            "processed",
+        )
+        .await?;
+        return Ok(());
+    }
+
     let target = find_local_actor_by_url(pool, &target_ap_id).await?;
     let Some((kind, target_id, _name)) = target else {
         return Err(AppError::BadRequest(
             "Could not find target of Follow".into(),
         ));
     };
-
-    let activity_id = activity
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
 
     match kind.as_str() {
         "community" => {
@@ -3688,6 +3804,29 @@ async fn handle_undo(
             .and_then(|o| o.get("object"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        // Undoing a Follow of a shared blocklist is an unsubscribe: the membership row
+        // goes and the blocks it gave this user come back (`app/activitypub/routes.py:1214`).
+        if let Some(blocklist) =
+            crate::blocklist::blocklist_actor_for_url(pool, target_ap_id).await?
+        {
+            let follower = remote_actor
+                .ap_profile_id
+                .clone()
+                .or_else(|| remote_actor.ap_public_url.clone())
+                .unwrap_or_default();
+            crate::blocklist::handle_undo_follow(pool, &blocklist, &follower).await?;
+            log_activity(
+                pool,
+                &activity_id,
+                "Undo",
+                remote_actor.instance_id,
+                false,
+                Some(activity),
+                "processed",
+            )
+            .await?;
+            return Ok(());
+        }
         if let Some((kind, target_id, _)) = find_local_actor_by_url(pool, target_ap_id).await? {
             match kind.as_str() {
                 "community" => {
@@ -4883,11 +5022,44 @@ async fn handle_block(
             // here (upstream logs the same and returns), and a ban of one of ours is recorded
             // against their instance rather than applied to us.
             if !blocked_is_local && blocked_instance_id != Some(blocker_instance_id) {
-                tracing::debug!(
-                    site = %site,
-                    "inbound Block ignored: not a user of the signer's instance"
-                );
-                log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored").await?;
+                // A ban of a *third* instance's user. Upstream's auto-ban gate
+                // (`app/activitypub/routes.py:1712-1742`): normally this is another
+                // instance's moderation and not ours, but an admin who follows that
+                // instance and whose keyword filter matches this reason has said
+                // otherwise — adopt the ban, and record the marker that lets the
+                // instance's own Undo take it back.
+                if !crate::auto_ban::accepts(pool, blocker_instance_id, reason).await? {
+                    tracing::debug!(
+                        site = %site,
+                        "inbound Block ignored: not a user of the signer's instance"
+                    );
+                    log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "ignored").await?;
+                    return Ok(());
+                }
+                let applied = crate::auto_ban::apply(
+                    pool,
+                    blocked_id,
+                    blocker_instance_id,
+                    banned_until,
+                    _already_banned,
+                )
+                .await?;
+                if applied {
+                    crate::modlog::add_modlog_entry(
+                        pool,
+                        "ban_user",
+                        None,
+                        None,
+                        None,
+                        Some(actor.id),
+                        Some(blocked_id),
+                        reason,
+                        true,
+                    )
+                    .await
+                    .map_err(AppError::Database)?;
+                }
+                log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "processed").await?;
                 return Ok(());
             }
             sqlx::query(
@@ -5037,13 +5209,43 @@ async fn handle_undo_block(
             let Some(instance_id) = actor.instance_id else {
                 return Ok(false);
             };
-            sqlx::query("DELETE FROM instance_ban WHERE user_id = $1 AND instance_id = $2")
-                .bind(blocked_id)
-                .bind(instance_id)
-                .execute(pool)
-                .await?
-                .rows_affected()
-                > 0
+            // `Only reverse the ban if it was auto-applied because of this instance`
+            // (`app/activitypub/routes.py:1952-1958`): for a user of a third instance the
+            // marker is the whole authority this Undo has, and `reverse` both removes it
+            // and lifts the ban it caused. For the signer's own user the existing row is
+            // the record and removing it is the reversal.
+            let blocked_instance_id: Option<i64> =
+                sqlx::query_scalar("SELECT instance_id FROM \"user\" WHERE id = $1")
+                    .bind(blocked_id)
+                    .fetch_optional(pool)
+                    .await?;
+            if blocked_instance_id != Some(instance_id) {
+                let reversed = crate::auto_ban::reverse(pool, blocked_id, instance_id).await?;
+                if reversed {
+                    crate::modlog::add_modlog_entry(
+                        pool,
+                        "unban_user",
+                        None,
+                        None,
+                        None,
+                        Some(actor.id),
+                        Some(blocked_id),
+                        activity_reason(undo, Some(inner)).as_deref(),
+                        true,
+                    )
+                    .await
+                    .map_err(AppError::Database)?;
+                }
+                reversed
+            } else {
+                sqlx::query("DELETE FROM instance_ban WHERE user_id = $1 AND instance_id = $2")
+                    .bind(blocked_id)
+                    .bind(instance_id)
+                    .execute(pool)
+                    .await?
+                    .rows_affected()
+                    > 0
+            }
         }
         Some(target_url) => {
             let community_id: Option<i64> = sqlx::query_scalar(
@@ -5754,6 +5956,26 @@ async fn handle_delete(
         _ => "".to_string(),
     };
 
+    // A blocklist's owner deleting their list. The list itself is deleted by
+    // `Delete(Blocklist)` signed by the list actor; this is the same event sent by the
+    // person, and upstream accepts both (`app/activitypub/routes.py:1347`).
+    if let Some(blocklist) = crate::blocklist::blocklist_actor_for_url(pool, &ap_id).await? {
+        if blocklist.user_id == Some(remote_actor.id) {
+            crate::blocklist::handle_delete(pool, blocklist.id).await?;
+            log_activity(
+                pool,
+                &activity_id,
+                "Delete",
+                remote_actor.instance_id,
+                false,
+                Some(activity),
+                "processed",
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
     // Only delete if the actor is the author
     let post: Option<(i64, Option<i64>)> =
         sqlx::query_as("SELECT id, user_id FROM post WHERE ap_id = $1")
@@ -5949,6 +6171,43 @@ pub async fn inbox(
         .split_once('#')
         .map(|(u, _)| u.to_string())
         .unwrap_or_else(|| key_id.clone());
+
+    // A shared blocklist signs its own activities from `{base}/b/{name}`
+    // (pyfedi v1.9.0). Dispatch before the actor lookup: a blocklist is not a `user`
+    // row, so `find_or_create_remote_actor` would either invent a person with that
+    // name or refuse the activity — and an `Announce(Add)` from a list is the whole
+    // mechanism by which a subscriber learns a list changed.
+    if let Some(blocklist) =
+        crate::blocklist::blocklist_actor_for_url(&pool, &key_actor_url).await?
+    {
+        let outcome = crate::blocklist::handle_inbox_activity(
+            &pool,
+            &blocklist,
+            &payload,
+            &signature_header,
+            parts.uri.path(),
+            &body,
+            &headers,
+        )
+        .await;
+        let (status, code) = match &outcome {
+            Ok(true) => (StatusCode::OK, "processed"),
+            Ok(false) => (StatusCode::OK, "ignored"),
+            Err(_) => (StatusCode::BAD_REQUEST, "sig_failed"),
+        };
+        log_activity(
+            &pool,
+            &ap_id,
+            &activity_type,
+            source_instance_id,
+            false,
+            Some(&payload),
+            if outcome.is_ok() { code } else { "error" },
+        )
+        .await?;
+        outcome?;
+        return Ok((status, Json(json!({ "status": code }))));
+    }
 
     let mut actor_row: Option<RemoteActorRow> =
         find_or_create_remote_actor(&pool, &key_actor_url, None).await?;
@@ -6181,7 +6440,7 @@ pub fn signature_key_id(signature_header: &str) -> Option<String> {
 
 /// Fetch a remote actor document over HTTP (unauthenticated GET, as pyfedi
 /// does for initial actor discovery).
-async fn fetch_actor_json(url: &str) -> Result<Value, AppError> {
+pub async fn fetch_actor_json(url: &str) -> Result<Value, AppError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -6229,6 +6488,15 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/c/{name}/followers", get(community_followers))
         .route("/c/{name}/featured", get(community_featured))
         .route("/c/{name}/moderators", get(community_moderators))
+        // Shared blocklists (pyfedi v1.9.0, app/activitypub/routes.py:2966). The
+        // actor document answers both audiences: a peer gets the `Blocklist` actor,
+        // a browser gets the list itself — the same split `/b/` has upstream.
+        .route("/b/{actor}", get(crate::blocklist::actor_document))
+        .route("/b/{actor}/inbox", axum_post(inbox))
+        .route("/b/{actor}/outbox", get(crate::blocklist::outbox_document))
+        .route("/b/{actor}/following", get(crate::blocklist::following_document))
+        .route("/b/{actor}/followers", get(crate::blocklist::followers_document))
+        .route("/b/{actor}/moderators", get(crate::blocklist::moderators_document))
         // The FEP-044f quote authorization document. An `Accept` of a
         // `QuoteRequest` points its `result` here, and the peer dereferences it.
         .route("/quote_boost_auth", get(quote_boost_auth))

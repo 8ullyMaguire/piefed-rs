@@ -187,3 +187,10 @@ path = "integration/t0_quote_request_tests.rs"
 [dev-dependencies]
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", features = ["connect"] }
+
+# pyfedi v1.9.0: shared blocklists, TOTP two-factor, auto-ban. Each test is a
+# state machine rather than one observation — the negative arm is what shows the
+# rule ran rather than that the path was never taken.
+[[test]]
+name = "v190_tests"
+path = "integration/v190_tests.rs"

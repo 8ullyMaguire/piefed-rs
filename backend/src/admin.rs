@@ -1041,6 +1041,10 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/settings", get(get_settings).put(update_settings))
         .route("/users", get(list_users))
         .route("/users/{id}/ban", axum_post(ban_user))
+        .route(
+            "/user/{id}/reset_password",
+            axum_post(reset_user_password),
+        )
         .route("/users/{id}/role", axum_post(change_role))
         .route("/users/{id}", axum::routing::delete(delete_user))
         .route("/reports", get(list_reports))
@@ -1130,4 +1134,65 @@ mod tests {
             1
         );
     }
+}
+
+/// `POST /admin/user/<id>/reset_password` — pyfedi **v1.9.0** (`934b634a`).
+///
+/// Upstream flashes a link the admin can hand to the user or use themselves, valid for
+/// 20 minutes (`user.get_reset_password_token(1200)`), and refuses for a remote account:
+/// the password lives on the account's own instance, not here.
+///
+/// This port's reset token is a JWT carrying a `reset_password` claim, which
+/// [`crate::auth::reset_password`] accepts; the link is the SPA's reset route with that
+/// token. Returning the link to the admin *is* the feature — there is no email in this
+/// port's flow, so the admin is the delivery channel, exactly as upstream's flash message
+/// is.
+pub async fn reset_user_password(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Path(user_id): Path<i64>,
+    ) -> AppResult<Json<serde_json::Value>> {
+    require_admin(&pool, auth.user_id).await?;
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as(r#"SELECT user_name, ap_id FROM "user" WHERE id = $1 AND deleted = FALSE"#)
+            .bind(user_id)
+            .fetch_optional(&pool)
+            .await?;
+    let Some((user_name, ap_id)) = row else {
+        return Err(AppError::NotFound("User not found".into()));
+    };
+    if ap_id.as_deref().map(|a| !a.is_empty()).unwrap_or(false) {
+        return Err(AppError::Validation(
+            "Can only reset passwords of local users.".into(),
+        ));
+    }
+
+    let now = chrono::Utc::now();
+    // 1200 seconds, the lifetime upstream asks for: long enough to paste the link into a
+    // chat, short enough that a leaked link is not a standing key.
+    let expires = (now + chrono::Duration::seconds(1200)).timestamp() as usize;
+    let claims = serde_json::json!({
+        "reset_password": user_id,
+        "exp": expires,
+        "iat": now.timestamp() as usize,
+    });
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(crate::auth::jwt_secret().as_bytes()),
+    )
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to create reset token: {}", e)))?;
+
+    let reset_link = format!(
+        "{}/reset_password?token={}",
+        crate::activitypub::base_url(),
+        token
+    );
+    Ok(Json(serde_json::json!({
+        "user_id": user_id,
+        "user_name": user_name,
+        "reset_link": reset_link,
+        "token": token,
+        "expires_in_minutes": 20,
+    })))
 }

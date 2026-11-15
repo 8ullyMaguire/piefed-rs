@@ -138,6 +138,16 @@ pub fn is_ap_path(path: &str) -> bool {
                         "inbox" | "outbox" | "followers" | "featured" | "moderators"
                     ))
         }
+        // `/b/{name}` is a shared blocklist actor (pyfedi v1.9.0) and the five
+        // collections it advertises: inbox, outbox, followers, following, moderators.
+        "b" => {
+            (segments.len() == 2 && !segments[1].is_empty())
+                || (segments.len() == 3
+                    && matches!(
+                        segments[2],
+                        "inbox" | "outbox" | "followers" | "following" | "moderators"
+                    ))
+        }
         // `/post/{id}` is the id every published post carries, plus the two
         // collections `post_to_page` advertises on it.
         "post" => {

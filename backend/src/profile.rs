@@ -42,6 +42,69 @@ pub struct PublicProfileResponse {
     pub num_followers: i32,
     pub num_following: i32,
     pub is_following: bool,
+    /// Which hours of the day this account votes at — pyfedi v1.9.0's
+    /// "voting pattern graph on user profiles to help spot automated voting"
+    /// (`app/user/routes.py:168-190`). 24 entries, hour 0..23, always present.
+    ///
+    /// Upstream draws it only for a signed-in reader (`if current_user.is_authenticated`)
+    /// because the series is a moderation aid, not profile copy; this port computes it for
+    /// the same reason and publishes it as data the SPA can chart. `total` is the count over
+    /// the last 30 days, so a reader can tell "no votes in hour 4" from "no votes at all".
+    pub voting_pattern: Vec<HourVotes>,
+    pub voting_pattern_total: i64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct HourVotes {
+    pub hour: i32,
+    pub votes: i64,
+}
+
+/// The series behind [`PublicProfileResponse::voting_pattern`].
+///
+/// Upstream's SQL, verbatim in shape (`app/user/routes.py:170-190`): a
+/// `generate_series(0, 23)` LEFT JOINed to the union of `post_vote` and
+/// `post_reply_vote` over the last 30 days, excluding self-votes
+/// (`v.author_id != v.user_id`) — a user upvoting their own posts is not the pattern the
+/// graph is for.
+async fn voting_pattern(pool: &PgPool, user_id: i64) -> AppResult<(Vec<HourVotes>, i64)> {
+    // Authorship lives on the post and the reply (`post.user_id`, `post_reply.user_id`),
+    // not on the vote — `post_vote` and `post_reply_vote` carry only `user_id`,
+    // `post_id` / `post_reply_id`, `value` and `created_at` — so the self-vote exclusion
+    // is a join, not a column read.
+    let rows: Vec<(i32, i64)> = sqlx::query_as(
+        r#"
+        WITH votes AS (
+            SELECT pv.user_id, pv.created_at, p.user_id AS author_id
+            FROM post_vote pv
+            JOIN post p ON p.id = pv.post_id
+            WHERE pv.created_at >= NOW() - interval '30 days'
+            UNION ALL
+            SELECT prv.user_id, prv.created_at, pr.user_id AS author_id
+            FROM post_reply_vote prv
+            JOIN post_reply pr ON pr.id = prv.post_reply_id
+            WHERE prv.created_at >= NOW() - interval '30 days'
+        )
+        SELECT h.hour_of_day::int, COUNT(v.user_id)::bigint
+        FROM generate_series(0, 23) AS h(hour_of_day)
+        LEFT JOIN votes v
+          ON EXTRACT(HOUR FROM v.created_at) = h.hour_of_day
+         AND v.author_id <> v.user_id
+         AND v.user_id = $1
+        GROUP BY h.hour_of_day
+        ORDER BY h.hour_of_day
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let total = rows.iter().map(|(_, count)| *count).sum();
+    Ok((
+        rows.into_iter()
+            .map(|(hour, votes)| HourVotes { hour, votes })
+            .collect(),
+        total,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,6 +448,8 @@ pub async fn get_profile(
         None => false,
     };
 
+    let (voting_pattern, voting_pattern_total) = voting_pattern(&pool, row.id).await?;
+
     Ok(Json(PublicProfileResponse {
         id: row.id,
         username: row.user_name,
@@ -399,6 +464,8 @@ pub async fn get_profile(
         num_followers: row.num_followers,
         num_following: row.num_following,
         is_following,
+        voting_pattern,
+        voting_pattern_total,
     }))
 }
 
@@ -510,6 +577,10 @@ pub async fn update_profile(
         num_followers: result.num_followers,
         num_following: result.num_following,
         is_following: false,
+        // Updating your profile is not a place that asks about voting patterns; the
+        // series is a read of `/api/users/{username}` (see `voting_pattern`).
+        voting_pattern: Vec::new(),
+        voting_pattern_total: 0,
     }))
 }
 
@@ -1389,6 +1460,8 @@ mod tests {
             num_followers: 10,
             num_following: 5,
             is_following: true,
+            voting_pattern: vec![HourVotes { hour: 0, votes: 3 }],
+            voting_pattern_total: 3,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"username\":\"testuser\""));

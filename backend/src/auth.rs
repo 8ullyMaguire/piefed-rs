@@ -22,6 +22,11 @@ pub struct RegisterRequest {
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    /// The port's stand-in for upstream's `trusted_device` cookie: a token handed out by
+    /// `login_totp` when the user ticked "trust this device"
+    /// (`app/auth/util.py:476`).
+    #[serde(default)]
+    pub trusted_device: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,7 +94,7 @@ fn verify_password(password: &str, hash: &str) -> Result<bool, AppError> {
         .is_ok())
 }
 
-fn jwt_secret() -> String {
+pub(crate) fn jwt_secret() -> String {
     std::env::var("JWT_SECRET").unwrap_or_else(|_| "dev-secret-change-me-in-production".to_string())
 }
 
@@ -160,7 +165,7 @@ pub async fn register(
 pub async fn login(
     State(pool): State<PgPool>,
     Json(req): Json<LoginRequest>,
-) -> AppResult<Json<AuthResponse>> {
+) -> AppResult<Json<serde_json::Value>> {
     let user = sqlx::query_as::<_, LoginUserRow>(
         r#"
         SELECT id, user_name as username, password_hash, banned
@@ -182,17 +187,34 @@ pub async fn login(
         return Err(AppError::Unauthorized);
     }
 
+    // Two-factor, checked before any token is minted (`app/auth/util.py:406-410`):
+    // a password is the first factor, and the second one is asked for by a challenge
+    // token that no other route accepts. A trusted device skips it, exactly as
+    // upstream's cookie does.
+    if crate::totp::has_totp(&pool, user.id).await? {
+        let trusted = match req.trusted_device.as_deref() {
+            Some(token) => crate::totp::check_trusted_device(&pool, user.id, token).await?,
+            None => false,
+        };
+        if !trusted {
+            return Ok(Json(serde_json::json!({
+                "totp_required": true,
+                "totp_token": crate::totp::challenge_token(user.id)?,
+            })));
+        }
+    }
+
     let roles = roles_of(&pool, user.id).await?;
     let token = create_token_with_roles(user.id, &user.username, roles)?;
 
     // ── ActivityPub: provision a keypair + AP identity for the user ──
     crate::activitypub::provision_local_actor(&pool, "user", user.id).await?;
 
-    Ok(Json(AuthResponse {
-        user_id: user.id,
-        username: user.username,
-        token,
-    }))
+    Ok(Json(serde_json::json!({
+        "user_id": user.id,
+        "username": user.username,
+        "token": token,
+    })))
 }
 
 

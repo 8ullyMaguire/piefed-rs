@@ -366,3 +366,30 @@ Verified by mutation (4/4 killed, 0 survived): `hot` back to the unwritten colum
 insert-time ranking dropped, the formula back to `1.1 * score`, and the vote path's
 refresh dropped — each killed by a named test.
 
+
+---
+
+## v1.9.0 (2026-11-15) — shared blocklists, TOTP, auto-ban, voting pattern, admin reset
+
+Upstream `v1.9.0` = `daaaff92`; delta from `v1.8.12` is 145 commits, 64 files,
++3594/-491, two Alembic migrations (`17f1fd2970a4_blocklists.py`, `747528f748ff_totp.py`).
+Full port record, deviations and mutation evidence: `docs/plan/2026-11-15-v190-parity.md`.
+
+| Upstream feature | Status | Port home | Proof |
+|---|---|---|---|
+| Shared blocklists (4 tables + `user_block.blocked_via_blocklist`) | ported | `backend/src/blocklist.rs`, `migrations/020_v190_blocklists_totp.sql` | `v190_tests` ×5 |
+| Blocklist federation: `type: Blocklist` at `/b/{name}`, `following` = items, `Follow`/`Undo`, `Announce(Add\|Remove)`, `Delete`, `%name@host` WebFinger | ported | `blocklist.rs` + arms in `activitypub::{inbox,handle_follow,handle_undo,handle_delete}` | `v190_tests` actor/webfinger + `ap_moderation_tests` 42/42 |
+| Blocklist REST (`/api/alpha/blocklist*`) and SPA routes (`/api/blocklists*`) | ported | `blocklist.rs` | `v190_tests` ×5 |
+| TOTP 2FA + trusted devices | ported | `backend/src/totp.rs` | RFC 6238 vectors + `v190_tests` ×2 |
+| Auto-ban on a followed instance's ban, keyword-matched | ported | `backend/src/auto_ban.rs` + `handle_block` arm | `v190_tests` ×2, 3 unit tests |
+| Voting-pattern graph on user profiles | ported (data; the SPA draws it) | `profile::get_profile` → `voting_pattern` | `v190_tests` ×1 |
+| Admin resets any local user's password | ported | `admin::reset_user_password` | `v190_tests` ×1 |
+| `matrix_user_id` editable via API | already present pre-1.9.0 | `profile.rs` | — |
+| Scheduled post endpoints | already present pre-1.9.0, incl. `community_id` | `backend/src/scheduled_post.rs` | — |
+| Fediverse statistics page | present pre-1.9.0 as `/api/statistics` (no caching layer) | `instance.rs` | — |
+| Inline comment editor | SPA concern, no backend delta | — | — |
+| `/admin/votes` inauthentic-behaviour reports | present as `/api/votes` (migration 018, `user_ban_vote`) | `vote_routes` | — |
+
+Named gaps in this milestone: the TOTP QR *image* (the URI is served; encoding a PNG is a
+dependency decision), and `statistics` caching (`6380a700`), which the port does not need
+because the series is computed on request over a small local corpus.

@@ -261,6 +261,9 @@ fn every_table_named_in_sql_exists() {
     let not_tables: BTreeSet<&str> = [
         "select", "where", "set", "values", "only", "lateral", "a", "the", "now", "this",
         "those", "it", "its", "an", "and", "or", "not", "exists", "each", "jsonb",
+        // A set-returning function, not a table. `generate_series` is how the voting
+        // pattern series gets its 24 hours including the empty ones (profile.rs).
+        "generate_series",
     ]
     .into_iter()
     .collect();

@@ -27,6 +27,8 @@ pub mod alpha_site_comm;
 pub mod alpha_user_reply;
 pub mod auth;
 pub mod auth_middleware;
+pub mod auto_ban;
+pub mod blocklist;
 pub mod chat;
 pub mod comment;
 pub mod community;
@@ -63,6 +65,7 @@ pub mod search;
 pub mod send_queue;
 pub mod tag;
 pub mod topic;
+pub mod totp;
 pub mod user_settings;
 pub mod video;
 pub mod voting;
@@ -77,6 +80,8 @@ pub fn build_router(pool: PgPool) -> Router {
     let auth_routes = Router::new()
         .route("/register", axum_post(auth::register))
         .route("/login", axum_post(auth::login))
+        // The TOTP challenge a password-only login hands back (pyfedi v1.9.0).
+        .route("/login/totp", axum_post(totp::login_totp))
         .route("/logout", axum_post(auth::logout))
         .route(
             "/reset-password-request",
@@ -273,6 +278,11 @@ pub fn build_router(pool: PgPool) -> Router {
         .route("/settings", axum_post(admin::update_settings))
         .route("/users", get(admin::list_users))
         .route("/users/{id}/ban", axum_post(admin::ban_user))
+        // pyfedi v1.9.0: an admin can mint a reset link for any local account.
+        .route(
+            "/user/{id}/reset_password",
+            axum_post(admin::reset_user_password),
+        )
         .route("/users/{id}/role", axum_post(admin::change_role))
         .route("/users/{id}", axum::routing::delete(admin::delete_user))
         .route("/reports", get(admin::list_reports))
@@ -351,6 +361,8 @@ pub fn build_router(pool: PgPool) -> Router {
         .nest("/video", video_routes)
         .nest("/modlog", modlog_routes)
         .nest("/admin", admin_routes)
+        // `/admin/users/auto_ban` (pyfedi v1.9.0).
+        .nest("/admin", auto_ban::router())
         .nest("/instances", instance_routes)
         // `main/routes.py:1315` serves `/statistics` as a page; this is that
         // page's query. A sibling of `/instances`, not a child of it: the
@@ -358,9 +370,13 @@ pub fn build_router(pool: PgPool) -> Router {
         .route("/statistics", get(instance::statistics))
         .nest("/hashtags", hashtag_routes)
         .nest("/settings", user_settings_routes)
+        .merge(totp::router())
         .nest("/alpha", alpha_site_comm::router())
         .nest("/alpha", alpha_user_reply::router())
+        .nest("/alpha", blocklist::router())
         .nest("/feeds", feed::router())
+        // pyfedi's `/blocklists` pages, as JSON for the SPA (v1.9.0).
+        .merge(blocklist::web_router())
         .nest("/topics", topic::router())
         .nest("/domains", domain::router())
         .nest(
