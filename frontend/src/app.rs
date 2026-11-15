@@ -58,6 +58,9 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/tags/:name") view=TagPage />
                     <Route path=path!("/about") view=About />
                     <Route path=path!("/statistics") view=Statistics />
+                    // Every author byline links here (`components.rs:629`, `:1024`, `pages.rs:984`, `:1917`) and there was
+                    // no route, so every one of them fell through to NotFound while the page itself answered 200.
+                    <Route path=path!("/u/:name") view=UserPage />
                     <Route path=path!("/*any") view=NotFound />
                 </Routes>
             </div>

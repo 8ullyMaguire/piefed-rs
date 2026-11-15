@@ -2164,3 +2164,86 @@ pub fn NotFound() -> impl IntoView {
         </div>
     }
 }
+
+// ─────────────────────────── one person ───────────────────────────
+
+/// `/u/{name}` — the profile every author byline points at.
+///
+/// The route did not exist. Four components linked to it, the SPA fell through to `NotFound`, and because the shell answers
+/// every path with 200 the page looked like a crash rather than a miss (`briefs/qa-piefed-error-state.md`).
+#[component]
+pub fn UserPage() -> impl IntoView {
+    let params = use_params_map();
+    let name = move || params.read().get("name").unwrap_or_default();
+
+    let person = state::loader(
+        move || name(),
+        move |n| async move { api::person(&n).await },
+    );
+    let handle = move || name();
+    let posts = state::loader(
+        move || handle(),
+        move |n| async move { api::posts_by_user(&n, "new").await },
+    );
+
+    view! {
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                {render_load(person, move |u| {
+                    let p = u.person_view.person.clone();
+                    let shown = p.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| p.user_name.clone());
+                    // A remote account's actor is its address; the domain is what tells a reader it is not local.
+                    let domain = p.actor_id.clone()
+                        .and_then(|a| a.split("://").nth(1).map(|s| s.to_string()))
+                        .and_then(|s| s.split('/').next().map(|s| s.to_string()));
+                    view! {
+                        <nav id="breadcrumb_nav" aria-label="Breadcrumbs">
+                            <ol class="breadcrumb">
+                                <li class="breadcrumb-item"><a href="/">"Home"</a></li>
+                                <li class="breadcrumb-item active" aria-current="page">{shown.clone()}</li>
+                            </ol>
+                        </nav>
+                        <h1 class="mt-2">
+                            {shown}
+                            {p.bot.then(|| view! { <span class="warning_badge">"bot"</span> })}
+                            {p.banned.then(|| view! { <span class="warning_badge nsfw" title="Banned">"banned"</span> })}
+                        </h1>
+                        <p class="text-muted">
+                            {match (p.local, domain) {
+                                (false, Some(d)) => format!("@{}@{}", p.user_name, d),
+                                _ => format!("/u/{}", p.user_name),
+                            }}
+                        </p>
+                        {p.about.clone().filter(|a| !a.trim().is_empty()).map(|a| view! { <p>{a}</p> })}
+                        {p.deleted.then(|| view! { <p class="text-muted">"This account has been deleted."</p> })}
+
+                        <h2 class="mt-4">"Posts"</h2>
+                        {render_load(posts, move |list| {
+                            if list.posts.is_empty() {
+                                view! { <p>"No posts yet."</p> }.into_any()
+                            } else {
+                                view! {
+                                    <ul class="post_list list-unstyled">
+                                        {list.posts.into_iter().map(|post| {
+                                            let href = format!("/post/{}", post.id);
+                                            let title = if post.title.trim().is_empty() { "(untitled)".to_string() } else { post.title.clone() };
+                                            view! {
+                                                <li class="mb-2">
+                                                    <a href=href>{title}</a>
+                                                    {post.community_name.map(|c| view! {
+                                                        <span class="text-muted">" in " <a href=format!("/c/{c}")>{c.clone()}</a></span>
+                                                    })}
+                                                </li>
+                                            }
+                                        }).collect_view()}
+                                    </ul>
+                                }.into_any()
+                            }
+                        })}
+                    }.into_any()
+                })}
+            </main>
+            <aside id="side_pane" class="col-12 col-lg-4 side_pane mt-3 mt-lg-0" role="complementary"></aside>
+        </div>
+    }
+}

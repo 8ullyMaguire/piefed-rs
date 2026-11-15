@@ -485,6 +485,101 @@ pub async fn community_by_name(name: &str) -> Result<Community, ApiError> {
     get_json(&format!("/api/communities/by-name/{name}")).await
 }
 
+// ── a person ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+//
+// `GET /api/alpha/user?username=` answers `{"person_view": {"person": {...}, "counts": {...}}}`. Every author byline on the
+// site links to `/u/{author}` and the SPA had no route for it, so all of them landed on the not-found view (measured
+// 2026-11-15: `/u/usuki`, `/u/demo` and an invented name all rendered "Oops, something is broken!" at 200, and the client
+// issued no API call at all). Fields are permissive on purpose: this backend stubs `counts` and a strict struct here has
+// already cost this project one whole list (see the `community_id` note on `Post`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Person {
+    pub id: i64,
+    #[serde(default)]
+    pub user_name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub about: Option<String>,
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub banned: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub bot: bool,
+    /// `https://suki.polarisocial.xyz/ap/actor` on a remote account; the domain half is the handle a reader recognises.
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    #[serde(default)]
+    pub created: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PersonViewCounts {
+    #[serde(default)]
+    pub post_count: i64,
+    #[serde(default)]
+    pub comment_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PersonView {
+    pub person: Person,
+    #[serde(default)]
+    pub counts: Option<PersonViewCounts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AlphaUser {
+    pub person_view: PersonView,
+}
+
+/// One post, as the alpha list sends it. Deliberately not `Post`: this endpoint's shape is its own, and a page that lists the
+/// links a reader can follow does not need the whole teaser to fail deserialization if one field moves.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PersonPost {
+    pub id: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub community_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PersonPostList {
+    #[serde(default)]
+    pub posts: Vec<PersonPost>,
+}
+
+pub async fn person(username: &str) -> Result<AlphaUser, ApiError> {
+    get_json(&format!("/api/alpha/user?username={}", encode(username))).await
+}
+
+pub async fn posts_by_user(username: &str, sort: &str) -> Result<PersonPostList, ApiError> {
+    get_json(&format!(
+        "/api/alpha/post/list?user_name={}&sort={sort}&page=1&max=25",
+        encode(username)
+    ))
+    .await
+}
+
+/// A username is a path/query component here and it goes into a URL: `usuki` needs nothing, but a federated handle can carry
+/// characters that would truncate the query or change its meaning.
+fn encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'@' => out.push(byte as char),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
 pub async fn me() -> Result<Me, ApiError> {
     get_json("/api/auth/me").await
 }
