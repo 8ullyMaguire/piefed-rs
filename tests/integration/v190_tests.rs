@@ -1171,10 +1171,23 @@ async fn the_profile_publishes_a_24_hour_voting_pattern() {
     let author = register(&http, &db, "vpauthor").await;
     let voter = register(&http, &db, "vpvoter").await;
 
-    let community_id: i64 = sqlx::query_scalar("SELECT id FROM community ORDER BY id LIMIT 1")
-        .fetch_one(&db)
+    // A community of this test's own: a fresh database has none, and borrowing one from
+    // whatever happened to be there makes the test depend on another test's litter.
+    let community_name = unique("vpcomm");
+    let created: Value = http
+        .post(format!("{}/api/alpha/community", base_url()))
+        .bearer_auth(&author.token)
+        .json(&json!({ "name": community_name, "title": "Voting pattern" }))
+        .send()
         .await
-        .expect("a community to post into");
+        .expect("create a community")
+        .json()
+        .await
+        .expect("community json");
+    let community_id = created["community_view"]["community"]["id"]
+        .as_i64()
+        .or_else(|| created["id"].as_i64())
+        .expect("community id");
 
     // Two posts by the author: one the voter votes on (counts), one the author votes on
     // (does not).
@@ -1248,6 +1261,10 @@ async fn the_profile_publishes_a_24_hour_voting_pattern() {
         .await;
     let _ = sqlx::query("DELETE FROM post WHERE id = ANY($1)")
         .bind(&post_ids)
+        .execute(&db)
+        .await;
+    let _ = sqlx::query("DELETE FROM community WHERE name = $1")
+        .bind(&community_name)
         .execute(&db)
         .await;
 }
