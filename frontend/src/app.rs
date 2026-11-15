@@ -61,6 +61,10 @@ pub fn App() -> impl IntoView {
                     // Every author byline links here (`components.rs:629`, `:1024`, `pages.rs:984`, `:1917`) and there was
                     // no route, so every one of them fell through to NotFound while the page itself answered 200.
                     <Route path=path!("/u/:name") view=UserPage />
+                    // Every one of these was a link in the header or the login form with nothing behind it, so the SPA fell
+                    // through to NotFound and, because nginx answers every path with 200, the page looked like a crash.
+                    <Route path=path!("/search") view=SearchPage />
+                    <Route path=path!("/reset_password") view=ResetPasswordPage />
                     <Route path=path!("/*any") view=NotFound />
                 </Routes>
             </div>

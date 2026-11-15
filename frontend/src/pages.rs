@@ -2157,8 +2157,12 @@ pub fn NotFound() -> impl IntoView {
         // `errors/404.html:1-4` — two sentences, no custom card.
         <div class="row">
             <main class="col-12 col-lg-8 position-relative main_pane">
-                <p>"Oops, something is broken!"</p>
-                <p>"The page your browser tried to load could not be found."</p>
+                // pyfedi's `errors/404.html` says "Oops, something is broken!" — a 404 describing itself as a crash. It
+                // cost a reader a support ticket and made every missing route look like a failure of the instance, so this
+                // port says what happened. (Found by polaris-qa 2026-11-15: /search and /reset_password were linked in the
+                // header and answered with this page at 200.)
+                <p>"Not found."</p>
+                <p>"The page your browser tried to load does not exist."</p>
                 <p><A href="/">"Back to the feed"</A></p>
             </main>
         </div>
@@ -2169,6 +2173,114 @@ pub fn NotFound() -> impl IntoView {
 
 /// `/u/{name}` — the profile every author byline points at.
 ///
+/// The header linked `/search` and nothing answered it. pyfedi's own page searches posts, comments and communities
+/// through one form; this port's API offers `communities?search=` and nothing else, so the page searches communities and
+/// says which — a form that promised three kinds of result and returned one would be the same defect wearing a label.
+#[component]
+pub fn SearchPage() -> impl IntoView {
+    /// Read one key out of `location.search`, so `/search?q=linux` opens answering and a reload keeps the answer.
+    fn from_query(key: &str) -> Option<String> {
+        web_sys::window()
+            .and_then(|w| w.location().search().ok())
+            .and_then(|search| {
+                search.trim_start_matches('?').split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    (k == key).then(|| v.replace('+', " "))
+                })
+            })
+    }
+
+    let q = RwSignal::new(from_query("q").or_else(|| from_query("search")).unwrap_or_default());
+    // WHAT WAS ASKED, not what is typed: the loader keys on this, so typing does not fire a request per keystroke.
+    let asked = RwSignal::new(q.get_untracked().trim().to_string());
+
+    let results = state::loader(
+        move || asked.get(),
+        move |query| async move { api::search_communities(&query).await },
+    );
+
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        asked.set(q.get_untracked().trim().to_string());
+    };
+
+    view! {
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                <h1 class="mt-2">"Search"</h1>
+                <form method="get" action="/search" on:submit=submit>
+                    <div class="row align-items-center">
+                        <div class="col px-2">
+                            <label for="search_text">"Search communities:"<br /></label>
+                            <input
+                                id="search_text"
+                                class="form-control"
+                                type="search"
+                                name="q"
+                                prop:value=move || q.get()
+                                on:input=move |ev| q.set(event_target_value(&ev))
+                            />
+                        </div>
+                        <div class="col-auto align-self-end ps-2">
+                            <button type="submit" class="btn btn-primary">"Search"</button>
+                        </div>
+                    </div>
+                </form>
+                <hr />
+                {render_load(results, move |l| {
+                    if asked.get_untracked().trim().is_empty() {
+                        return view! { <p class="mt-4">"Type a name to find a community."</p> }.into_any();
+                    }
+                    if l.communities.is_empty() {
+                        return view! { <p class="mt-4">"No communities match your search."</p> }.into_any();
+                    }
+                    let rows = l.communities;
+                    view! {
+                        <ul class="list-unstyled">
+                            {rows
+                                .into_iter()
+                                .map(|c| {
+                                    let href = format!("/c/{}", c.name);
+                                    let meta = format!("{} · {} posts", c.name, c.post_count);
+                                    view! {
+                                        <li class="mb-2">
+                                            <a href=href>{c.title.clone()}</a>
+                                            <span class="text-muted small">" " {meta}</span>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                    }
+                        .into_any()
+                })}
+            </main>
+        </div>
+    }
+}
+
+/// The login page offered "Reset it" and `/reset_password` fell through to the 404 — the same defect as `/search`, on a page
+/// a locked-out reader is the one who needs. There is no reset-mail path in this backend yet, so the page says so instead of
+/// pretending to send mail, and names what actually works.
+#[component]
+pub fn ResetPasswordPage() -> impl IntoView {
+    view! {
+        <div class="row">
+            <main class="col-12 col-lg-8 position-relative main_pane">
+                <h1 class="mt-2">"Reset your password"</h1>
+                <p>"This instance does not send password-reset mail yet, so there is no form to fill in here."</p>
+                <p>
+                    "An administrator can set a new password for your account. Ask them, then sign in and change it from your
+                    settings."
+                </p>
+                <p>
+                    <A href="/login">"Back to log in"</A>
+                </p>
+            </main>
+        </div>
+    }
+}
+
 /// The route did not exist. Four components linked to it, the SPA fell through to `NotFound`, and because the shell answers
 /// every path with 200 the page looked like a crash rather than a miss (`briefs/qa-piefed-error-state.md`).
 #[component]
