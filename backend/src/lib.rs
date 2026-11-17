@@ -63,6 +63,7 @@ pub mod rss_ingest;
 pub mod scheduled_post;
 pub mod search;
 pub mod send_queue;
+pub mod sitemap;
 pub mod tag;
 pub mod topic;
 pub mod totp;
@@ -391,6 +392,7 @@ pub fn build_router(pool: PgPool) -> Router {
         .merge(lemmy_compat::router())
         .merge(ap_routes)
         .merge(rss_routes)
+        .route("/sitemap.xml", get(sitemap::sitemap_xml))
         .fallback_service(get(|uri: axum::http::Uri| async move {
             // An unrouted /api path must never answer with the SPA shell. This estate has shipped
             // that trap four times (gravity, whitebois, stash-box, shortwave) and every time it made

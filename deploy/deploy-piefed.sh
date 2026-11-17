@@ -259,6 +259,13 @@ server {
     # Uploads (images/video) go through the API.
     client_max_body_size 25m;
 
+    location = /sitemap.xml {
+        proxy_pass http://127.0.0.1:$APP_PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Accept-Encoding "";
+    }
+
     location / {
         proxy_pass http://127.0.0.1:$APP_PORT;
         proxy_http_version 1.1;
