@@ -232,10 +232,10 @@ struct UserIdQuery {
 // ---------------------------------------------------------------------------
 
 async fn is_admin_user(pool: &PgPool, user_id: i64) -> AppResult<bool> {
-    // One definition, in the lib: `ferrisfeed_backend::post::is_admin_or_staff` holds upstream's
+    // One definition, in the lib: `piefed_backend::post::is_admin_or_staff` holds upstream's
     // rule (`id == 1` OR the `Admin` role). This module's own copy compared `r.name = 'admin'`
     // case-sensitively while upstream's role is `'Admin'`, so it could never have matched it.
-    Ok(ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await?)
+    Ok(piefed_backend::post::is_admin_or_staff(pool, user_id).await?)
 }
 
 fn person_json(r: &sqlx::postgres::PgRow) -> Value {

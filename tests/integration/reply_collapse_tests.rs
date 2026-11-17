@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn base_url() -> String {
     std::env::var("PIEFED_TEST_URL").unwrap_or_else(|_| {
         panic!(
-            "PIEFED_TEST_URL must point at a running ferrisfeed-backend, e.g. \
+            "PIEFED_TEST_URL must point at a running piefed-backend, e.g. \
              PIEFED_TEST_URL=http://localhost:8099"
         )
     })

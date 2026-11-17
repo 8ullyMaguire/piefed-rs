@@ -36,7 +36,7 @@ services:
     networks:
       - piefed-net
     healthcheck:
-      test: ["CMD", "/app/ferrisfeed-backend", "--version"]
+      test: ["CMD", "/app/piefed-backend", "--version"]
       interval: 10s
       timeout: 5s
       retries: 3

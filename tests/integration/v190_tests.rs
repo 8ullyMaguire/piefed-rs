@@ -25,7 +25,7 @@ use sqlx::PgPool;
 
 fn base_url() -> String {
     std::env::var("PIEFED_TEST_URL").expect(
-        "PIEFED_TEST_URL must point at a running ferrisfeed-backend, e.g. \
+        "PIEFED_TEST_URL must point at a running piefed-backend, e.g. \
          PIEFED_TEST_URL=http://localhost:8099 PORT=8099. There is no default on purpose.",
     )
 }

@@ -2,7 +2,7 @@
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber;
 
-use ferrisfeed_backend::{config, instance, post};
+use piefed_backend::{config, instance, post};
 
 #[tokio::main]
 async fn main() {
@@ -49,7 +49,7 @@ async fn main() {
     // CORS configured inline on the final router
 
     // Every route lives in the library; the process only chooses where to serve them.
-    let app = ferrisfeed_backend::build_router(pool.clone());
+    let app = piefed_backend::build_router(pool.clone());
 
     let port: u16 = std::env::var("PORT")
         .unwrap_or_else(|_| "8006".to_string())
@@ -59,7 +59,7 @@ async fn main() {
     // the only public listener (the pattern every other service on the deploy
     // host uses), without which the app is reachable directly on whatever the
     // LAN can route to. Unset means 0.0.0.0 — local dev unchanged.
-    let addr = ferrisfeed_backend::bind_addr(port);
+    let addr = piefed_backend::bind_addr(port);
     tracing::info!("PieFed-RS server running on {}", addr);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -98,7 +98,7 @@ async fn main() {
             interval.tick().await; // the first tick is immediate; wait a period
             loop {
                 interval.tick().await;
-                match ferrisfeed_backend::rss_ingest::process_due_feeds(&tick_pool, 25, None).await {
+                match piefed_backend::rss_ingest::process_due_feeds(&tick_pool, 25, None).await {
                     Ok(summary) if summary.feeds_due > 0 => tracing::info!(
                         "rss: {} due, {} ok, {} failed, {} posts",
                         summary.feeds_due,
@@ -142,7 +142,7 @@ async fn main() {
             interval.tick().await; // the first tick is immediate; wait a period
             loop {
                 interval.tick().await;
-                match ferrisfeed_backend::instance_health::monitor_healthy_instances(&instance_pool, &scheme).await {
+                match piefed_backend::instance_health::monitor_healthy_instances(&instance_pool, &scheme).await {
                     Ok(outcome) if outcome.considered > 0 => tracing::info!(
                         "instance_health: {} considered, {} discovered, {} refreshed, {} failed, {} liability, {} banned",
                         outcome.considered,
@@ -183,7 +183,7 @@ async fn main() {
             interval.tick().await; // the first tick is immediate; wait a period
             loop {
                 interval.tick().await;
-                match ferrisfeed_backend::send_queue::drain_send_queue(&send_pool).await {
+                match piefed_backend::send_queue::drain_send_queue(&send_pool).await {
                     Ok(outcome) if outcome.attempted > 0 => tracing::info!(
                         "send_queue: {} attempted, {} sent, {} retried, {} dropped, {} deferred",
                         outcome.attempted,
@@ -195,7 +195,7 @@ async fn main() {
                     Ok(_) => {}
                     Err(e) => tracing::warn!("send_queue tick failed: {}", e),
                 }
-                match ferrisfeed_backend::send_queue::cleanup_sent_rows(&send_pool).await {
+                match piefed_backend::send_queue::cleanup_sent_rows(&send_pool).await {
                     Ok(0) => {}
                     Ok(n) => tracing::info!("send_queue: removed {n} delivered rows past retention"),
                     Err(e) => tracing::warn!("send_queue cleanup failed: {}", e),

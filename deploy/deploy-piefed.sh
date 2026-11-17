@@ -32,7 +32,7 @@ DOMAIN=piefed.polarisocial.xyz
 
 H=/home/alvaro
 REPO=$H/code/piefed-rs
-BIN=$H/.cargo-target/piefed-rs/release/ferrisfeed-backend
+BIN=$H/.cargo-target/piefed-rs/release/piefed-backend
 UNIT=$H/.config/systemd/user/piefed.service
 ENV_FILE=$H/.config/systemd/user/piefed.env
 PW_FILE=$H/.config/piefed-db-password
@@ -99,7 +99,7 @@ printf 'installed: %s files\n' "$(sudo find /var/www/piefed -type f | wc -l)"
 say "backend release binary"
 (
   cd "$REPO"
-  CARGO_TARGET_DIR=$H/.cargo-target/piefed-rs cargo build --release --bin ferrisfeed-backend
+  CARGO_TARGET_DIR=$H/.cargo-target/piefed-rs cargo build --release --bin piefed-backend
 )
 ls -l "$BIN"
 

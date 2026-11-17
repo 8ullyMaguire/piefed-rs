@@ -282,11 +282,11 @@ async fn topic_community_ids(
 }
 
 async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    // One definition, in the lib: ferrisfeed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
+    // One definition, in the lib: piefed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
     // `Admin` role). Nine copies of this question lived in this crate with two
     // different rules, and two of them compared `r.name = 'admin'` case-sensitively
     // while upstream's role is `'Admin'` -- so they could never have matched it.
-    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
+    if piefed_backend::post::is_admin_or_staff(pool, user_id).await? {
         return Ok(());
     }
     Err(AppError::Forbidden("Forbidden".to_string()))

@@ -299,7 +299,7 @@ let post = client.post("/api/posts")
 
 ### Local Development
 ```bash
-DATABASE_URL="postgres://postgres@localhost/ferrisfeed_test" cargo run -p ferrisfeed-backend
+DATABASE_URL="postgres://postgres@localhost/ferrisfeed_test" cargo run -p piefed-backend
 ```
 
 ### Production (Future)

@@ -1,6 +1,6 @@
 //! Guards the one failure mode that made this whole suite look broken.
 //!
-//! `ferrisfeed-backend` defaults to port 8006, and an *unrelated* service holds
+//! `piefed-backend` defaults to port 8006, and an *unrelated* service holds
 //! that port on the build host. Test runs that did not set `PIEFED_TEST_URL`
 //! therefore asserted against the wrong application and reported ~120 API
 //! failures that were not bugs — every target red, for a repo that was green.
@@ -22,7 +22,7 @@ use serde_json::Value;
 
 fn base_url() -> String {
     std::env::var("PIEFED_TEST_URL").expect(
-        "PIEFED_TEST_URL must point at a running ferrisfeed-backend, e.g. \
+        "PIEFED_TEST_URL must point at a running piefed-backend, e.g. \
          PIEFED_TEST_URL=http://localhost:8099 PORT=8099. There is no default on \
          purpose: the binary defaults to port 8006, which an unrelated service \
          holds on the build host, so a defaulted run silently tests the wrong \
@@ -35,7 +35,7 @@ fn start_hint() -> String {
         "Start one first:\n\n    \
          DATABASE_URL=\"postgres://piefed@127.0.0.1:5455/piefed\" \\\n    \
          JWT_SECRET=dev-secret-change-me PORT=8099 \\\n    \
-         ~/.cache/cargo-target/debug/ferrisfeed-backend &\n\n    \
+         ~/.cache/cargo-target/debug/piefed-backend &\n\n    \
          then run the suite with PIEFED_TEST_URL=http://localhost:8099\n    \
          (migrations run on startup; remember `touch backend/src/main.rs` after \
          adding one)"
@@ -62,7 +62,7 @@ async fn the_server_under_test_identifies_as_piefed_rs() {
     let body: Value = resp.json().await.unwrap_or_else(|e| {
         panic!(
             "{} answered {} with a non-JSON body ({}). That is not \
-             ferrisfeed-backend.\n\n{}",
+             piefed-backend.\n\n{}",
             url,
             status,
             e,
@@ -73,7 +73,7 @@ async fn the_server_under_test_identifies_as_piefed_rs() {
     assert_eq!(
         status,
         200,
-        "{} answered {}: {}. That is not ferrisfeed-backend.\n\n{}",
+        "{} answered {}: {}. That is not piefed-backend.\n\n{}",
         url,
         status,
         body,
@@ -108,7 +108,7 @@ async fn the_alpha_api_is_present() {
         resp.status(),
         200,
         "GET {}/api/alpha/post/list answered {}. A 404 here means the server is \
-         not ferrisfeed-backend.\n\n{}",
+         not piefed-backend.\n\n{}",
         url,
         resp.status(),
         start_hint()

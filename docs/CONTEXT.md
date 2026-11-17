@@ -7,11 +7,11 @@
 ```bash
 cd /path/to/piefed-rs
 # Start the server (migrations auto-run on startup):
-DATABASE_URL="postgres://piefed:piefed@localhost/piefed" JWT_SECRET="dev-secret-change-me" cargo run -p ferrisfeed-backend
+DATABASE_URL="postgres://piefed:piefed@localhost/piefed" JWT_SECRET="dev-secret-change-me" cargo run -p piefed-backend
 # Run tests:
 cargo test -p ferrisfeed-tests --test integration_tests   # needs server running
 cargo test -p ferrisfeed-tests --test unit_tests
-cargo test -p ferrisfeed-backend --lib
+cargo test -p piefed-backend --lib
 # Build check:
 cargo build --workspace
 ```
@@ -327,7 +327,7 @@ d64623d docs: add pyfedi→piefed-rs parity gap matrix
 4. **DB access**: role `piefed` (superuser, password `piefed`), DBs `piefed` + `piefed_test`. Server auto-runs migrations on startup.
 
 5. **Integration tests need a live server** on 0.0.0.0:8006:
-   `DATABASE_URL="postgres://piefed:piefed@localhost/piefed" JWT_SECRET="dev-secret-change-me" cargo run -p ferrisfeed-backend &`
+   `DATABASE_URL="postgres://piefed:piefed@localhost/piefed" JWT_SECRET="dev-secret-change-me" cargo run -p piefed-backend &`
 
 6. **SQLx conventions** (AGENTS.md): non-macro query_as pattern, TEXT IDs (gen_random_uuid()::text), no unwrap in prod code, `(StatusCode, String)` errors.
 

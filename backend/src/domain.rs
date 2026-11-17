@@ -199,7 +199,7 @@ async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
     // Delegates so the twelve admin endpoints behind this agree with every other admin check in
     // the port -- including upstream's `id == 1` rule, without which none of them are reachable
     // on a fresh instance.
-    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
+    if piefed_backend::post::is_admin_or_staff(pool, user_id).await? {
         Ok(())
     } else {
         Err(AppError::Forbidden("Forbidden".to_string()))

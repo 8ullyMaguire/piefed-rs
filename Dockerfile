@@ -34,7 +34,7 @@ RUN cargo chef cook --release --recipe-path recipe.json
 
 # Now copy the actual source and build the binary
 COPY . .
-RUN cargo build --release --bin ferrisfeed-backend
+RUN cargo build --release --bin piefed-backend
 
 # ---------------------------------------------------------------------------
 # Stage 4: Runtime (minimal image)
@@ -50,7 +50,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 # Copy the compiled binary from the builder
-COPY --from=builder /app/target/release/ferrisfeed-backend /app/ferrisfeed-backend
+COPY --from=builder /app/target/release/piefed-backend /app/piefed-backend
 
 # Copy database migrations (needed at runtime by sqlx::migrate!)
 COPY --from=builder /app/migrations ./migrations
@@ -65,4 +65,4 @@ EXPOSE 8006
 
 ENV RUST_LOG=info
 
-CMD ["/app/ferrisfeed-backend"]
+CMD ["/app/piefed-backend"]

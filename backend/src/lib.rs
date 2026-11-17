@@ -6,10 +6,10 @@
 //! front-end helpers it falls back to — lives here, so a downstream crate can mount this
 //! application inside its own instead of forking it.
 
-// Modules refer to this crate by name (`ferrisfeed_backend::post::…`); before the router moved
+// Modules refer to this crate by name (`piefed_backend::post::…`); before the router moved
 // here they resolved through the binary linking the library. The alias keeps every call site as
 // it was written and means a downstream crate sees the same paths.
-extern crate self as ferrisfeed_backend;
+extern crate self as piefed_backend;
 
 use axum::{
     routing::{get, post as axum_post},

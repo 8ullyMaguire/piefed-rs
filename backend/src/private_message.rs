@@ -380,11 +380,11 @@ async fn is_member_of(pool: &PgPool, conversation_id: i64, user_id: i64) -> AppR
 }
 
 async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    // One definition, in the lib: ferrisfeed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
+    // One definition, in the lib: piefed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
     // `Admin` role). Nine copies of this question lived in this crate with two
     // different rules, and two of them compared `r.name = 'admin'` case-sensitively
     // while upstream's role is `'Admin'` -- so they could never have matched it.
-    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
+    if piefed_backend::post::is_admin_or_staff(pool, user_id).await? {
         return Ok(());
     }
     Err(AppError::Forbidden("incorrect login".to_string()))
@@ -396,7 +396,7 @@ async fn notify_admins(
     reporter_id: i64,
     targets: &serde_json::Value,
 ) -> AppResult<()> {
-    let admin_ids = ferrisfeed_backend::post::admin_ids(pool).await?;
+    let admin_ids = piefed_backend::post::admin_ids(pool).await?;
 
     for admin_id in admin_ids {
         // pyfedi: NOTIF_REPORT (20), subtype 'chat_conversation_reported'

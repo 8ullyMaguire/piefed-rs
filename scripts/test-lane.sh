@@ -41,7 +41,7 @@ export SEND_QUEUE_TICK_SECONDS=0
 export INSTANCE_TICK_SECONDS=0
 export INSTANCE_FETCH_SCHEME=http
 
-pkill -f 'target/debug/ferrisfeed-backend' 2>/dev/null
+pkill -f 'target/debug/piefed-backend' 2>/dev/null
 sleep 1
 
 cd "$REPO" || exit 1
@@ -51,7 +51,7 @@ cd "$REPO" || exit 1
 # readiness check below used to accept 404 as ready, the lane then ran targets that need
 # the SPA against a server that could not serve it -- eight tests failing `404 != 200`
 # for a reason no part of their code explains.
-nohup cargo run -p ferrisfeed-backend --bin ferrisfeed-backend > /tmp/piefed-backend.log 2>&1 &
+nohup cargo run -p piefed-backend --bin piefed-backend > /tmp/piefed-backend.log 2>&1 &
 BACK_PID=$!
 
 # The build must finish BEFORE the readiness budget starts.
@@ -62,7 +62,7 @@ BACK_PID=$!
 # suggested cause (the SPA path) was not the cause, and which cost a re-run to see through. The
 # window is now wide (300 s) and the compile happens here, where its own log is separate from the
 # server's so that the failure text at the bottom of this file is the server's own.
-if ! cargo build -p ferrisfeed-backend --bin ferrisfeed-backend > /tmp/piefed-lane-build.log 2>&1; then
+if ! cargo build -p piefed-backend --bin piefed-backend > /tmp/piefed-lane-build.log 2>&1; then
   grep -E "^error" -A12 /tmp/piefed-lane-build.log | head -40
   echo "-- the lane's build failed; full log /tmp/piefed-lane-build.log --"
   exit 1
@@ -135,7 +135,7 @@ for t in "${TARGETS[@]}"; do
   fi
 done
 
-pkill -f 'target/debug/ferrisfeed-backend' 2>/dev/null
+pkill -f 'target/debug/piefed-backend' 2>/dev/null
 if [ "$FAILED" -ne 0 ]; then
   echo "== lane FAILED =="
   exit 1

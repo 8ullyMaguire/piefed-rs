@@ -120,7 +120,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Build backend
-RUN cargo build --release --bin ferrisfeed-backend
+RUN cargo build --release --bin piefed-backend
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -131,12 +131,12 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /app/target/release/ferrisfeed-backend .
+COPY --from=builder /app/target/release/piefed-backend .
 COPY --from=builder /app/migrations ./migrations
 
 EXPOSE 8080
 
-CMD ["./ferrisfeed-backend"]
+CMD ["./piefed-backend"]
 ```
 
 ## Step 4: Build and Start
