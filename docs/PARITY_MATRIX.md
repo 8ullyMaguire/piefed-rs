@@ -1,3 +1,5 @@
+> Current-state pointer: [docs/STATUS.md](STATUS.md) (derived 2026-11-26; this file is retained).
+
 # PieFed (pyfedi) → PieFed-RS Parity Matrix
 
 > **Purpose**: First-step survey for the multi-session Python→Rust port effort. Maps what upstream

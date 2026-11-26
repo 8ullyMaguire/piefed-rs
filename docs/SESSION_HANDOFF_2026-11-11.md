@@ -1,3 +1,5 @@
+> Current-state pointer: [docs/STATUS.md](STATUS.md) (derived 2026-11-26; this file is retained).
+
 # piefed-rs — Session Handoff (2026-11-11)
 
 Supersedes `SESSION_HANDOFF_2026-08-14.md` for anything about parity measurement.
