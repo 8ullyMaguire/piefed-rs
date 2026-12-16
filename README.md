@@ -88,6 +88,22 @@ Two things that bite:
 - **Nullable columns must decode into `Option<T>`** (or the query must
   `COALESCE`). A non-`Option` decode of a NULL column is a latent 500.
 
+## Keeping up with the port
+
+This port tracks `codeberg.org/rimu/pyfedi` `main` tag by tag; local commits are
+port fixes only. FerrisFeed is a separate downstream checkout at
+`/personal/documents/code/rust/ferrisfeed` (the forge URL is unresolved); it
+merges this tree with:
+
+```sh
+git remote add port /personal/documents/code/rust/piefed-rs
+git fetch port && git log --oneline HEAD..port/main
+git merge port/main
+```
+
+A conflict is a design defect, not a merge nuisance: fix the addition in
+FerrisFeed, never the merge. Never merge FerrisFeed back into this tree.
+
 ## License
 
 AGPL-3.0
