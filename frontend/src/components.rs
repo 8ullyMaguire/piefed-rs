@@ -187,6 +187,16 @@ pub fn Nav(site_name: Memo<String>) -> impl IntoView {
                         <li class=item_class("/about")>
                             <a class="nav-link" href="/about">"About"</a>
                         </li>
+                        // Estate network link: Atlas is the metadata catalogue for the Polaris
+                        // sites. Deliberately outside pyfedi's own navbar parity, like the estate
+                        // topbar on the other properties, so a reader can move between siblings.
+                        <li class="nav-item">
+                            <a
+                                class="nav-link"
+                                href="https://atlas.polarisocial.xyz"
+                                title="Polaris Atlas media catalogue"
+                            >"Atlas"</a>
+                        </li>
                         // `base.html:297` — the search item is unconditional, which
                         // is why an anonymous page carries `#search` too. The page
                         // behind it is S11 work; until then `/search` lands on the
@@ -378,6 +388,11 @@ pub fn MobileNav() -> impl IntoView {
                 <span class="fe fe-label"></span>
                 <br />
                 "Tags"
+            </a>
+            <a class="nav-link py-2 small" href="https://atlas.polarisocial.xyz" title="Polaris Atlas media catalogue">
+                <span class="fe fe-globe"></span>
+                <br />
+                "Atlas"
             </a>
             // `base.html:347` — the bottom bar's Search entry.
             <a class="nav-link py-2 small" href="/search" id="search-link">
