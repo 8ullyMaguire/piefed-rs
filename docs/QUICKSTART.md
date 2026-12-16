@@ -4,16 +4,16 @@
 
 ```bash
 # Build
-cargo build -p ferrisfeed-backend
+cargo build -p piefed-backend
 
 # Run
-DATABASE_URL="postgres://postgres@localhost/ferrisfeed_test" cargo run -p ferrisfeed-backend
+DATABASE_URL="postgres://postgres@localhost/ferrisfeed_test" cargo run -p piefed-backend
 
 # Test
 cargo test -p ferrisfeed-tests
 
 # Check
-cargo check -p ferrisfeed-backend
+cargo check -p piefed-backend
 ```
 
 ## Test the API

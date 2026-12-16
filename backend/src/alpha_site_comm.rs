@@ -82,11 +82,11 @@ fn site_version() -> String {
 }
 
 async fn require_admin(pool: &PgPool, user_id: i64) -> AppResult<()> {
-    // One definition, in the lib: ferrisfeed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
+    // One definition, in the lib: piefed_backend::post::is_admin_or_staff holds upstream's rule (`id == 1` OR the
     // `Admin` role). Nine copies of this question lived in this crate with two
     // different rules, and two of them compared `r.name = 'admin'` case-sensitively
     // while upstream's role is `'Admin'` -- so they could never have matched it.
-    if ferrisfeed_backend::post::is_admin_or_staff(pool, user_id).await? {
+    if piefed_backend::post::is_admin_or_staff(pool, user_id).await? {
         return Ok(());
     }
     Err(AppError::Forbidden("Admin privileges required".into()))
@@ -381,7 +381,7 @@ async fn get_site(State(pool): State<PgPool>, _auth: OptionalAuthUser) -> AppRes
     // The list of admins, from the one definition in the lib (upstream's `Site.admins()`: the
     // `Admin` role or the first user). This copy compared `r.name = 'admin'` case-sensitively
     // against a role upstream names `'Admin'`, so on a real instance this list was always empty.
-    let admin_ids = ferrisfeed_backend::post::admin_ids(&pool).await?;
+    let admin_ids = piefed_backend::post::admin_ids(&pool).await?;
     let admins: Vec<Value> = sqlx::query(
         r#"
         SELECT u.id, u.user_name, u.title, u.email, u.banned, u.deleted, u.created

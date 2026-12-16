@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn base_url() -> String {
     std::env::var("PIEFED_TEST_URL").expect(
-        "PIEFED_TEST_URL must point at a running ferrisfeed-backend, e.g. \
+        "PIEFED_TEST_URL must point at a running piefed-backend, e.g. \
          PIEFED_TEST_URL=http://localhost:8099 PORT=8099. There is no default on \
          purpose: the binary defaults to port 8006, which an unrelated service \
          holds on the build host, so a defaulted run silently tests the wrong \

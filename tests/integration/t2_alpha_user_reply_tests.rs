@@ -18,7 +18,7 @@ fn base_url() -> String {
         Ok(p) => format!("http://localhost:{p}"),
         Err(_) => panic!(
             "Set PIEFED_TEST_URL (e.g. http://localhost:8099) or PORT to a \
-             running ferrisfeed-backend. See README."
+             running piefed-backend. See README."
         ),
     }
 }

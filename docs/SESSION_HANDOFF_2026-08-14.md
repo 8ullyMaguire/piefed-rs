@@ -49,7 +49,7 @@ Backend + frontend compile; **all tests pass**:
 ```bash
 # Roles/db (already created):
 # role piefed (superuser, pw piefed), db piefed, db piefed_test
-DATABASE_URL="postgres://piefed:piefed@localhost/piefed" JWT_SECRET="dev-secret-change-me" cargo run -p ferrisfeed-backend
+DATABASE_URL="postgres://piefed:piefed@localhost/piefed" JWT_SECRET="dev-secret-change-me" cargo run -p piefed-backend
 ```
 
 - Server binds 0.0.0.0:8006, migrations auto-run on startup
@@ -97,10 +97,10 @@ cd /path/to/piefed-rs && cargo build --workspace
 
 # Run integration tests (needs server running first)
 cd /path/to/piefed-rs
-DATABASE_URL="postgres://piefed:piefed@localhost/piefed" JWT_SECRET="dev-secret-change-me" cargo run -p ferrisfeed-backend &
+DATABASE_URL="postgres://piefed:piefed@localhost/piefed" JWT_SECRET="dev-secret-change-me" cargo run -p piefed-backend &
 cargo test -p ferrisfeed-tests --test integration_tests
 cargo test -p ferrisfeed-tests --test unit_tests
-cargo test -p ferrisfeed-backend --lib
+cargo test -p piefed-backend --lib
 
 # Commit (NFS-safe)
 export GIT_OBJECT_DIRECTORY=/path/to/worktrees/.piefed-rs-gitobjects

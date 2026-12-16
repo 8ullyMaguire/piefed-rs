@@ -857,7 +857,7 @@ pub async fn delete_message(
     };
 
     let is_admin: bool =
-        ferrisfeed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
+        piefed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
 
     if auth_user.user_id != sender_id && !is_member && !is_mod && !is_admin {
         return Err(AppError::Forbidden("Forbidden".into()));
@@ -910,7 +910,7 @@ pub async fn report_conversation(
     .await?;
 
     let is_admin: bool =
-        ferrisfeed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
+        piefed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
 
     if !is_member && !is_admin {
         return Err(AppError::Forbidden("Forbidden".into()));
@@ -947,7 +947,7 @@ pub async fn report_conversation(
         .await?;
 
     // Notify site admins (notif_type 20 = NOTIF_REPORT).
-    let admins = ferrisfeed_backend::post::admin_ids(&pool).await?;
+    let admins = piefed_backend::post::admin_ids(&pool).await?;
 
     for admin_id in admins {
         // pyfedi: NOTIF_REPORT (20) with subtype 'chat_conversation_reported'
@@ -1068,7 +1068,7 @@ pub async fn block_instance(
     .await?;
 
     let is_admin: bool =
-        ferrisfeed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
+        piefed_backend::post::is_admin_or_staff(&pool, auth_user.user_id).await?;
 
     if !is_member && !is_admin {
         return Err(AppError::Forbidden("Forbidden".into()));

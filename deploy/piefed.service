@@ -21,7 +21,7 @@ Type=simple
 User=orangepi
 Group=orangepi
 WorkingDirectory=/opt/piefed
-ExecStart=/opt/piefed/ferrisfeed-backend
+ExecStart=/opt/piefed/piefed-backend
 EnvironmentFile=/opt/piefed/.env
 
 # Restart policy

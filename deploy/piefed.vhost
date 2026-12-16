@@ -142,6 +142,16 @@ server {
 
     # Everything else is the SPA. `$uri` first so real files (index.html, favicon, robots) win; the shell fallback is what makes a
     # client-side route a page instead of a 404.
+    # A sitemap is a document, not a page: without this exact route the SPA
+    # fallback answers index.html with HTTP 200 and a crawler reads the error
+    # page as an empty sitemap (estate backlog row 447).
+    location = /sitemap.xml {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Accept-Encoding "";
+    }
+
     location / {
         # Only the `return` form of `if` is used here, which is the one form nginx documents as safe. A POST to a path this host
         # does not serve should say "not allowed here" (405), not answer with an HTML 200 — the old `try_files` catch-all did the

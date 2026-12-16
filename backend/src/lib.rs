@@ -6,10 +6,10 @@
 //! front-end helpers it falls back to — lives here, so a downstream crate can mount this
 //! application inside its own instead of forking it.
 
-// Modules refer to this crate by name (`ferrisfeed_backend::post::…`); before the router moved
+// Modules refer to this crate by name (`piefed_backend::post::…`); before the router moved
 // here they resolved through the binary linking the library. The alias keeps every call site as
 // it was written and means a downstream crate sees the same paths.
-extern crate self as ferrisfeed_backend;
+extern crate self as piefed_backend;
 
 use axum::{
     routing::{get, post as axum_post},
@@ -63,6 +63,7 @@ pub mod rss_ingest;
 pub mod scheduled_post;
 pub mod search;
 pub mod send_queue;
+pub mod sitemap;
 pub mod tag;
 pub mod topic;
 pub mod totp;
@@ -391,6 +392,7 @@ pub fn build_router(pool: PgPool) -> Router {
         .merge(lemmy_compat::router())
         .merge(ap_routes)
         .merge(rss_routes)
+        .route("/sitemap.xml", get(sitemap::sitemap_xml))
         .fallback_service(get(|uri: axum::http::Uri| async move {
             // An unrouted /api path must never answer with the SPA shell. This estate has shipped
             // that trap four times (gravity, whitebois, stash-box, shortwave) and every time it made

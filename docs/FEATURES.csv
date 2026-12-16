@@ -1,0 +1,425 @@
+id,area,feature,status,source,updated
+F0001,route,/post/<int:post_id> (67 routes),implemented,docs/route-manifest.csv: 67 rows,2026-11-11
+F0002,route,/api/alpha (30 routes),implemented,docs/route-manifest.csv: 30 rows,2026-11-11
+F0003,route,/community/<int:community_id> (26 routes),implemented,docs/route-manifest.csv: 26 rows,2026-11-11
+F0004,route,/u/<actor> (24 routes),implemented,docs/route-manifest.csv: 24 rows,2026-11-11
+F0005,route,/<actor>/moderate (10 routes),implemented,docs/route-manifest.csv: 10 rows,2026-11-11
+F0006,route,/user/settings (10 routes),implemented,docs/route-manifest.csv: 10 rows,2026-11-11
+F0007,route,/c/<actor> (8 routes),implemented,docs/route-manifest.csv: 8 rows,2026-11-11
+F0008,route,/comment/<int:comment_id> (7 routes),implemented,docs/route-manifest.csv: 7 rows,2026-11-11
+F0009,route,/f/<actor> (7 routes),implemented,docs/route-manifest.csv: 7 rows,2026-11-11
+F0010,route,/user/<int:user_id> (7 routes),implemented,docs/route-manifest.csv: 7 rows,2026-11-11
+F0011,route,/post_reply/<int:post_reply_id> (6 routes),implemented,docs/route-manifest.csv: 6 rows,2026-11-11
+F0012,route,/post/scheduled (5 routes),implemented,docs/route-manifest.csv: 5 rows,2026-11-11
+F0013,route,/private_message/conversation (5 routes),implemented,docs/route-manifest.csv: 5 rows,2026-11-11
+F0014,route,/chat/<int:conversation_id> (5 routes),implemented,docs/route-manifest.csv: 5 rows,2026-11-11
+F0015,route,/instance/<int:instance_id> (4 routes),implemented,docs/route-manifest.csv: 4 rows,2026-11-11
+F0016,route,/community/moderate (4 routes),implemented,docs/route-manifest.csv: 4 rows,2026-11-11
+F0017,route,/d/<int:domain_id> (4 routes),implemented,docs/route-manifest.csv: 4 rows,2026-11-11
+F0018,route,/feed/<int:feed_id> (4 routes),implemented,docs/route-manifest.csv: 4 rows,2026-11-11
+F0019,route,/tag/<tag> (4 routes),implemented,docs/route-manifest.csv: 4 rows,2026-11-11
+F0020,route,/user/passkeys (4 routes),implemented,docs/route-manifest.csv: 4 rows,2026-11-11
+F0021,route,/notification/<int:notification_id> (4 routes),implemented,docs/route-manifest.csv: 4 rows,2026-11-11
+F0022,route,/topic/<int:topic_id> (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0023,route,/community (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0024,route,/community/flair (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0025,route,/feed (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0026,route,/post (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0027,route,/post/report (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0028,route,/comment (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0029,route,/comment/report (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0030,route,/private_message/report (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0031,route,/user/activity_alert (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0032,route,/<actor>/wiki (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0033,route,/instance/<instance_domain> (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0034,route,/user/files (3 routes),implemented,docs/route-manifest.csv: 3 rows,2026-11-11
+F0035,route,/api/v1 (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0036,route,/api/v3 (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0037,route,/ (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0038,route,/site (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0039,route,/instance_chooser (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0040,route,/activity_json/<int:activity_id> (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0041,route,/communities (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0042,route,/topics (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0043,route,/approve_registrations/<int:user_id> (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0044,route,/instances (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0045,route,/blocked_image/<int:image_id> (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0046,route,/pages/<int:page_id> (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0047,route,/emoji/<int:emoji_id> (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0048,route,/search (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0049,route,/modlog (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0050,route,/post/like (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0051,route,/comment/like (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0052,route,/private_message (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0053,route,/admin/registration_application (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0054,route,/login (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0055,route,/<actor>/submit (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0056,route,/dev/tools (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0057,route,/d/<domain_id> (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0058,route,/feed/<actor> (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0059,route,/home/<sort> (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0060,route,/index/feed (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0061,route,/user/follow_request (2 routes),implemented,docs/route-manifest.csv: 2 rows,2026-11-11
+F0062,route,/testredis (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0063,route,/.well-known/webfinger (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0064,route,/.well-known/nodeinfo (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0065,route,/.well-known/host-meta (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0066,route,/nodeinfo/2.0 (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0067,route,/nodeinfo/2.0.json (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0068,route,/nodeinfo/2.1 (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0069,route,/nodeinfo/2.1.json (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0070,route,/api/is_ip_banned (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0071,route,/api/is_email_banned (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0072,route,/inbox (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0073,route,/site_inbox (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0074,route,/c/<community_name> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0075,route,/activities/<type> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0076,route,/activity_result/<path:id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0077,route,/activitypub/externalInteraction (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0078,route,/quote_boost_auth (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0079,route,/misc (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0080,route,/federation (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0081,route,/federation/preload (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0082,route,/federation/remote_scan (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0083,route,/federation/ban_lists (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0084,route,/activities (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0085,route,/communities/no-topic (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0086,route,/communities/low-quality (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0087,route,/communities/un-moderated (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0088,route,/topics/export (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0089,route,/topics/import (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0090,route,/topic/add (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0091,route,/users (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0092,route,/content (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0093,route,/approve_registrations (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0094,route,/users/add (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0095,route,/reports (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0096,route,/newsletter (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0097,route,/permissions (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0098,route,/instance/create_offline (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0099,route,/blocked_images (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0100,route,/blocked_image/add (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0101,route,/block_image_purge_posts (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0102,route,/pages (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0103,route,/pages/add (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0104,route,/emoji (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0105,route,/emoji/add (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0106,route,/emoji/filter (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0107,route,/masquerade/<int:user_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0108,route,/perf_test (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0109,route,/media (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0110,route,/media/<int:file_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0111,route,/media/<int:user_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0112,route,/votes (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0113,route,/votes_for_noone (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0114,route,/serial_downvoters (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0115,route,/votes_without_posting (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0116,route,/high_posts_per_day (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0117,route,/no_link_diversity (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0118,route,/users/mass_ban (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0119,route,/site/version (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0120,route,/site/block (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0121,route,/site/instance_chooser (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0122,route,/site/instance_chooser_search (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0123,route,/resolve_object (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0124,route,/federated_instances (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0125,route,/suggest_completion (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0126,route,/community/list (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0127,route,/community/follow (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0128,route,/community/leave_all (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0129,route,/community/block (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0130,route,/community/subscribe (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0131,route,/community/delete (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0132,route,/community/mod (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0133,route,/feed/list (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0134,route,/feed/follow (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0135,route,/feed/delete (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0136,route,feed/subscribe (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0137,route,/post/list (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0138,route,/post/list2 (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0139,route,/post/replies (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0140,route,/post/site_metadata (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0141,route,/post/save (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0142,route,/post/subscribe (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0143,route,/post/delete (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0144,route,/post/lock (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0145,route,/post/hide (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0146,route,/post/feature (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0147,route,/post/remove (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0148,route,/post/mark_as_read (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0149,route,/post/assign_flair (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0150,route,/post/poll_vote (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0151,route,/comment/list (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0152,route,/comment/save (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0153,route,/comment/subscribe (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0154,route,/comment/delete (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0155,route,/comment/remove (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0156,route,/comment/mark_as_read (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0157,route,/comment/mark_as_answer (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0158,route,/comment/distinguish (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0159,route,/comment/lock (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0160,route,/private_message/list (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0161,route,/private_message/mark_as_read (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0162,route,/private_message/delete (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0163,route,/topic/list (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0164,route,/topic/subscribe (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0165,route,/domain/block (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0166,route,/user (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0167,route,/user/me (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0168,route,/user/login (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0169,route,/user/logout (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0170,route,/user/unread_count (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0171,route,/user/replies (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0172,route,/user/mentions (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0173,route,/user/media (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0174,route,/user/block (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0175,route,/user/mark_all_as_read (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0176,route,/user/subscribe (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0177,route,/user/save_user_settings (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0178,route,/user/notifications (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0179,route,/user/notification_state (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0180,route,/user/notifications_count (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0181,route,/user/mark_all_notifications_read (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0182,route,/user/verify_credentials (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0183,route,/user/set_flair (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0184,route,/user/follow (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0185,route,/user/unfollow (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0186,route,/user/note (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0187,route,/user/ban (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0188,route,/user/unban (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0189,route,/user/register (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0190,route,/user/get_captcha (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0191,route,/upload/image (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0192,route,/upload/community_image (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0193,route,/upload/user_image (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0194,route,/image/delete (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0195,route,/filter_selection (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0196,route,/choose_topics (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0197,route,/passkeys/login_options (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0198,route,/passkeys/login_verification (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0199,route,/logout (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0200,route,/register (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0201,route,/please_wait (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0202,route,/not_trustworthy (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0203,route,/check_email (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0204,route,/resend_email (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0205,route,/reset_password_request (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0206,route,/reset_password/<token> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0207,route,/verify_email/<token> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0208,route,/validation_required (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0209,route,/permission_denied (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0210,route,/google_login (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0211,route,/google_connect (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0212,route,/google_authorize (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0213,route,/google_connect_callback (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0214,route,/mastodon_login (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0215,route,/mastodon_authorize (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0216,route,/mastodon_connect (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0217,route,/mastodon_connect_callback (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0218,route,/discord_login (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0219,route,/discord_connect (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0220,route,/discord_authorize (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0221,route,/discord_connect_callback (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0222,route,/chat (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0223,route,/chat/<int:to> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0224,route,/chat/denied (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0225,route,/chat/blocked (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0226,route,/chat/empty (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0227,route,/chat/ban_from_mod (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0228,route,/chat/<int:instance_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0229,route,/chat/refresh-conversation (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0230,route,/add_local (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0231,route,/add_remote (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0232,route,/search-names (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0233,route,/<actor>/feed (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0234,route,/<actor>/ical (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0235,route,/<actor>/subscribe (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0236,route,/<actor>/unsubscribe (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0237,route,/<actor>/join_then_add (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0238,route,/<int:community_id>/edit (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0239,route,/<int:community_id>/notification (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0240,route,/<int:community_id>/fave (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0241,route,/<actor>/move (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0242,route,/<actor>/rss_feeds (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0243,route,/<actor>/my_flair (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0244,route,/leave_all (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0245,route,/<actor>/invite (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0246,route,/<actor>/accept_invite (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0247,route,/lookup/<community> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0248,route,/check_url_already_posted (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0249,route,/community_changed (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0250,route,/<int:community_id>/membership (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0251,route,/get_sidebar/<int:community_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0252,route,/domains (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0253,route,/domains/banned (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0254,route,/domains/unban_all (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0255,route,/feed/new (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0256,route,/feed/add_remote (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0257,route,/f/<feed_name> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0258,route,/feed/lookup (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0259,route,/f/<path:feed_path>.rss (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0260,route,/instance/people (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0261,route,/instance/add_people (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0262,route,/home (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0263,route,/add_post (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0264,route,/modlog/search_suggestions (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0265,route,/about (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0266,route,/privacy (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0267,route,/robots.txt (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0268,route,/.well-known/security.txt (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0269,route,/sitemap.xml (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0270,route,/rsl.xml (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0271,route,/keyboard_shortcuts (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0272,route,/replay_inbox (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0273,route,/honey (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0274,route,/honey/<whatever> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0275,route,/test (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0276,route,/communities_menu (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0277,route,/explore_menu (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0278,route,/topics_menu (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0279,route,/feeds_menu (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0280,route,/share (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0281,route,/protocol_handler (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0282,route,/test_email (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0283,route,/test_redis (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0284,route,/test_ip (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0285,route,/test_s3 (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0286,route,/test_hashing (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0287,route,/test_ldap (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0288,route,/test_ldap_login (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0289,route,/test_libretranslate (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0290,route,/find_voters (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0291,route,/actor (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0292,route,/service_worker.js (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0293,route,/manifest.json (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0294,route,/static/manifest.json (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0295,route,/feeds (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0296,route,/explore (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0297,route,/statistics (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0298,route,/statistics/<software> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0299,route,/r/random (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0300,route,/random (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0301,route,/r/randnsfw (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0302,route,/r/randomnsfw (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0303,route,/randomnsfw (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0304,route,/content_warning (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0305,route,/anoobis (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0306,route,/bot_challenge/<uuid> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0307,route,/botchallenge/<uuid> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0308,route,/my-year-in-review/<year> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0309,route,/webhook (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0310,route,/health (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0311,route,/health2 (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0312,route,/post/<int:comment_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0313,route,/poll/<int:post_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0314,route,/post_teaser/<int:post_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0315,route,/post/search_community_suggestions (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0316,route,/post_preview (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0317,route,/retrieve_remote_post (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0318,route,/tags (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0319,route,/tags/banned (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0320,route,/tags/cloud (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0321,route,/tags/posts (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0322,route,/topic/<path:topic_path> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0323,route,/topic/<path:topic_path>.rss (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0324,route,/topic/<topic_name> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0325,route,/topics/new (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0326,route,/topic/suggestion-denied (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0327,route,/people (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0328,route,/user/remove_avatar (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0329,route,/user/remove_cover (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0330,route,/user/connect_oauth (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0331,route,/user/community (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0332,route,/user/flair (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0333,route,/delete_account (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0334,route,/notifications (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0335,route,/notifications/all_read (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0336,route,/user/newsletter (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0337,route,/user/email_notifs (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0338,route,/bookmarks (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0339,route,/bookmarks/comments (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0340,route,/alerts (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0341,route,/alerts/<type> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0342,route,/scheduled_posts (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0343,route,/hidden_posts (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0344,route,/read-posts (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0345,route,/read-posts/<sort> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0346,route,/read-posts/delete (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0347,route,/user/lookup (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0348,route,/user/follow_requests (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0349,route,/donate (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0350,route,/stripe_redirect/<plan> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0351,route,/stripe_webhook (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0352,route,/stripe_result/<result> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0353,route,/plan_unsubscribe/<account_id> (1 routes),implemented,docs/route-manifest.csv: 1 rows,2026-11-11
+F0354,api reference,Server Configuration,documented,docs/API_REFERENCE.md:46,2026-07-30
+F0355,api reference,Environment Variables,documented,docs/API_REFERENCE.md:61,2026-07-30
+F0356,api reference,Authentication,documented,docs/API_REFERENCE.md:70,2026-07-30
+F0357,api reference,Token Format,documented,docs/API_REFERENCE.md:72,2026-07-30
+F0358,api reference,Auth Status,documented,docs/API_REFERENCE.md:78,2026-07-30
+F0359,api reference,Password Hashing,documented,docs/API_REFERENCE.md:82,2026-07-30
+F0360,api reference,API Endpoints — Complete Reference,documented,docs/API_REFERENCE.md:90,2026-07-30
+F0361,api reference,Health & Root,documented,docs/API_REFERENCE.md:94,2026-07-30
+F0362,api reference,Auth (Register / Login),documented,docs/API_REFERENCE.md:113,2026-07-30
+F0363,api reference,Communities,documented,docs/API_REFERENCE.md:157,2026-07-30
+F0364,api reference,Community Settings,documented,docs/API_REFERENCE.md:190,2026-07-30
+F0365,api reference,Posts,documented,docs/API_REFERENCE.md:230,2026-07-30
+F0366,api reference,Post Move (Moderation),documented,docs/API_REFERENCE.md:267,2026-07-30
+F0367,api reference,Voting,documented,docs/API_REFERENCE.md:293,2026-07-30
+F0368,api reference,Comments,documented,docs/API_REFERENCE.md:318,2026-07-30
+F0369,api reference,Reactions (Emoji),documented,docs/API_REFERENCE.md:356,2026-07-30
+F0370,api reference,Polls,documented,docs/API_REFERENCE.md:388,2026-07-30
+F0371,api reference,Favorites,documented,docs/API_REFERENCE.md:429,2026-07-30
+F0372,api reference,Tags,documented,docs/API_REFERENCE.md:459,2026-07-30
+F0373,api reference,Hashtags,documented,docs/API_REFERENCE.md:489,2026-07-30
+F0374,api reference,Search,documented,docs/API_REFERENCE.md:513,2026-07-30
+F0375,api reference,Events,documented,docs/API_REFERENCE.md:549,2026-07-30
+F0376,api reference,Scheduled Posts,documented,docs/API_REFERENCE.md:590,2026-07-30
+F0377,api reference,Notifications,documented,docs/API_REFERENCE.md:627,2026-07-30
+F0378,api reference,User Settings,documented,docs/API_REFERENCE.md:658,2026-07-30
+F0379,api reference,Profile & Following,documented,docs/API_REFERENCE.md:693,2026-07-30
+F0380,api reference,Media Upload,documented,docs/API_REFERENCE.md:762,2026-07-30
+F0381,api reference,Video Upload,documented,docs/API_REFERENCE.md:789,2026-07-30
+F0382,api reference,Chat (WebSocket + REST),documented,docs/API_REFERENCE.md:812,2026-07-30
+F0383,api reference,Modlog,documented,docs/API_REFERENCE.md:863,2026-07-30
+F0384,api reference,Instance Blocking (Admin),documented,docs/API_REFERENCE.md:885,2026-07-30
+F0385,api reference,ActivityPub / WebFinger,documented,docs/API_REFERENCE.md:924,2026-07-30
+F0386,api reference,RSS Feeds,documented,docs/API_REFERENCE.md:979,2026-07-30
+F0387,api reference,Database Schema,documented,docs/API_REFERENCE.md:1005,2026-07-30
+F0388,api reference,Tables (29 total),documented,docs/API_REFERENCE.md:1007,2026-07-30
+F0389,api reference,Indexes (25),documented,docs/API_REFERENCE.md:1040,2026-07-30
+F0390,api reference,Foreign Key Constraints,documented,docs/API_REFERENCE.md:1072,2026-07-30
+F0391,api reference,Source File Mapping,documented,docs/API_REFERENCE.md:1118,2026-07-30
+F0392,api reference,Known Gaps & TODOs,documented,docs/API_REFERENCE.md:1151,2026-07-30
+F0393,api reference,Authentication & Authorization,documented,docs/API_REFERENCE.md:1153,2026-07-30
+F0394,api reference,Missing Endpoints (compared to typical PieFed),documented,docs/API_REFERENCE.md:1159,2026-07-30
+F0395,api reference,Chat,documented,docs/API_REFERENCE.md:1207,2026-07-30
+F0396,api reference,ActivityPub,documented,docs/API_REFERENCE.md:1215,2026-07-30
+F0397,api reference,Pagination,documented,docs/API_REFERENCE.md:1223,2026-07-30
+F0398,api reference,Error Handling,documented,docs/API_REFERENCE.md:1226,2026-07-30
+F0399,api reference,Test Coverage,documented,docs/API_REFERENCE.md:1232,2026-07-30
+F0400,api reference,Integration Tests (34 tests),documented,docs/API_REFERENCE.md:1234,2026-07-30
+F0401,api reference,Known Test Issues,documented,docs/API_REFERENCE.md:1275,2026-07-30
+F0402,plan,"Step 1 — vendor the assets (tracked, so they survive `dist/` being rebuilt)",planned,docs/plan/2026-11-11-ui-parity-m1.md:8,2026-11-11
+F0403,plan,Step 2 — the shell (`frontend/index.html`),planned,docs/plan/2026-11-11-ui-parity-m1.md:25,2026-11-11
+F0404,plan,"Step 3 — navbar + container + footer (`frontend/src/components.rs`, `app.rs`)",planned,docs/plan/2026-11-11-ui-parity-m1.md:41,2026-11-11
+F0405,plan,Step 4 — the feed page (`frontend/src/pages.rs` Home),planned,docs/plan/2026-11-11-ui-parity-m1.md:69,2026-11-11
+F0406,plan,Step 5 — post teaser (`frontend/src/components.rs` PostCard),planned,docs/plan/2026-11-11-ui-parity-m1.md:84,2026-11-11
+F0407,plan,Step 6 — tolerate orphaned rows (`frontend/src/api.rs`),planned,docs/plan/2026-11-11-ui-parity-m1.md:108,2026-11-11
+F0408,plan,"Step 7 — build, deploy, verify",planned,docs/plan/2026-11-11-ui-parity-m1.md:120,2026-11-11
+F0409,plan,"What v1.9.0 actually contains (from the diff, not the release note)",planned,docs/plan/2026-11-15-v190-parity.md:8,2026-11-15
+F0410,plan,Non-goals (deliberately not in this pass),planned,docs/plan/2026-11-15-v190-parity.md:19,2026-11-15
+F0411,plan,Prerequisite: the two port checkouts have diverged,planned,docs/plan/2026-11-15-v190-parity.md:31,2026-11-15
+F0412,plan,Tasks,planned,docs/plan/2026-11-15-v190-parity.md:40,2026-11-15
+F0413,plan,T1 — migration `migrations/020_v190_blocklists_totp.sql,planned,docs/plan/2026-11-15-v190-parity.md:42,2026-11-15
+F0414,plan,"T2 — `backend/src/blocklist.rs`, the rules",planned,docs/plan/2026-11-15-v190-parity.md:53,2026-11-15
+F0415,plan,T3 — routes (web + AP) and inbox arms,planned,docs/plan/2026-11-15-v190-parity.md:66,2026-11-15
+F0416,plan,T4 — `/api/alpha/blocklist*,planned,docs/plan/2026-11-15-v190-parity.md:83,2026-11-15
+F0417,plan,T5 — `backend/src/totp.rs,planned,docs/plan/2026-11-15-v190-parity.md:89,2026-11-15
+F0418,plan,T6 — `backend/src/auto_ban.rs,planned,docs/plan/2026-11-15-v190-parity.md:106,2026-11-15
+F0419,plan,T7 — voting pattern on the profile,planned,docs/plan/2026-11-15-v190-parity.md:120,2026-11-15
+F0420,plan,T8 — fold into ferrisfeed,planned,docs/plan/2026-11-15-v190-parity.md:126,2026-11-15
+F0421,plan,Acceptance,planned,docs/plan/2026-11-15-v190-parity.md:132,2026-11-15
+F0422,plan,"Corrections to the plan above, and why",planned,docs/plan/2026-11-15-v190-parity.md:166,2026-11-15
+F0423,plan,Deviations from upstream (each one recorded in the module that carries it),planned,docs/plan/2026-11-15-v190-parity.md:188,2026-11-15
+F0424,plan,Mutation evidence (the tests can fail),planned,docs/plan/2026-11-15-v190-parity.md:208,2026-11-15

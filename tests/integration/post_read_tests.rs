@@ -25,7 +25,7 @@ use sqlx::PgPool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn base_url() -> String {
-    std::env::var("PIEFED_TEST_URL").expect("PIEFED_TEST_URL must point at a running ferrisfeed-backend")
+    std::env::var("PIEFED_TEST_URL").expect("PIEFED_TEST_URL must point at a running piefed-backend")
 }
 
 fn database_url() -> String {

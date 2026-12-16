@@ -1,5 +1,5 @@
 [package]
-name = "ferrisfeed-backend"
+name = "piefed-backend"
 version = "0.1.0"
 edition = "2021"
 description = "FerrisFeed backend in Rust + Axum"

@@ -3,7 +3,7 @@
 ## First Steps (Every Session)
 
 1. **Read CONTEXT.md** — Contains complete project state, architecture, API endpoints, known issues.
-2. **Check build** — `cargo build -p ferrisfeed-backend`
+2. **Check build** — `cargo build -p piefed-backend`
 3. **Check tests** — `cargo test -p ferrisfeed-tests` (requires running server)
 
 ## Project Conventions

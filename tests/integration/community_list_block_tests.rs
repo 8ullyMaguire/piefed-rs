@@ -38,7 +38,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn base_url() -> String {
     std::env::var("PIEFED_TEST_URL").expect(
-        "PIEFED_TEST_URL must point at a running ferrisfeed-backend. There is no \
+        "PIEFED_TEST_URL must point at a running piefed-backend. There is no \
          default on purpose: the binary's own default port is held by an unrelated \
          service on the build host, so a defaulted run silently tests the wrong \
          server and reports API failures that are not bugs.",

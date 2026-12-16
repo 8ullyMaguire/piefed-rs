@@ -1,3 +1,5 @@
+> Current-state pointer: [docs/STATUS.md](STATUS.md) (derived 2026-11-26; this file is retained).
+
 # PieFed (pyfedi) → PieFed-RS Parity Matrix
 
 > **Purpose**: First-step survey for the multi-session Python→Rust port effort. Maps what upstream
@@ -393,3 +395,10 @@ Full port record, deviations and mutation evidence: `docs/plan/2026-11-15-v190-p
 Named gaps in this milestone: the TOTP QR *image* (the URI is served; encoding a PNG is a
 dependency decision), and `statistics` caching (`6380a700`), which the port does not need
 because the series is computed on request over a small local corpus.
+
+**Reviewer surface is not upstream parity.** The auto-ban row above already implements the
+2026-11-17 PieFed article: follow instances, accept reasons by keyword, reversible by `Undo`. Do not
+rebuild it. A TL>=N "who deserves a ban" ranking is refused estate-wide (ADR 0072); any reviewer
+surface is a read-only case queue with reason codes, distinct-signal counts and sample sizes, feeding
+the existing ledger/cases substrate. If this port grows that surface, it is a fork-layer feature
+declared in the estate roadmap, not a parity change.

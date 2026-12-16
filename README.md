@@ -44,23 +44,23 @@ the gate list (G0–G10, T0+) live in the vault project folder
 ## Layout
 
 ```
-backend/          Rust backend (binary: ferrisfeed-backend)
+backend/          Rust backend (binary: piefed-backend)
 frontend/         Leptos CSR frontend (served from frontend/dist)
 migrations/       SQLx migrations, ordered; embedded at compile time
 tests/            Integration tests (see tests/Cargo.toml for the targets)
 docs/             PARITY_MATRIX.md, CONTEXT.md, ARCHITECTURE.md, ...
 ```
 
-Note the binary keeps the name `ferrisfeed-backend` for now; renaming it is a
-deployment change, not a port change.
+The backend binary is named `piefed-backend`; the deployed unit stays
+`piefed.service`. This was a binary rename, not a product rename.
 
 ## Running
 
 ```sh
-CARGO_TARGET_DIR=~/.cache/cargo-target cargo build -p ferrisfeed-backend
+CARGO_TARGET_DIR=~/.cache/cargo-target cargo build -p piefed-backend
 DATABASE_URL="postgres://piefed@127.0.0.1:5455/piefed" \
   JWT_SECRET=dev-secret-change-me PORT=8099 \
-  ~/.cache/cargo-target/debug/ferrisfeed-backend
+  ~/.cache/cargo-target/debug/piefed-backend
 ```
 
 Migrations run on startup. **`PORT` defaults to 8006**, which is held by an
