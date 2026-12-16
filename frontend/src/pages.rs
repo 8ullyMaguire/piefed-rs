@@ -707,6 +707,22 @@ fn stamp(iso: &str) -> String {
     iso.get(..16).unwrap_or(iso).replace('T', " ")
 }
 
+/// A general-realm Atlas tag search URL. Percent-encodes UTF-8 bytes so a
+/// community name cannot break the query; the caller decides whether the
+/// community is safe to hand to the general realm.
+fn atlas_tag_search_url(name: &str) -> String {
+    let query = format!("tag:\"{}\"", name.replace('"', "").trim());
+    let mut out = String::new();
+    for b in query.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    format!("https://atlas.polarisocial.xyz/search?q={out}")
+}
+
 // ─────────────────────────── one community ───────────────────────────
 
 #[component]
@@ -778,6 +794,9 @@ pub fn CommunityPage() -> impl IntoView {
                         // remote domain on a local community, so the handle is
                         // the plain one.
                         <p class="text-muted">{format!("/c/{community_name}")}</p>
+                        {(!c.nsfw && !c.nsfl && !c.name.trim().is_empty()).then(|| view! {
+                            <p class="small mb-1"><a href=atlas_tag_search_url(&c.name) target="_blank" rel="noopener">"Search Atlas for this community"</a></p>
+                        })}
 
                         // `_community_nav.html` desktop block
                         <div class="d-xl-flex justify-content-between d-none my-1">
