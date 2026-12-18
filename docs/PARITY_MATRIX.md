@@ -447,13 +447,13 @@ their upstream paths.
 | Content-retention/banned transparency pages, ETag `site_last_active`, `Cache-Control` for anoobis and RSS, `mark_site_active` | ported | `transparency.rs`, `site_activity.rs`, `rss.rs`, `anoobis.rs`, `migrations/027_v198_content_retention_integer.sql` | `v198_tests::v198_content_retention_page_gated_and_lists_communities`; `v198_site_last_active_drives_rss_etags_and_cache_timeout`; `v198_anoobis_page_cache_header_and_next_validation` |
 | Background jobs: prune image cache command, JSON-LD context refresh, send-queue batching, same-actor inbox serialisation, no-redirect fetch, instance-health per-instance isolation/admin role sync | ported | `ops.rs`, `inbox_lock.rs`, `ld_signature.rs`, `send_queue.rs`, `instance_health.rs`, `lemmy_compat.rs`, `main.rs`, migrations `025`/`026` | `v198_tests::v198_purge_remote_image_cache_dry_run_then_clears_and_prunes`; `instance_health_tests` 16/0 (isolation, admin sync, no-redirect); `inbox_lock::` tests |
 | `/community/list` `q` also matches `Community.name`, plus `type_`/`show_nsfw`/`nsfl`/`genai` filters | ported | `alpha_site_comm.rs` | `v198_tests::v198_community_list_q_matches_name_and_applies_type_and_show_filters` |
-| `app/utils.py` helper deltas (`is_image_url`/`is_video_url` None-safe, `get_notable_accounts`, `blockquote_text`, `emoji_filter_conditions`, `allowed_tags` module constant) | ported | `utils.rs`, `markdown.rs`, `lemmy_compat.rs` | `utils::` 5/0; `markdown::` 35/0; `lemmy_compat` tests |
+| `app/utils.py` helper deltas (`is_image_url`/`is_video_url` None-safe, `get_notable_accounts`, `blockquote_text`, `emoji_filter_conditions`, `allowed_tags` module constant) | ported | `utils.rs`, `markdown.rs`, `lemmy_compat.rs` | `utils::` 5/0; `markdown::` 35/0; `lemmy_compat` tests; `v198_lemmy_site_reads_settings_emoji_filter_column` |
 
 Verification run 2026-12-18 on this commit: combined lane
 `v198_tests instance_health_tests schema_code_agreement_tests post_tag_tests
 t2_viewer_filter_surfaces_tests t2_alpha_site_comm_tests t2_alpha_user_reply_tests
 ap_vote_tests t0_quote_request_tests v18x_schema_tests v190_tests post_read_tests`
-→ **lane exit 0**; counts in table above (`v198_tests` 28/0, `instance_health_tests`
+→ **lane exit 0**; counts in table above (`v198_tests` 29/0, `instance_health_tests`
 16/0, `schema_code_agreement_tests` 4/0, `post_tag_tests` 6/0,
 `t2_viewer_filter_surfaces_tests` 11/0, `t2_alpha_site_comm_tests` 14/0,
 `t2_alpha_user_reply_tests` 12/0, `ap_vote_tests` 7/0, `t0_quote_request_tests` 6/0,

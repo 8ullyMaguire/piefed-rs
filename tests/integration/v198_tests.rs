@@ -3282,3 +3282,19 @@ async fn v198_announce_ordered_collection_list_and_url_boost_wrapping() {
     .expect("dup log");
     assert_eq!(logged, 1, "local-content URL is ignored");
 }
+
+#[tokio::test]
+async fn v198_lemmy_site_reads_settings_emoji_filter_column() {
+    let client = client();
+    let resp = client
+        .get(format!("{}/api/v3/site", base_url()))
+        .send()
+        .await
+        .expect("lemmy site request");
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    assert_eq!(status.as_u16(), 200, "/api/v3/site must not 500: {text}");
+    let body: Value = serde_json::from_str(&text).expect("site json");
+    assert!(body.get("site_view").is_some(), "site_view present: {body}");
+    assert!(body["site_view"].get("local_site").is_some());
+}
