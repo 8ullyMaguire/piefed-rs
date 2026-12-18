@@ -128,8 +128,8 @@ pub async fn register(
 
     let user = sqlx::query_as::<_, UserRow>(
         r#"
-        INSERT INTO "user" (user_name, email, password_hash, instance_id, created, last_seen)
-        VALUES ($1, $2, $3, $4, NOW(), NOW())
+        INSERT INTO "user" (user_name, email, password_hash, instance_id, verified, created, last_seen)
+        VALUES ($1, $2, $3, $4, TRUE, NOW(), NOW())
         RETURNING id, user_name as username
         "#,
     )

@@ -1113,3 +1113,89 @@ async fn alpha_registration_validation_and_outcomes() {
     // Leave the shared lane settings as the seed had them.
     set_registration_settings(&db, "open", None, false, false).await;
 }
+
+#[tokio::test]
+async fn alpha_auth_errors_use_upstream_api_auth_envelope() {
+    let db = pool().await;
+    let client = client();
+    let (user_id, token) = register(&client, &db, "v198auth").await;
+    let base = format!("{}/api/alpha", base_url());
+    let endpoint = format!("{base}/user/filter/list");
+
+    // Missing token.
+    let resp = client.get(&endpoint).send().await.expect("no token");
+    assert_eq!(resp.status().as_u16(), 401);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], 401, "{body}");
+    assert_eq!(body["message"], "incorrect_login", "{body}");
+    assert_eq!(body["status"], "Unauthorized", "{body}");
+
+    // Undecodable token.
+    let resp = client
+        .get(&endpoint)
+        .header("Authorization", "Bearer not-a-jwt")
+        .send()
+        .await
+        .expect("bad token");
+    assert_eq!(resp.status().as_u16(), 401);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["message"], "incorrect_login - problem decoding bearer token", "{body}");
+
+    async fn state_call(
+        client: &reqwest::Client,
+        endpoint: &str,
+        token: &str,
+    ) -> (u16, Value) {
+        let resp = client
+            .get(endpoint)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("state call");
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    // Verified user can reach the endpoint.
+    let (status, body) = state_call(&client, &endpoint, &token).await;
+    assert_eq!(status, 200, "{body}");
+
+    for (sql, message) in [
+        ("UPDATE \"user\" SET verified = FALSE WHERE id = $1", "email_not_verified"),
+        ("UPDATE \"user\" SET banned = TRUE WHERE id = $1", "site_ban"),
+        ("UPDATE \"user\" SET deleted = TRUE WHERE id = $1", "deleted"),
+        ("UPDATE \"user\" SET ap_id = 'https://remote.example/u/x' WHERE id = $1", "incorrect_login"),
+    ] {
+        sqlx::query(sql).bind(user_id).execute(&db).await.unwrap();
+        let (status, body) = state_call(&client, &endpoint, &token).await;
+        assert_eq!(status, 401, "{message}: {body}");
+        assert_eq!(body["code"], 401, "{message}: {body}");
+        assert_eq!(body["message"], message, "{body}");
+        assert_eq!(body["status"], "Unauthorized", "{body}");
+        sqlx::query(
+            "UPDATE \"user\" SET verified = TRUE, banned = FALSE, deleted = FALSE, ap_id = NULL WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    // A pending registration application blocks an otherwise valid account.
+    sqlx::query(
+        "INSERT INTO user_registration (user_name, email, approved) \
+         SELECT user_name, COALESCE(email, 'pending@example.org'), FALSE FROM \"user\" WHERE id = $1",
+    )
+    .bind(user_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, body) = state_call(&client, &endpoint, &token).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["message"], "registration_application_is_pending", "{body}");
+    sqlx::query("DELETE FROM user_registration WHERE user_name = (SELECT user_name FROM \"user\" WHERE id = $1)")
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .unwrap();
+}

@@ -148,11 +148,46 @@ where
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let token = bearer_token(parts).ok_or(AppError::Unauthorized)?;
-        let claims = verify_token(&token)?;
+        // pyfedi v1.9.8 authorise_api_user: every failure is an ApiAuthError
+        // (HTTP 401 {"code":401,"message":<name>,"status":"Unauthorized"}).
+        let token = bearer_token(parts).ok_or_else(|| AppError::api_auth("incorrect_login"))?;
+        let claims = verify_token(&token)
+            .map_err(|_| AppError::api_auth("incorrect_login - problem decoding bearer token"))?;
         let pool: PgPool = PgPool::from_ref(state);
         if is_token_revoked(&pool, &token).await? {
-            return Err(AppError::Unauthorized);
+            return Err(AppError::api_auth("incorrect_login"));
+        }
+        let user_state: Option<(bool, bool, bool, Option<String>)> = sqlx::query_as(
+            "SELECT COALESCE(verified, FALSE), banned, deleted, ap_id \
+             FROM \"user\" WHERE id = $1",
+        )
+        .bind(claims.sub)
+        .fetch_optional(&pool)
+        .await?;
+        let Some((verified, banned, deleted, ap_id)) = user_state else {
+            return Err(AppError::api_auth("incorrect_login"));
+        };
+        if deleted {
+            return Err(AppError::api_auth("deleted"));
+        }
+        if banned {
+            return Err(AppError::api_auth("site_ban"));
+        }
+        if !verified {
+            return Err(AppError::api_auth("email_not_verified"));
+        }
+        if ap_id.is_some() {
+            return Err(AppError::api_auth("incorrect_login"));
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM user_registration \
+             WHERE user_name = $1 AND approved = FALSE)",
+        )
+        .bind(&claims.username)
+        .fetch_one(&pool)
+        .await?;
+        if waiting {
+            return Err(AppError::api_auth("registration_application_is_pending"));
         }
         Ok(AuthUser::from_claims(&claims))
     }
@@ -172,8 +207,13 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         match AuthUser::from_request_parts(parts, state).await {
             Ok(user) => Ok(OptionalAuthUser(Some(user))),
-            Err(AppError::Unauthorized) => Ok(OptionalAuthUser(None)),
-            Err(AppError::InvalidToken) => Ok(OptionalAuthUser(None)),
+            // No usable credential means anonymous on an optional route. A
+            // token that is present but fails state checks is also treated as
+            // absent here (the route did not require auth); required-auth
+            // routes use AuthUser and surface the 401 message.
+            Err(AppError::Api { code: 401, .. })
+            | Err(AppError::Unauthorized)
+            | Err(AppError::InvalidToken) => Ok(OptionalAuthUser(None)),
             Err(e) => Err(e),
         }
     }
