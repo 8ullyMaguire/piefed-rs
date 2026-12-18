@@ -1313,3 +1313,400 @@ async fn private_message_conversation_person_id_is_optional() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["private_messages"], json!([]), "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// pyfedi v1.9.8 Announce security (tests/activitypub/test_announce_security.py)
+// ---------------------------------------------------------------------------
+
+fn host_header() -> String {
+    base_url()
+        .replace("https://", "")
+        .replace("http://", "")
+}
+
+fn date_offset(secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(secs))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+fn generate_keypair() -> (String, String) {
+    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+    let pkey = openssl::pkey::PKey::from_rsa(rsa).unwrap();
+    (
+        String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+        String::from_utf8(pkey.public_key_to_pem().unwrap()).unwrap(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn signed_headers(
+    method: &str,
+    path: &str,
+    host: &str,
+    date: &str,
+    body: &[u8],
+    header_names: &[&str],
+    private_pem: &str,
+    key_id: &str,
+) -> std::collections::HashMap<String, String> {
+    use openssl::hash::{hash, MessageDigest};
+    use openssl::sign::Signer;
+
+    let digest = format!(
+        "SHA-256={}",
+        base64::encode(hash(MessageDigest::sha256(), body).unwrap())
+    );
+    let mut all: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    all.insert("host".into(), host.to_string());
+    all.insert("date".into(), date.to_string());
+    all.insert("digest".into(), digest);
+    all.insert("content-type".into(), "application/activity+json".into());
+
+    let mut lines: Vec<String> = Vec::new();
+    for name in header_names {
+        let value = match *name {
+            "(request-target)" => format!("{} {}", method.to_lowercase(), path),
+            other => all.get(other).cloned().unwrap_or_default(),
+        };
+        lines.push(format!("{}: {}", name.to_lowercase(), value));
+    }
+    let cleartext = lines.join("\n");
+    let key = openssl::pkey::PKey::private_key_from_pem(private_pem.as_bytes()).unwrap();
+    let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+    signer
+        .set_rsa_padding(openssl::rsa::Padding::PKCS1)
+        .unwrap();
+    signer.update(cleartext.as_bytes()).unwrap();
+    let signature = base64::encode(signer.sign_to_vec().unwrap());
+    let list = header_names
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    all.insert(
+        "signature".into(),
+        format!(
+            "keyId=\"{}\",headers=\"{}\",signature=\"{}\",algorithm=\"rsa-sha256\"",
+            key_id, list, signature
+        ),
+    );
+    all
+}
+
+struct RemoteSigner {
+    url: String,
+    private_pem: String,
+    key_id: String,
+}
+
+async fn remote_signer_user(db: &PgPool, suffix: &str) -> RemoteSigner {
+    let (private_pem, public_pem) = generate_keypair();
+    let name = unique(suffix);
+    let domain = format!("remote-{}.example", unique("dom"));
+    let url = format!("https://{}/u/{}", domain, name);
+    sqlx::query(
+        r#"INSERT INTO "user" (user_name, ap_profile_id, public_key, ap_id, ap_inbox_url)
+           VALUES ($1, $2, $3, $2, $4)"#,
+    )
+    .bind(&name)
+    .bind(&url)
+    .bind(&public_pem)
+    .bind(format!("https://{}/inbox", domain))
+    .execute(db)
+    .await
+    .expect("register remote user");
+    sqlx::query("INSERT INTO ap_key (actor_url, private_key, public_key) VALUES ($1, '', $2)")
+        .bind(&url)
+        .bind(&public_pem)
+        .execute(db)
+        .await
+        .expect("publish remote user key");
+    RemoteSigner {
+        key_id: format!("{url}#main-key"),
+        url,
+        private_pem,
+    }
+}
+
+async fn remote_signer_community(db: &PgPool, suffix: &str) -> (i64, RemoteSigner) {
+    let (private_pem, public_pem) = generate_keypair();
+    let name = unique(suffix);
+    let domain = format!("remote-{}.example", unique("dom"));
+    let url = format!("https://{}/c/{}", domain, name);
+    let id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO community (name, title, ap_profile_id, ap_public_url, public_key, ap_inbox_url)
+        VALUES ($1, $1, $2, $2, $3, $4)
+        RETURNING id
+        "#,
+    )
+    .bind(&name)
+    .bind(&url)
+    .bind(&public_pem)
+    .bind(format!("https://{}/inbox", domain))
+    .fetch_one(db)
+    .await
+    .expect("register remote community");
+    sqlx::query("INSERT INTO ap_key (actor_url, private_key, public_key) VALUES ($1, '', $2)")
+        .bind(&url)
+        .bind(&public_pem)
+        .execute(db)
+        .await
+        .expect("publish remote community key");
+    (
+        id,
+        RemoteSigner {
+            key_id: format!("{url}#main-key"),
+            url,
+            private_pem,
+        },
+    )
+}
+
+async fn deliver_signed(
+    client: &reqwest::Client,
+    signer: &RemoteSigner,
+    activity: &Value,
+) -> reqwest::StatusCode {
+    let body = serde_json::to_vec(activity).unwrap();
+    let headers = signed_headers(
+        "POST",
+        "/inbox",
+        &host_header(),
+        &date_offset(0),
+        &body,
+        &[
+            "(request-target)",
+            "host",
+            "date",
+            "digest",
+            "content-type",
+        ],
+        &signer.private_pem,
+        &signer.key_id,
+    );
+    client
+        .post(format!("{}/inbox", base_url()))
+        .header("content-type", "application/activity+json")
+        .header("host", host_header())
+        .header("date", &headers["date"])
+        .header("digest", &headers["digest"])
+        .header("signature", &headers["signature"])
+        .body(body)
+        .send()
+        .await
+        .expect("deliver signed activity")
+        .status()
+}
+
+fn announce(outer: &str, id: &str, inner: Value) -> Value {
+    json!({
+        "@context": ["https://www.w3.org/ns/activitystreams"],
+        "id": id,
+        "type": "Announce",
+        "actor": outer,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        "object": inner
+    })
+}
+
+fn announced_create(actor: &str, post_id: &str, activity_id: &str, audience: &str) -> Value {
+    json!({
+        "id": activity_id,
+        "type": "Create",
+        "actor": actor,
+        "audience": audience,
+        "object": {
+            "id": post_id,
+            "type": "Page",
+            "attributedTo": actor,
+            "audience": audience,
+            "name": "forged post",
+            "content": "announced content"
+        }
+    })
+}
+
+#[tokio::test]
+async fn v198_announce_security_rejects_person_and_local_forgeries() {
+    let db = pool().await;
+    let client = client();
+    let (news_id, news) = remote_signer_community(&db, "news").await;
+    let (_movies_id, movies) = remote_signer_community(&db, "movies").await;
+    let alice = remote_signer_user(&db, "alice").await;
+    let eve = remote_signer_user(&db, "eve").await;
+
+    // A Person cannot vouch for an inner Create by somebody else.
+    let person_attack = announce(
+        &eve.url,
+        &format!("https://evil.test/announce/{}", unique("p")),
+        announced_create(
+            &alice.url,
+            &format!("https://lemmy.world/post/{}", unique("x")),
+            &format!("https://evil.test/create/{}", unique("x")),
+            &news.url,
+        ),
+    );
+    let attack_id = person_attack["id"].as_str().unwrap().to_string();
+    deliver_signed(&client, &eve, &person_attack).await;
+    let person_inner_id = person_attack["object"]["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let forged: i64 = sqlx::query_scalar("SELECT count(*) FROM post WHERE ap_id = $1")
+        .bind(&person_inner_id)
+        .fetch_one(&db)
+        .await
+        .expect("count forged post");
+    assert_eq!(forged, 0, "a Person Announce must not create a post");
+    let failures: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM activity_pub_log WHERE ap_id = $1 AND status = 'failure'",
+    )
+    .bind(&attack_id)
+    .fetch_one(&db)
+    .await
+    .expect("person rejection log");
+    assert!(failures > 0, "rejection must be logged");
+
+    // A local-actor spelling (uppercase host) is rejected even when a
+    // community signs the Announce. Use a real local actor's published URL so
+    // the check is about canonicalization, not about the test's dial address.
+    let local_name = unique("v198local");
+    let resp = client
+        .post(format!("{}/api/auth/register", base_url()))
+        .json(&json!({
+            "username": &local_name,
+            "email": format!("{}@example.org", local_name),
+            "password": "piefed-test-pw-1"
+        }))
+        .send()
+        .await
+        .expect("register local user");
+    assert!(resp.status().is_success());
+    let local_actor_url: String = sqlx::query_scalar(
+        r#"SELECT COALESCE(ap_profile_id, ap_id, '') FROM "user" WHERE user_name = $1"#,
+    )
+    .bind(&local_name)
+    .fetch_one(&db)
+    .await
+    .expect("local actor url");
+    assert!(!local_actor_url.is_empty(), "local user needs a published actor URL");
+    let spoof_actor = local_actor_url.to_uppercase();
+    let local_attack = announce(
+        &news.url,
+        &format!("https://evil.test/announce/{}", unique("l")),
+        announced_create(
+            &spoof_actor,
+            &format!("https://lemmy.world/post/{}", unique("l")),
+            &format!("https://evil.test/create/{}", unique("l")),
+            &news.url,
+        ),
+    );
+    let local_inner_id = local_attack["object"]["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    deliver_signed(&client, &news, &local_attack).await;
+    let local_created: i64 = sqlx::query_scalar("SELECT count(*) FROM post WHERE ap_id = $1")
+        .bind(&local_inner_id)
+        .fetch_one(&db)
+        .await
+        .expect("count local spoof post");
+    assert_eq!(
+        local_created, 0,
+        "a local actor spelled with an uppercase host must not be created"
+    );
+
+    // A community can only vouch for content in its own community. A Like by
+    // alice on a NEWS post, announced by MOVIES, must not be recorded.
+    let post_ap_id = format!("https://lemmy.world/post/{}", unique("target"));
+    let post_id: i64 = sqlx::query_scalar(
+        "INSERT INTO post (title, body, community_id, user_id, posted_at, ap_id) \
+         VALUES ($1, 'body', $2, (SELECT id FROM \"user\" WHERE LOWER(ap_profile_id) = LOWER($3) LIMIT 1), NOW(), $4) \
+         RETURNING id",
+    )
+    .bind(unique("v198target"))
+    .bind(news_id)
+    .bind(&alice.url)
+    .bind(&post_ap_id)
+    .fetch_one(&db)
+    .await
+    .expect("insert target post");
+    let alice_id: i64 = sqlx::query_scalar(
+        r#"SELECT id FROM "user" WHERE LOWER(ap_profile_id) = LOWER($1)"#,
+    )
+    .bind(&alice.url)
+    .fetch_one(&db)
+    .await
+    .expect("alice id");
+    let like_attack = announce(
+        &movies.url,
+        &format!("https://evil.test/announce/{}", unique("like")),
+        json!({
+            "id": format!("https://lemmy.world/a/{}", unique("like")),
+            "type": "Like",
+            "actor": &alice.url,
+            "object": &post_ap_id
+        }),
+    );
+    deliver_signed(&client, &movies, &like_attack).await;
+    let votes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM post_vote WHERE user_id = $1 AND post_id = $2",
+    )
+    .bind(alice_id)
+    .bind(post_id)
+    .fetch_one(&db)
+    .await
+    .expect("count forged vote");
+    assert_eq!(votes, 0, "MOVIES cannot announce a Like on a NEWS post");
+
+    // The control: NEWS announcing the same Like is legitimate.
+    let like_ok = announce(
+        &news.url,
+        &format!("https://lemmy.world/announce/{}", unique("likeok")),
+        json!({
+            "id": format!("https://lemmy.world/a/{}", unique("likeok")),
+            "type": "Like",
+            "actor": &alice.url,
+            "object": &post_ap_id
+        }),
+    );
+    deliver_signed(&client, &news, &like_ok).await;
+    let votes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM post_vote WHERE user_id = $1 AND post_id = $2",
+    )
+    .bind(alice_id)
+    .bind(post_id)
+    .fetch_one(&db)
+    .await
+    .expect("count legitimate vote");
+    assert_eq!(votes, 1, "NEWS may announce alice's Like on a NEWS post");
+}
+
+#[tokio::test]
+async fn v198_community_announce_create_in_own_community_dispatches() {
+    let db = pool().await;
+    let client = client();
+    let (_news_id, news) = remote_signer_community(&db, "news2").await;
+    let alice = remote_signer_user(&db, "alice2").await;
+    let object_id = format!("https://lemmy.world/post/{}", unique("created"));
+    let inner = announced_create(
+        &alice.url,
+        &object_id,
+        &format!("https://lemmy.world/a/{}", unique("create")),
+        &news.url,
+    );
+    let activity = announce(
+        &news.url,
+        &format!("https://lemmy.world/announce/{}", unique("create")),
+        inner,
+    );
+    deliver_signed(&client, &news, &activity).await;
+    let created: i64 = sqlx::query_scalar("SELECT count(*) FROM post WHERE ap_id = $1")
+        .bind(&object_id)
+        .fetch_one(&db)
+        .await
+        .expect("count announced post");
+    assert_eq!(created, 1, "a community may announce a Create in its own community");
+}

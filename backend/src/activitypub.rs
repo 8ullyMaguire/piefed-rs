@@ -6074,6 +6074,296 @@ async fn handle_delete(
 
 /// Handle Announce (boost) — record a boost; the remote content itself will
 /// have arrived via a separate Create.
+/// Normalize an ActivityPub actor reference the way pyfedi's actor cache does:
+/// a dict `{"id": ...}` is unwrapped, a bare local name becomes the local
+/// `/u/<name>` URL, and the result is lowercased so case variants cannot bypass
+/// the local-actor check.
+fn announced_actor_url(actor_value: &Value) -> Option<String> {
+    let raw = match actor_value {
+        Value::String(s) => s.trim(),
+        Value::Object(o) => o.get("id")?.as_str()?.trim(),
+        _ => return None,
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let url = if !raw.contains('/') {
+        let base = base_url();
+        format!("{}/u/{}", base.trim_end_matches('/'), raw)
+    } else {
+        raw.to_string()
+    };
+    Some(url.to_lowercase())
+}
+
+/// True when the URL names this instance (same host, scheme ignored).
+fn actor_url_is_local(url: &str) -> bool {
+    let host_of = |u: &str| {
+        let lower = u.to_lowercase();
+        lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .and_then(|rest| rest.split('/').next())
+            .map(|h| h.to_string())
+    };
+    match (host_of(url), host_of(&base_url())) {
+        (Some(h), Some(local)) => h == local,
+        _ => false,
+    }
+}
+
+/// A verb reverse of `announced_content_not_in_announcing_community`'s content
+/// set: only content-bearing activities have to name the announcing community
+/// explicitly. Returns true when the object resolves to a local post/reply in a
+/// DIFFERENT community.
+async fn announced_id_in_other_community(
+    pool: &PgPool,
+    object_id: &str,
+    community_id: i64,
+) -> AppResult<Option<bool>> {
+    if object_id.is_empty() {
+        return Ok(None);
+    }
+    let post_cid: Option<i64> = sqlx::query_scalar(
+        "SELECT community_id FROM post WHERE ap_id = $1 OR id = $2 LIMIT 1",
+    )
+    .bind(object_id)
+    .bind(local_id_from(object_id, "/post/"))
+    .fetch_optional(pool)
+    .await?;
+    if let Some(cid) = post_cid {
+        return Ok(Some(cid != community_id));
+    }
+    let reply_cid: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT p.community_id
+        FROM post_reply r JOIN post p ON p.id = r.post_id
+        WHERE r.ap_id = $1 OR r.id = $2
+        LIMIT 1
+        "#,
+    )
+    .bind(object_id)
+    .bind(local_id_from(object_id, "/comment/"))
+    .fetch_optional(pool)
+    .await?;
+    Ok(reply_cid.map(|cid| cid != community_id))
+}
+
+/// Port of upstream `announced_content_not_in_announcing_community`: an
+/// announced content activity may only be vouched for by the community its
+/// content belongs to. Unknown new content must name the announcing community
+/// in audience/cc/to/target; fail closed otherwise.
+async fn announced_content_not_in_announcing_community(
+    pool: &PgPool,
+    community_id: i64,
+    community_url: &str,
+    activity: &Value,
+) -> AppResult<bool> {
+    let mut act = activity;
+    if act.get("type").and_then(|v| v.as_str()) == Some("Undo") {
+        if let Some(inner) = act.get("object").filter(|v| v.is_object()) {
+            act = inner;
+        }
+    }
+    let activity_type = act.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if ![
+        "Create",
+        "Update",
+        "Like",
+        "Dislike",
+        "EmojiReact",
+        "PollVote",
+        "ChooseAnswer",
+        "Move",
+        "Lock",
+    ]
+    .contains(&activity_type)
+    {
+        return Ok(false);
+    }
+    let obj = act.get("object");
+    let object_id = match obj {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Object(o)) => o.get("id").and_then(|v| v.as_str()),
+        _ => None,
+    };
+    if let Some(id) = object_id {
+        if let Some(other) = announced_id_in_other_community(pool, id, community_id).await? {
+            if other {
+                return Ok(true);
+            }
+            // Known local content whose community matches the announcer: the
+            // check is conclusive, so do not fall through to the fail-closed
+            // audience/fallback path (a Like has no audience of its own).
+            return Ok(false);
+        }
+    }
+
+    let mut rows: Vec<&Value> = vec![act];
+    if let Some(inner) = obj.filter(|v| v.is_object()) {
+        rows.push(inner);
+    }
+    for rj in rows {
+        for loc in ["audience", "cc", "to", "target"] {
+            if let Some(value) = rj.get(loc) {
+                let candidates: Vec<&str> = match value {
+                    Value::String(s) => vec![s.as_str()],
+                    Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect(),
+                    _ => vec![],
+                };
+                for c in candidates {
+                    if c.starts_with("https://www.w3.org") || c.ends_with("/followers") {
+                        continue;
+                    }
+                    if c.eq_ignore_ascii_case(community_url) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((cid, _, _)) = find_community_for_activity(pool, act).await? {
+        return Ok(cid != community_id);
+    }
+    Ok(true)
+}
+
+/// pyfedi v1.9.8 Announce security. Only a community (or feed/blocklist) may
+/// vouch for a dict-shaped inner activity; a Person must not be able to Announce
+/// a Create/Like/Block as somebody else. The inner actor is canonicalized and
+/// refused if it is local or banned, and content must belong to the announcing
+/// community. Legitimate inner activities are then dispatched through the same
+/// handlers as a direct delivery.
+async fn handle_announced(
+    pool: &PgPool,
+    payload: &Value,
+    outer_actor: &RemoteActorRow,
+) -> AppResult<()> {
+    let outer_id = payload
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let Some(inner) = payload.get("object").filter(|v| v.is_object()) else {
+        return Ok(());
+    };
+    // Rejections are logged under the outer Announce id, matching a direct
+    // inbound delivery; accepted inner handlers log their own activity id.
+    let log_id = outer_id.clone();
+    let reject = |reason: &str| {
+        tracing::warn!(activity = %log_id, reason, "rejected announced activity");
+    };
+
+    if inner.get("id").and_then(|v| v.as_str()).map(str::is_empty).unwrap_or(true)
+        || inner.get("type").and_then(|v| v.as_str()).is_none()
+        || inner.get("actor").is_none()
+        || inner.get("object").is_none()
+    {
+        reject("missing minimum fields in Announce object");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    }
+
+    let outer_url = outer_actor.ap_profile_id.clone().unwrap_or_default();
+    let outer_community: Option<(i64, String)> = sqlx::query_as(
+        r#"
+        SELECT id, ap_profile_id FROM community
+        WHERE LOWER(ap_profile_id) = LOWER($1)
+           OR LOWER(ap_public_url) = LOWER($1)
+        LIMIT 1
+        "#,
+    )
+    .bind(&outer_url)
+    .fetch_optional(pool)
+    .await?;
+    let Some((community_id, community_url)) = outer_community else {
+        reject("actor is not a community, feed or blocklist");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    };
+
+    let Some(inner_actor_url) = announced_actor_url(inner.get("actor").unwrap_or(&Value::Null)) else {
+        reject("inner actor has no URL");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    };
+    if actor_url_is_local(&inner_actor_url) {
+        reject("announced activity claimed a local actor");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    }
+
+    let mut inner_actor = find_or_create_remote_actor(pool, &inner_actor_url, None).await?;
+    if inner_actor.is_none() {
+        if let Ok(actor_json) = fetch_actor_json(&inner_actor_url).await {
+            inner_actor = find_or_create_remote_actor(pool, &inner_actor_url, Some(&actor_json)).await?;
+        }
+    }
+    let Some(inner_actor) = inner_actor else {
+        reject("could not find inner actor");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    };
+
+    // The vouched actor must be a remote User, not a community/feed row, and
+    // must not be banned or deleted.
+    let user_state: Option<(bool, bool, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT COALESCE(banned, FALSE), COALESCE(deleted, FALSE), ap_profile_id
+        FROM "user"
+        WHERE id = $1
+        "#,
+    )
+    .bind(inner_actor.id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((banned, deleted, stored_ap_id)) = user_state else {
+        reject("announced actor is not a user");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    };
+    if stored_ap_id.as_deref().map(|s| s.to_lowercase()).as_deref() != Some(inner_actor_url.as_str()) {
+        reject("announced actor row does not match canonical URL");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    }
+    if banned || deleted {
+        reject("announced actor is banned or deleted");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    }
+
+    let inner_type = inner.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if inner_type == "Announce" {
+        reject("nested Announce is not dispatched");
+        log_activity(pool, &log_id, inner_type, outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    }
+    if announced_content_not_in_announcing_community(pool, community_id, &community_url, inner).await? {
+        reject("announced content is not in the announcing community");
+        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+        return Ok(());
+    }
+
+    // Delete has no content-bearing audience/cc of its own: check the target's
+    // community explicitly so another community cannot announce a deletion.
+    if inner_type == "Delete" {
+        let target_id = inner
+            .get("object")
+            .and_then(|v| v.as_str())
+            .or_else(|| inner.get("object").and_then(|o| o.get("id")).and_then(|v| v.as_str()))
+            .unwrap_or("");
+        if announced_id_in_other_community(pool, target_id, community_id).await?.unwrap_or(false) {
+            reject("announced Delete targets another community");
+            log_activity(pool, &log_id, "Delete", outer_actor.instance_id, false, Some(payload), "failure").await?;
+            return Ok(());
+        }
+    }
+
+    dispatch_inbox_activity(pool, inner, &inner_actor, "user").await
+}
+
 async fn handle_announce(
     pool: &PgPool,
     activity: &Value,
@@ -6363,23 +6653,80 @@ pub async fn inbox(
             .await?;
     }
 
-    // Dispatch by type
-    let actor_type = if actor.ap_profile_id.is_some()
-        && actor.ap_public_url.is_some()
-        && actor.user_name.starts_with('c')
+    let actor_type = if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM community WHERE LOWER(ap_profile_id) = LOWER($1))",
+    )
+    .bind(actor.ap_profile_id.clone().unwrap_or_default())
+    .fetch_one(&pool)
+    .await?
     {
         "community"
     } else {
         "user"
     };
-    let _ = actor_type;
+
+    // v1.9.8 Announce wrapping: a dict inner activity is executed only when
+    // the outer signer is allowed to vouch for it; see handle_announced.
+    if activity_type == "Announce" {
+        if let Some(object) = payload.get("object") {
+            if object.is_object() {
+                handle_announced(&pool, &payload, &actor).await?;
+                return Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))));
+            }
+            if let Some(items) = object
+                .as_array()
+                .or_else(|| object.get("orderedItems").and_then(|v| v.as_array()))
+            {
+                for inner in items {
+                    let mut wrapped = payload.clone();
+                    wrapped["object"] = inner.clone();
+                    handle_announced(&pool, &wrapped, &actor).await?;
+                }
+                return Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))));
+            }
+        }
+    }
+
+    dispatch_inbox_activity(&pool, &payload, &actor, actor_type).await?;
+
+    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))))
+}
+
+/// Dispatch one verified inbox activity by its `type`. Extracted from `inbox`
+/// so an Announce wrapper can dispatch its inner activity through the same
+/// handlers once the outer-vouch checks in `handle_announced` pass.
+async fn dispatch_inbox_activity(
+    pool: &PgPool,
+    payload: &Value,
+    actor: &RemoteActorRow,
+    actor_type: &str,
+) -> AppResult<()> {
+    let activity_type = payload
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ap_id = payload
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     match activity_type.as_str() {
         "Follow" => {
-            handle_follow(&pool, &payload, &actor).await?;
+            handle_follow(pool, payload, actor).await?;
         }
         "Undo" => {
-            handle_undo(&pool, &payload, &actor).await?;
+            handle_undo(pool, payload, actor).await?;
+        }
+        "Announce" => {
+            handle_announce(pool, payload, actor).await?;
+        }
+        // Upstream's `QuoteRequest` (`routes.py:1854`) — FEP-044f, a remote actor
+        // asking to quote one of our posts. Upstream answers with an `Accept`
+        // whose `result` points at the quote-authorization document.
+        "QuoteRequest" => {
+            handle_quote_request(pool, payload, actor).await?;
         }
         // `EmojiReact` is an upvote in upstream too — `if core_activity['type'] == 'Like' or
         // core_activity['type'] == 'EmojiReact':  # Upvote` (`app/activitypub/routes.py:1304`)
@@ -6389,100 +6736,90 @@ pub async fn inbox(
         // makes it and the emoji is recorded where this port keeps reactions
         // (`post.emoji_reactions`, the same store the local reaction endpoint writes).
         "Like" | "EmojiReact" => {
-            handle_like(&pool, &payload, &actor).await?;
+            handle_like(pool, payload, actor).await?;
         }
         "Dislike" => {
-            handle_dislike(&pool, &payload, &actor).await?;
+            handle_dislike(pool, payload, actor).await?;
         }
         "PollVote" => {
-            handle_poll_vote(&pool, &payload, &actor).await?;
+            handle_poll_vote(pool, payload, actor).await?;
         }
         "Flag" => {
-            handle_flag(&pool, &payload, &actor).await?;
+            handle_flag(pool, payload, actor).await?;
         }
         "Lock" => {
-            handle_lock(&pool, &payload, &actor).await?;
+            handle_lock(pool, payload, actor).await?;
         }
         // Upstream: "Add mods, sticky a post, or add a community to a feed" (`routes.py:1372`)
         // and its mirror (`:1445`). Two of the three targets are expressible here; see
         // `collection_change_target`.
         "Add" => {
-            handle_collection_change(&pool, &ap_id, &payload, &actor, true).await?;
+            handle_collection_change(pool, &ap_id, payload, actor, true).await?;
         }
         "Remove" => {
-            handle_collection_change(&pool, &ap_id, &payload, &actor, false).await?;
+            handle_collection_change(pool, &ap_id, payload, actor, false).await?;
         }
         // Upstream's `Move` (`routes.py:1547`) — a post changing communities. `Move` carries
         // two meanings upstream (account migration too); see `handle_move` for which one this
         // is and what it does with the other.
         "Move" => {
-            handle_move(&pool, &ap_id, &payload, &actor).await?;
+            handle_move(pool, &ap_id, payload, actor).await?;
         }
         // Upstream's `Block` (`routes.py:1566`) — the type it calls a "user ban": a community ban,
         // a site ban, or Mastodon's personal block, told apart by `target`. See `handle_block`.
         "Block" => {
-            handle_block(&pool, &ap_id, &payload, &actor).await?;
+            handle_block(pool, &ap_id, payload, actor).await?;
         }
         // Upstream's `ChooseAnswer` (`routes.py:2426`): the author of a question, a community
         // moderator or an instance admin picks one reply as the answer.
         "ChooseAnswer" => {
-            handle_choose_answer(&pool, &ap_id, &payload, &actor).await?;
-        }
-        "Announce" => {
-            handle_announce(&pool, &payload, &actor).await?;
-        }
-        // Upstream's `QuoteRequest` (`routes.py:1854`) — FEP-044f, a remote actor
-        // asking to quote one of our posts. Upstream answers with an `Accept`
-        // whose `result` points at the quote-authorization document.
-        "QuoteRequest" => {
-            handle_quote_request(&pool, &payload, &actor).await?;
+            handle_choose_answer(pool, &ap_id, payload, actor).await?;
         }
         "Create" | "Update" => {
-            handle_create(&pool, &payload, &actor, &actor_type).await?;
+            handle_create(pool, payload, actor, actor_type).await?;
         }
         "Delete" => {
-            handle_delete(&pool, &payload, &actor).await?;
+            handle_delete(pool, payload, actor).await?;
         }
         "Accept" => {
             // Accept of our own Follow — mark any pending follow request
             log_activity(
-                &pool,
+                pool,
                 &ap_id,
                 "Accept",
                 actor.instance_id,
                 false,
-                Some(&payload),
+                Some(payload),
                 "processed",
             )
             .await?;
         }
         "Reject" => {
             log_activity(
-                &pool,
+                pool,
                 &ap_id,
                 "Reject",
                 actor.instance_id,
                 false,
-                Some(&payload),
+                Some(payload),
                 "processed",
             )
             .await?;
         }
         other => {
             log_activity(
-                &pool,
+                pool,
                 &ap_id,
                 other,
                 actor.instance_id,
                 false,
-                Some(&payload),
+                Some(payload),
                 "ignored",
             )
             .await?;
         }
     }
-
-    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))))
+    Ok(())
 }
 
 /// Extract the keyId from a Signature header (public helper).
