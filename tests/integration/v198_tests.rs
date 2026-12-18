@@ -2143,12 +2143,14 @@ async fn v198_community_list_q_matches_name_and_applies_type_and_show_filters() 
 async fn v198_tag_cloud_limits_window_ordering_and_relationships() {
     let db = pool().await;
     let client = client();
-    // The shared test database outlives failed runs; clear only this test's
-    // own uniquely prefixed tags so the global cloud counts are deterministic.
-    sqlx::query("DELETE FROM tag WHERE name LIKE 'cloudtag_%'")
+    // The shared test database outlives failed runs and other suites leave
+    // recent hashtags behind. The global cloud counts the whole table, so clear
+    // this test's competing rows to keep the expected totals deterministic.
+    sqlx::query("DELETE FROM post_tag")
         .execute(&db)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM tag").execute(&db).await.unwrap();
     let (_uid, token) = register(&client, &db, "v198tagv").await;
     let community_id = create_community(&client, &token).await;
     let post_id = create_post(&client, &token, community_id).await;
@@ -2449,4 +2451,834 @@ async fn v198_ld_signature_fallback_accepts_only_verified_graph() {
     .await
     .expect("LD rejection log");
     assert!(failures > 0, "LD rejection must be logged");
+}
+
+#[tokio::test]
+async fn v198_purge_remote_image_cache_dry_run_then_clears_and_prunes() {
+    let db = pool().await;
+    let root = std::env::temp_dir().join(format!("piefed-purge-{}", unique("dir")));
+    let nested = root.join("nested").join("sub");
+    std::fs::create_dir_all(&nested).expect("create media tree");
+    let remote_file = root.join("remote.jpg");
+    let thumb_file = root.join("thumb.jpg");
+    let local_file = root.join("local.jpg");
+    let orphan_file = nested.join("orphan.jpg");
+    for p in [&remote_file, &thumb_file, &local_file, &orphan_file] {
+        std::fs::write(p, b"x").expect("write fixture media");
+    }
+    let remote_path = remote_file.to_string_lossy().to_string();
+    let thumb_path = thumb_file.to_string_lossy().to_string();
+    let local_path = local_file.to_string_lossy().to_string();
+    let server_prefix = "https://local.example/";
+    let remote_id: i64 = sqlx::query_scalar(
+        "INSERT INTO file (path, thumbnail_path, source_url) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(&remote_path)
+    .bind(&thumb_path)
+    .bind("https://remote.example/pic.jpg")
+    .fetch_one(&db)
+    .await
+    .expect("insert remote file row");
+    let local_id: i64 = sqlx::query_scalar(
+        "INSERT INTO file (path, source_url) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(&local_path)
+    .bind(format!("{server_prefix}uploads/local.jpg"))
+    .fetch_one(&db)
+    .await
+    .expect("insert local file row");
+
+    let dry = piefed_backend::ops::purge_remote_image_cache(&db, &root, server_prefix, true)
+        .await
+        .expect("dry run");
+    assert_eq!(dry.remote_rows_cleared, 1, "only the remote-sourced row is eligible");
+    assert_eq!(dry.would_remove.len(), 1, "dry run reports only the unreferenced orphan: {dry:?}");
+    assert!(dry.would_remove[0].ends_with("orphan.jpg"), "{:?}", dry.would_remove);
+    assert!(remote_file.exists() && thumb_file.exists() && orphan_file.exists());
+    let (path_still, source_still): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT path, source_url FROM file WHERE id = $1")
+            .bind(remote_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(path_still.as_deref(), Some(remote_path.as_str()), "dry run leaves rows untouched");
+    assert_eq!(source_still.as_deref(), Some("https://remote.example/pic.jpg"));
+
+    let real = piefed_backend::ops::purge_remote_image_cache(&db, &root, server_prefix, false)
+        .await
+        .expect("purge");
+    assert_eq!(real.remote_rows_cleared, 1);
+    assert_eq!(real.removed, 3, "remote cache file, thumbnail and orphan: {real:?}");
+    let (path_cleared, thumb_cleared, source_kept): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT path, thumbnail_path, source_url FROM file WHERE id = $1")
+            .bind(remote_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(path_cleared, None);
+    assert_eq!(thumb_cleared, None);
+    assert_eq!(source_kept.as_deref(), Some("https://remote.example/pic.jpg"));
+    assert!(local_file.exists(), "locally-uploaded file stays");
+    let local_row: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT path, source_url FROM file WHERE id = $1")
+            .bind(local_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(local_row.0.as_deref(), Some(local_path.as_str()));
+
+    assert!(!remote_file.exists() && !thumb_file.exists() && !orphan_file.exists());
+    assert!(!nested.exists(), "empty nested directory removed");
+    assert!(!root.join("nested").exists(), "empty parent directory removed");
+    assert!(root.exists(), "the root itself is never removed");
+
+    let _ = std::fs::remove_dir_all(&root);
+    sqlx::query("DELETE FROM file WHERE id = ANY($1)")
+        .bind(vec![remote_id, local_id])
+        .execute(&db)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn v198_site_last_active_drives_rss_etags_and_cache_timeout() {
+    let db = pool().await;
+    let client = client();
+    let (user_id, token) = register(&client, &db, "siteact").await;
+    let community_id = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let community_name: String = sqlx::query_scalar("SELECT name FROM community WHERE id = $1")
+        .bind(community_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+    let feed_url = format!("{}/community/{}", base_url(), community_name);
+    let first = client.get(&feed_url).send().await.expect("community feed");
+    assert!(first.status().is_success(), "feed status: {}", first.status());
+    let first_etag = first
+        .headers()
+        .get("etag")
+        .expect("ETag header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let first_cc = first
+        .headers()
+        .get("cache-control")
+        .expect("Cache-Control header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(first_etag.starts_with(&format!("{community_id}_")), "{first_etag}");
+    let first_ms: i64 = first_etag
+        .split_once('_')
+        .and_then(|(_, s)| s.parse().ok())
+        .expect("millisecond suffix");
+    assert!(first_ms > 1_600_000_000_000, "site_last_active ms: {first_etag}");
+    assert_eq!(first_cc, "public, max-age=3600", "one post uses the 3600 default");
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    create_reply(&client, &token, post_id).await;
+    let second = client.get(&feed_url).send().await.expect("feed after reply");
+    let second_etag = second
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(first_etag, second_etag, "new reply changes the site ETag");
+
+    let username: String = sqlx::query_scalar(r#"SELECT user_name FROM "user" WHERE id = $1"#)
+        .bind(user_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let uf = client
+        .get(format!("{}/user/{}", base_url(), username))
+        .send()
+        .await
+        .expect("user feed");
+    let user_etag = uf
+        .headers()
+        .get("etag")
+        .expect("user feed ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(user_etag.starts_with(&format!("{user_id}_")), "{user_etag}");
+    assert_eq!(
+        uf.headers().get("cache-control").unwrap().to_str().unwrap(),
+        "public, max-age=3600"
+    );
+}
+
+#[tokio::test]
+async fn v198_content_retention_page_gated_and_lists_communities() {
+    let db = pool().await;
+    let client = client();
+    // Disabled by default: the endpoint is a 404, not an empty list.
+    let disabled = client
+        .get(format!("{}/api/communities/retention", base_url()))
+        .send()
+        .await
+        .expect("gated request");
+    if std::env::var("SHOW_TRANSPARENCY")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | ""))
+        .unwrap_or(true)
+    {
+        assert_eq!(disabled.status().as_u16(), 404);
+    }
+
+    let (_uid, token) = register(&client, &db, "retpage").await;
+    let community_id = create_community(&client, &token).await;
+    let hidden_id = create_community(&client, &token).await;
+    let community_name: String = sqlx::query_scalar("SELECT name FROM community WHERE id = $1")
+        .bind(community_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE community SET content_retention = 7 WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE community SET content_retention = -1 WHERE id = $1")
+        .bind(hidden_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // Test the enabled branch directly in-process (the running server reads its
+    // own environment). The page builder is the branch after the gate.
+    let body = piefed_backend::transparency::retention_page(&db, 1)
+        .await
+        .expect("retention page payload");
+    let list = body["communities"].as_array().expect("communities array");
+    let found = list
+        .iter()
+        .find(|c| c["name"].as_str() == Some(community_name.as_str()))
+        .unwrap_or_else(|| panic!("community missing from {body}"));
+    assert_eq!(found["content_retention"], 7);
+    assert_eq!(found["retention_label"], "1 week");
+    assert!(list.iter().all(|c| c["content_retention"] != -1), "hidden filtered");
+
+    sqlx::query("UPDATE community SET content_retention = NULL WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .ok();
+
+    // Banned transparency pages: gated by the same switch, ordered by name /
+    // user_name, 100 per page; driven through their page builders so both
+    // enabled and disabled server environments are exercised.
+    sqlx::query("UPDATE community SET banned = TRUE WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let banned_c = piefed_backend::transparency::banned_communities_page(&db, 1)
+        .await
+        .expect("banned communities payload");
+    assert!(banned_c["communities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"].as_str() == Some(community_name.as_str())));
+    let banned_u = piefed_backend::transparency::banned_users_page(&db, 1)
+        .await
+        .expect("banned users payload");
+    assert!(banned_u["users"].is_array());
+    sqlx::query("UPDATE community SET banned = FALSE WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn v198_alpha_login_failure_messages_match_upstream_and_tokens_are_401() {
+    let db = pool().await;
+    let client = client();
+    let (user_id, _token) = register(&client, &db, "v198login").await;
+    let username: String = sqlx::query_scalar(r#"SELECT user_name FROM "user" WHERE id = $1"#)
+        .bind(user_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let email: String = sqlx::query_scalar(r#"SELECT email FROM "user" WHERE id = $1"#)
+        .bind(user_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let login_url = format!("{}/api/alpha/user/login", base_url());
+
+    let resp = client
+        .post(&login_url)
+        .json(&json!({"username": username, "password": "wrong-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400, "wrong password");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], 400, "{body}");
+    assert_eq!(body["message"], "incorrect_login", "{body}");
+    assert_eq!(body["status"], "Bad Request", "{body}");
+
+    let resp = client
+        .post(&login_url)
+        .json(&json!({"username": "definitely-no-such-user-v198", "password": "whatever12"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    assert_eq!(resp.json::<Value>().await.unwrap()["message"], "incorrect_login");
+
+    // Case-insensitive username and email fallback both reach the account.
+    for identifier in [username.to_uppercase(), email.to_uppercase()] {
+        let resp = client
+            .post(&login_url)
+            .json(&json!({"username": identifier, "password": "piefed-test-pw-1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "identifier {identifier}");
+        assert!(resp.json::<Value>().await.unwrap()["jwt"].is_string());
+    }
+
+    async fn fail_message(
+        client: &reqwest::Client,
+        login_url: &str,
+        username: &str,
+    ) -> (u16, Value) {
+        let resp = client
+            .post(login_url)
+            .json(&json!({"username": username, "password": "piefed-test-pw-1"}))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    for (sql, expected) in [
+        ("UPDATE \"user\" SET verified = FALSE WHERE id = $1", "email_not_verified"),
+        ("UPDATE \"user\" SET banned = TRUE WHERE id = $1", "site_ban"),
+        ("UPDATE \"user\" SET deleted = TRUE WHERE id = $1", "deleted"),
+    ] {
+        sqlx::query(sql).bind(user_id).execute(&db).await.unwrap();
+        let (status, body) = fail_message(&client, &login_url, &username).await;
+        assert_eq!(status, 400, "{expected}: {body}");
+        assert_eq!(body["message"], expected, "{body}");
+        sqlx::query(
+            "UPDATE \"user\" SET verified = TRUE, banned = FALSE, deleted = FALSE WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(
+        "INSERT INTO user_registration (user_name, email, approved) VALUES ($1, $2, FALSE)",
+    )
+    .bind(&username)
+    .bind(&email)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, body) = fail_message(&client, &login_url, &username).await;
+    assert_eq!(status, 400, "pending: {body}");
+    assert_eq!(body["message"], "registration_application_is_pending", "{body}");
+    assert!(body.get("jwt").is_none());
+    sqlx::query("DELETE FROM user_registration WHERE user_name = $1")
+        .bind(&username)
+        .execute(&db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn v198_oauth_connect_disconnect_oidc_flow_and_discord_errors() {
+    let db = pool().await;
+    let client = client();
+    let (user_id, token) = register(&client, &db, "v198oauth").await;
+    let auth = format!("Bearer {token}");
+
+    let resp = client
+        .get(format!("{}/api/user/connect_oauth", base_url()))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["oidc_name"], "OpenID", "default OIDC_NAME: {body}");
+    assert_eq!(body["oauth_providers"]["oidc"], false);
+    assert_eq!(body["oauth_connections"]["oidc"], false);
+    for provider in ["google", "discord", "mastodon", "oidc"] {
+        assert!(body["oauth_providers"].get(provider).is_some(), "{provider}: {body}");
+        assert!(body["oauth_connections"].get(provider).is_some(), "{provider}: {body}");
+    }
+
+    sqlx::query(r#"UPDATE "user" SET oidc_id = 'sub-v198' WHERE id = $1"#)
+        .bind(user_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{}/api/user/connect_oauth", base_url()))
+        .header("Authorization", &auth)
+        .json(&json!({"disconnect_provider": "oidc"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["message"], "Your Oidc account has been disconnected.",
+        "{body}"
+    );
+    let oidc_id: Option<String> = sqlx::query_scalar(r#"SELECT oidc_id FROM "user" WHERE id = $1"#)
+        .bind(user_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(oidc_id, None);
+
+    // Unknown provider: returns state, touches nothing.
+    let resp = client
+        .post(format!("{}/api/user/connect_oauth", base_url()))
+        .header("Authorization", &auth)
+        .json(&json!({"disconnect_provider": "slack"}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    assert!(body["oauth_connections"].is_object(), "{body}");
+
+    // Remote users cannot manage OAuth connections (upstream 404).
+    let (remote_id, remote_token) = register(&client, &db, "v198oauthr").await;
+    sqlx::query(r#"UPDATE "user" SET ap_id = 'https://remote.example/u/r' WHERE id = $1"#)
+        .bind(remote_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let resp = client
+        .get(format!("{}/api/user/connect_oauth", base_url()))
+        .header("Authorization", format!("Bearer {remote_token}"))
+        .send()
+        .await
+        .unwrap();
+    // The API authenticates only local accounts; a remote token is rejected
+    // before the connect page's own local-only 404 can happen.
+    assert_eq!(resp.status().as_u16(), 401);
+    assert_eq!(resp.json::<Value>().await.unwrap()["message"], "incorrect_login");
+
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Unconfigured OIDC: authorize start raises like authlib; callback without
+    // valid state sends the browser back to the login page.
+    let resp = client
+        .get(format!("{}/auth/oidc_login", base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 500);
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(
+        body["message"].as_str().unwrap_or("").contains("registered"),
+        "unconfigured oidc: {body}"
+    );
+    let resp = no_redirect
+        .get(format!("{}/auth/oidc_authorize?code=x&state=bogus", base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(resp.headers().get("location").unwrap().to_str().unwrap(), "/auth/login");
+
+    // Discord callback error strings are the user-visible contract.
+    let resp = client
+        .get(format!("{}/auth/discord_login", base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 500);
+    let resp = client
+        .get(format!("{}/auth/discord_connect_callback", base_url()))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "Failed to connect Discord account: missing OAuth code");
+
+    let resp = client
+        .get(format!("{}/auth/oidc_connect_callback?state=bogus", base_url()))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Failed to connect OIDC account:"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn v198_web_login_routes_alternate_url_and_persian_choice() {
+    let db = pool().await;
+    let client = client();
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = no_redirect
+        .get(format!("{}/auth/login", base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(resp.headers().get("location").unwrap(), "/login");
+    let resp = no_redirect
+        .get(format!("{}/auth/register", base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(resp.headers().get("location").unwrap(), "/register");
+    let resp = no_redirect
+        .get(format!("{}/auth/logout", base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(resp.headers().get("location").unwrap(), "/");
+    assert!(
+        resp.headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("low_bandwidth=0"),
+        "logout clears low bandwidth cookie"
+    );
+
+    let (_id, token) = register(&client, &db, "v198web").await;
+    let username: String = sqlx::query_scalar(r#"SELECT user_name FROM "user" WHERE user_name LIKE 'v198web%' ORDER BY id DESC LIMIT 1"#)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let resp = client
+        .get(format!("{}/api/users/{}", base_url(), username))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let profile: Value = resp.json().await.unwrap();
+    let alternate = profile["alternate_url"].as_str().unwrap_or("");
+    assert!(
+        alternate.ends_with(&format!("/u/{}", username.to_lowercase())),
+        "local alternate_url: {alternate}"
+    );
+    let remote_alt = format!("https://remote.example/u/{}", username.to_lowercase());
+    sqlx::query(r#"UPDATE "user" SET ap_profile_id = $1 WHERE LOWER(user_name) = $2"#)
+        .bind(&remote_alt)
+        .bind(username.to_lowercase())
+        .execute(&db)
+        .await
+        .unwrap();
+    let profile: Value = client
+        .get(format!("{}/api/users/{}", base_url(), username))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profile["alternate_url"], json!(remote_alt));
+
+    let langs: Value = client
+        .get(format!("{}/api/languages/interface", base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let list = langs["interface_languages"].as_array().unwrap();
+    assert!(list.iter().any(|l| l["code"] == "fa" && l["name"] == "Persian"), "{langs}");
+    let codes: Vec<&str> = list.iter().filter_map(|l| l["code"].as_str()).collect();
+    let es = codes.iter().position(|c| *c == "es").unwrap();
+    let fa = codes.iter().position(|c| *c == "fa").unwrap();
+    let pl = codes.iter().position(|c| *c == "pl").unwrap();
+    assert!(es < fa && fa < pl, "Persian between Spanish and Polish: {codes:?}");
+}
+
+#[tokio::test]
+async fn v198_anoobis_page_cache_header_and_next_validation() {
+    let client = client();
+    let empty = client
+        .get(format!("{}/anoobis", base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status().as_u16(), 200);
+    assert!(
+        empty.headers().get("cache-control").is_none(),
+        "no cache header without a page"
+    );
+    assert_eq!(empty.text().await.unwrap(), "", "missing next returns empty body");
+
+    let page = client
+        .get(format!("{}/anoobis?next=/c/test", base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status().as_u16(), 200);
+    assert_eq!(
+        page.headers().get("cache-control").unwrap(),
+        "public, max-age=600",
+        "v1.9.8 anoobis caching"
+    );
+    let html = page.text().await.unwrap();
+    assert!(html.contains("var DIFFICULTY_DESKTOP = 19;"), "desktop default");
+    assert!(html.contains("var DIFFICULTY_MOBILE = 12;"), "mobile default");
+    assert!(html.contains("new URLSearchParams(window.location.search)"));
+    assert!(html.contains("/static/js/scripts.js"));
+    assert!(!html.contains("{{"), "template placeholders all substituted");
+
+    for bad in ["//evil.example/x", "/\\evil.example/x", "https://evil.example/x"] {
+        let resp = client
+            .get(format!("{}/anoobis", base_url()))
+            .query(&[("next", bad)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 500, "next={bad}");
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("Anoobis error: invalid next"), "{bad}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn v198_notifications_status_filters_and_supported_subtypes() {
+    let db = pool().await;
+    let client = client();
+    let (user_id, token) = register(&client, &db, "v198notifstat").await;
+    let (author_id, author_token) = register(&client, &db, "v198notifstat_a").await;
+    let community_id = create_community(&client, &author_token).await;
+    let post_id = create_post(&client, &author_token, community_id).await;
+    let reply_id = create_reply(&client, &author_token, post_id).await;
+    let unread_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO notification (title, url, user_id, author_id, notif_type, subtype, read, targets)
+           VALUES ('unread', '/', $1, $2, 4, 'new_reply', FALSE,
+                   jsonb_build_object('post_id', $3::bigint, 'comment_id', $4::bigint))
+           RETURNING id"#,
+    )
+    .bind(user_id)
+    .bind(author_id)
+    .bind(post_id)
+    .bind(reply_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let read_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO notification (title, url, user_id, author_id, notif_type, subtype, read, targets)
+           VALUES ('read', '/', $1, $2, 4, 'new_reply', TRUE,
+                   jsonb_build_object('post_id', $3::bigint, 'comment_id', $4::bigint))
+           RETURNING id"#,
+    )
+    .bind(user_id)
+    .bind(author_id)
+    .bind(post_id)
+    .bind(reply_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO notification (title, url, user_id, author_id, notif_type, subtype, read, targets)
+           VALUES ('no subtype', '/', $1, $2, 4, NULL, FALSE,
+                   jsonb_build_object('post_id', $3::bigint, 'comment_id', $4::bigint))"#,
+    )
+    .bind(user_id)
+    .bind(author_id)
+    .bind(post_id)
+    .bind(reply_id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let fetch = |status: &'static str| {
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            let body: Value = client
+                .get(format!("{}/api/alpha/user/notifications?status={}", base_url(), status))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            body
+        }
+    };
+    let read_body = fetch("Read").await;
+    let ids: Vec<i64> = read_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["notif_id"].as_i64().unwrap())
+        .collect();
+    assert!(ids.contains(&read_id) && !ids.contains(&unread_id), "Read: {read_body}");
+    assert_eq!(read_body["status"], "Read");
+
+    for status in ["Unread", "New"] {
+        let body = fetch(status).await;
+        let ids: Vec<i64> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["notif_id"].as_i64().unwrap())
+            .collect();
+        assert!(ids.contains(&unread_id) && !ids.contains(&read_id), "{status}: {body}");
+        assert!(body["items"].as_array().unwrap().iter().all(|i| !i["notif_subtype"].is_null()), "{status}: null subtype leaked");
+    }
+    let all = fetch("All").await;
+    let ids: Vec<i64> = all["items"].as_array().unwrap().iter().map(|i| i["notif_id"].as_i64().unwrap()).collect();
+    assert!(ids.contains(&unread_id) && ids.contains(&read_id), "All: {all}");
+}
+
+#[tokio::test]
+async fn v198_announce_ordered_collection_list_and_url_boost_wrapping() {
+    let db = pool().await;
+    let client = client();
+    let (news_id, news) = remote_signer_community(&db, "news_oc").await;
+    let alice = remote_signer_user(&db, "alice_oc").await;
+    let bob = remote_signer_user(&db, "bob_oc").await;
+    let eve = remote_signer_user(&db, "eve_oc").await;
+    let post_ap_id = format!("https://lemmy.world/post/{}", unique("octarget"));
+    let post_id: i64 = sqlx::query_scalar(
+        "INSERT INTO post (title, body, community_id, user_id, posted_at, ap_id) \
+         VALUES ($1, 'body', $2, (SELECT id FROM \"user\" WHERE LOWER(ap_profile_id) = LOWER($3) LIMIT 1), NOW(), $4) \
+         RETURNING id",
+    )
+    .bind(unique("octarget"))
+    .bind(news_id)
+    .bind(&alice.url)
+    .bind(&post_ap_id)
+    .fetch_one(&db)
+    .await
+    .expect("insert target post");
+    let alice_id: i64 = sqlx::query_scalar(
+        r#"SELECT id FROM "user" WHERE LOWER(ap_profile_id) = LOWER($1)"#,
+    )
+    .bind(&alice.url)
+    .fetch_one(&db)
+    .await
+    .expect("alice id");
+    let make_like = |tag: &str| {
+        json!({
+            "id": format!("https://lemmy.world/a/{}", unique(tag)),
+            "type": "Like",
+            "actor": &alice.url,
+            "object": &post_ap_id
+        })
+    };
+
+    // PieFed's OrderedCollection envelope: each ordered item is dispatched as an
+    // Announce containing just that object.
+    let oc = json!({
+        "type": "OrderedCollection",
+        "orderedItems": [make_like("oclike")]
+    });
+    let activity = announce(
+        &news.url,
+        &format!("https://lemmy.world/announce/{}", unique("oc")),
+        oc,
+    );
+    deliver_signed(&client, &news, &activity).await;
+    let votes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM post_vote WHERE user_id = $1 AND post_id = $2 AND value = 1",
+    )
+    .bind(alice_id)
+    .bind(post_id)
+    .fetch_one(&db)
+    .await
+    .expect("count ordered-collection vote");
+    assert_eq!(votes, 1, "OrderedCollection orderedItems must be unwrapped and dispatched");
+
+    // A bare JSON list of inner activities (PieFed multi-object Announce).
+    // Use bob so the vote is a separate post_vote row (one per user+post).
+    let list = json!([{
+        "id": format!("https://lemmy.world/a/{}", unique("listlike")),
+        "type": "Like",
+        "actor": &bob.url,
+        "object": &post_ap_id
+    }]);
+    let activity = announce(
+        &news.url,
+        &format!("https://lemmy.world/announce/{}", unique("list")),
+        list,
+    );
+    deliver_signed(&client, &news, &activity).await;
+    let votes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM post_vote WHERE post_id = $1 AND value = 1",
+    )
+    .bind(post_id)
+    .fetch_one(&db)
+    .await
+    .expect("count list vote");
+    assert_eq!(votes, 2, "list-form Announce must unwrap each item");
+
+    // Mastodon-style boost: a Person announces a remote status URL. No actor is
+    // vouched for, so the Person is allowed and the Announce is accepted/logged.
+    let mastodon_boost = announce(
+        &eve.url,
+        &format!("https://evil.test/announce/{}", unique("mastodon")),
+        json!(format!("https://mastodon.social/notes/{}", unique("note"))),
+    );
+    let boost_id = mastodon_boost["id"].as_str().unwrap().to_string();
+    let status = deliver_signed(&client, &eve, &mastodon_boost).await;
+    assert!(status.is_success(), "mastodon URL boost accepted: {status}");
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM activity_pub_log WHERE ap_id = $1 AND status = 'processed'",
+    )
+    .bind(&boost_id)
+    .fetch_one(&db)
+    .await
+    .expect("boost log");
+    assert_eq!(logged, 1, "URL-object boost logs success");
+
+    // A Person announcing a URL pointing at our own content is ignored as a
+    // duplicate rather than processed as a new remote status.
+    let local_dup = announce(
+        &eve.url,
+        &format!("https://evil.test/announce/{}", unique("localdup")),
+        json!(format!("{}/post/{}", base_url(), post_id)),
+    );
+    let dup_id = local_dup["id"].as_str().unwrap().to_string();
+    let status = deliver_signed(&client, &eve, &local_dup).await;
+    assert!(status.is_success());
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM activity_pub_log WHERE ap_id = $1 AND status = 'ignored'",
+    )
+    .bind(&dup_id)
+    .fetch_one(&db)
+    .await
+    .expect("dup log");
+    assert_eq!(logged, 1, "local-content URL is ignored");
 }

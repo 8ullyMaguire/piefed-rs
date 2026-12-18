@@ -25,6 +25,7 @@ pub mod admin;
 pub mod alpha_post_pm;
 pub mod alpha_site_comm;
 pub mod alpha_user_reply;
+pub mod anoobis;
 pub mod auth;
 pub mod auth_middleware;
 pub mod auto_ban;
@@ -49,11 +50,14 @@ pub mod instance_health;
 pub mod instance;
 pub mod lemmy_compat;
 pub mod ld_signature;
+pub mod inbox_lock;
 pub mod markdown;
 pub mod media;
+pub mod ops;
 pub mod mentions;
 pub mod modlog;
 pub mod notification;
+pub mod oauth;
 pub mod poll;
 pub mod post;
 pub mod post_move;
@@ -66,9 +70,11 @@ pub mod rss_ingest;
 pub mod scheduled_post;
 pub mod search;
 pub mod send_queue;
+pub mod site_activity;
 pub mod sitemap;
 pub mod tag;
 pub mod topic;
+pub mod transparency;
 pub mod totp;
 pub mod user_settings;
 pub mod utils;
@@ -83,11 +89,20 @@ pub mod voting;
 pub fn build_router(pool: PgPool) -> Router {
     // ── Auth routes ──────────────────────────────────────────────
     let auth_routes = Router::new()
-        .route("/register", axum_post(auth::register))
-        .route("/login", axum_post(auth::login))
+        .route("/register", get(oauth::register_page).post(auth::register))
+        .route("/login", get(oauth::login_page).post(auth::login))
         // The TOTP challenge a password-only login hands back (pyfedi v1.9.0).
         .route("/login/totp", axum_post(totp::login_totp))
-        .route("/logout", axum_post(auth::logout))
+        .route("/logout", get(oauth::logout_page).post(auth::logout))
+        // OIDC / OAuth connections (pyfedi v1.9.8, app/auth/routes.py).
+        .route("/oidc_login", get(oauth::oidc_login))
+        .route("/oidc_connect", get(oauth::oidc_connect))
+        .route("/oidc_authorize", get(oauth::oidc_authorize))
+        .route("/oidc_connect_callback", get(oauth::oidc_connect_callback))
+        .route("/discord_login", get(oauth::discord_login))
+        .route("/discord_connect", get(oauth::discord_connect))
+        .route("/discord_authorize", get(oauth::discord_authorize))
+        .route("/discord_connect_callback", get(oauth::discord_connect_callback))
         .route(
             "/reset-password-request",
             axum_post(auth::reset_password_request),
@@ -148,6 +163,11 @@ pub fn build_router(pool: PgPool) -> Router {
         .route("/", get(community::list))
         .route("/", axum_post(community::create))
         .route("/by-name/{name}", get(community::get_by_name))
+        .route(
+            "/retention",
+            get(transparency::community_content_retention),
+        )
+        .route("/banned", get(transparency::banned_communities))
         .route("/{id}", axum_post(community::edit))
         .route("/{id}", axum::routing::delete(community::delete_community))
         .route("/{id}/join", axum_post(community::join))
@@ -197,6 +217,13 @@ pub fn build_router(pool: PgPool) -> Router {
 
     // ── User/Profile routes ──────────────────────────────────────
     let user_routes = Router::new()
+        .route("/banned", get(transparency::banned_users))
+        .route("/users/me/oauth", get(oauth::connect_oauth_get))
+        .route(
+            "/user/connect_oauth",
+            get(oauth::connect_oauth_get).post(oauth::connect_oauth_post),
+        )
+        .route("/languages/interface", get(profile::interface_languages))
         .route("/users/{username}", get(profile::get_profile))
         .route("/users/{username}/follow", axum_post(profile::follow_user))
         .route(
@@ -392,13 +419,38 @@ pub fn build_router(pool: PgPool) -> Router {
         )
         .with_state(pool.clone());
 
+    // Upstream's web auth blueprint is mounted at `/auth` (Flask). The SPA's
+    // API twin lives under `/api/auth`; mount the browser-visible paths too so
+    // `/auth/login`, OIDC and OAuth callbacks resolve exactly as upstream.
+    let web_auth_routes = Router::new()
+        .route("/auth/register", get(oauth::register_page).post(auth::register))
+        .route("/auth/login", get(oauth::login_page).post(auth::login))
+        .route("/auth/login/totp", axum_post(totp::login_totp))
+        .route("/auth/logout", get(oauth::logout_page).post(auth::logout))
+        .route("/auth/reset-password-request", axum_post(auth::reset_password_request))
+        .route("/auth/reset-password", axum_post(auth::reset_password))
+        .route("/auth/verify-email-request", axum_post(auth::verify_email_request))
+        .route("/auth/verify-email", axum_post(auth::verify_email))
+        .route("/auth/me", get(auth::me))
+        .route("/auth/oidc_login", get(oauth::oidc_login))
+        .route("/auth/oidc_connect", get(oauth::oidc_connect))
+        .route("/auth/oidc_authorize", get(oauth::oidc_authorize))
+        .route("/auth/oidc_connect_callback", get(oauth::oidc_connect_callback))
+        .route("/auth/discord_login", get(oauth::discord_login))
+        .route("/auth/discord_connect", get(oauth::discord_connect))
+        .route("/auth/discord_authorize", get(oauth::discord_authorize))
+        .route("/auth/discord_connect_callback", get(oauth::discord_connect_callback))
+        .with_state(pool.clone());
+
     // ── Assemble full app ────────────────────────────────────────
     let app = Router::new()
         .nest("/api", api_routes)
+        .merge(web_auth_routes)
         .merge(lemmy_compat::router())
         .merge(ap_routes)
         .merge(rss_routes)
         .route("/sitemap.xml", get(sitemap::sitemap_xml))
+        .route("/anoobis", get(anoobis::anoobis))
         // The verification email's link (pyfedi app/auth/routes.py:187).
         .route("/verify_email/{token}", get(auth::verify_email_link))
         .fallback_service(get(|uri: axum::http::Uri| async move {

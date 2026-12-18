@@ -509,28 +509,80 @@ async fn user_login(
     State(pool): State<PgPool>,
     Json(body): Json<LoginBody>,
 ) -> AppResult<Json<Value>> {
-    let username = body.username.or(body.email).unwrap_or_default();
+    // pyfedi v1.9.8 `app/shared/auth.py:27-89` for SRC_API. Login failures
+    // answer the alpha envelope with HTTP 400 and a Lemmy-compatible message
+    // (fdcf8d56): incorrect_login, site_ban, deleted, email_not_verified,
+    // registration_application_is_pending.
+    let username = body
+        .username
+        .or(body.email)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     let password = body.password.unwrap_or_default();
+    if username.is_empty() {
+        return Err(AppError::api_bad_request("incorrect_login"));
+    }
     let row = sqlx::query(
         r#"
-        SELECT id, user_name, password_hash, banned
+        SELECT id, user_name, password_hash, banned, deleted, verified
         FROM "user"
-        WHERE user_name = $1
+        WHERE LOWER(user_name) = $1 AND ap_id IS NULL
         "#,
     )
     .bind(&username)
     .fetch_optional(&pool)
-    .await?
-    .ok_or(AppError::Unauthorized)?;
+    .await?;
+    let row = match row {
+        Some(row) => row,
+        None => {
+            // Upstream falls back to email after username misses.
+            sqlx::query(
+                r#"
+                SELECT id, user_name, password_hash, banned, deleted, verified
+                FROM "user"
+                WHERE LOWER(email) = $1 AND ap_id IS NULL
+                "#,
+            )
+            .bind(&username)
+            .fetch_optional(&pool)
+            .await?
+            .ok_or_else(|| AppError::api_bad_request("incorrect_login"))?
+        }
+    };
     let user_id: i64 = row.get("id");
     let user_name: String = row.get("user_name");
     let banned: bool = row.get("banned");
-    let hash: String = row.get("password_hash");
-    if banned {
-        return Err(AppError::Forbidden("Forbidden".into()));
+    let deleted: bool = row.get("deleted");
+    let verified: Option<bool> = row.get("verified");
+    let hash: Option<String> = row.get("password_hash");
+    let valid = match hash.as_deref() {
+        Some(hash) if !hash.is_empty() => verify_password(password.trim(), hash).unwrap_or(false),
+        _ => false,
+    };
+    if !valid {
+        return Err(AppError::api_bad_request("incorrect_login"));
     }
-    if !verify_password(&password, &hash)? {
-        return Err(AppError::Unauthorized);
+    if user_id != 1 && banned {
+        return Err(AppError::api_bad_request("site_ban"));
+    }
+    if deleted {
+        return Err(AppError::api_bad_request("deleted"));
+    }
+    if verified == Some(false) {
+        return Err(AppError::api_bad_request("email_not_verified"));
+    }
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_registration \
+         WHERE user_name = $1 AND COALESCE(approved, FALSE) = FALSE)",
+    )
+    .bind(&user_name)
+    .fetch_one(&pool)
+    .await?;
+    if waiting {
+        return Err(AppError::api_bad_request(
+            "registration_application_is_pending",
+        ));
     }
     crate::activitypub::provision_local_actor(&pool, "user", user_id).await?;
     let jwt = create_token(user_id, &user_name)?;
@@ -2271,6 +2323,7 @@ async fn create_comment(
         .bind(post_id)
         .execute(&pool)
         .await?;
+    crate::site_activity::mark_site_active();
     // Notify the post author
     let _ = post_author;
     let _ = crate::activitypub::provision_local_actor(&pool, "user", auth.user_id).await;

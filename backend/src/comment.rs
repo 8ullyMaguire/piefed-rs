@@ -683,6 +683,7 @@ pub async fn create_comment(
         .bind(auth.user_id)
         .execute(&pool)
         .await?;
+    crate::site_activity::mark_site_active();
 
     let view = crate::post::ThreadView::for_post(&pool, Some(auth.user_id), row.post_id).await?;
     let response = row_to_response(&row, &auth.username, Some(&view));

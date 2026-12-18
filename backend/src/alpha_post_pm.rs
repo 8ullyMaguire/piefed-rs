@@ -815,6 +815,7 @@ async fn create_post(
     .fetch_one(&pool)
     .await?;
     let post_id: i64 = row.get("id");
+    crate::site_activity::mark_site_active();
     let row2 = fetch_post_row(&pool, post_id).await?;
     Ok(Json(json!({ "post_view": post_json(&row2) })))
 }

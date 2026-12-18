@@ -1749,6 +1749,7 @@ pub async fn create_post(
     }
 
     tx.commit().await?;
+    crate::site_activity::mark_site_active();
 
     let full_post = fetch_post(&pool, post_id).await?;
 

@@ -6279,11 +6279,29 @@ async fn handle_announced(
     .bind(&outer_url)
     .fetch_optional(pool)
     .await?;
-    let Some((community_id, community_url)) = outer_community else {
+    // Feeds may also vouch for their members' activities. Their content is not
+    // constrained by a community boundary (`announced_content_not_in_announcing_community`
+    // returns false when community is None).
+    let outer_feed: Option<i64> = if outer_community.is_none() {
+        sqlx::query_scalar(
+            r#"
+            SELECT id FROM feed
+            WHERE LOWER(ap_profile_id) = LOWER($1)
+               OR LOWER(ap_public_url) = LOWER($1)
+            LIMIT 1
+            "#,
+        )
+        .bind(&outer_url)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        None
+    };
+    if outer_community.is_none() && outer_feed.is_none() {
         reject("actor is not a community, feed or blocklist");
         log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
         return Ok(());
-    };
+    }
 
     let Some(inner_actor_url) = announced_actor_url(inner.get("actor").unwrap_or(&Value::Null)) else {
         reject("inner actor has no URL");
@@ -6342,24 +6360,28 @@ async fn handle_announced(
         log_activity(pool, &log_id, inner_type, outer_actor.instance_id, false, Some(payload), "failure").await?;
         return Ok(());
     }
-    if announced_content_not_in_announcing_community(pool, community_id, &community_url, inner).await? {
-        reject("announced content is not in the announcing community");
-        log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
-        return Ok(());
+    if let Some((community_id, community_url)) = outer_community.clone() {
+        if announced_content_not_in_announcing_community(pool, community_id, &community_url, inner).await? {
+            reject("announced content is not in the announcing community");
+            log_activity(pool, &log_id, "Announce", outer_actor.instance_id, false, Some(payload), "failure").await?;
+            return Ok(());
+        }
     }
 
     // Delete has no content-bearing audience/cc of its own: check the target's
     // community explicitly so another community cannot announce a deletion.
     if inner_type == "Delete" {
-        let target_id = inner
-            .get("object")
-            .and_then(|v| v.as_str())
-            .or_else(|| inner.get("object").and_then(|o| o.get("id")).and_then(|v| v.as_str()))
-            .unwrap_or("");
-        if announced_id_in_other_community(pool, target_id, community_id).await?.unwrap_or(false) {
-            reject("announced Delete targets another community");
-            log_activity(pool, &log_id, "Delete", outer_actor.instance_id, false, Some(payload), "failure").await?;
-            return Ok(());
+        if let Some((community_id, _)) = outer_community.clone() {
+            let target_id = inner
+                .get("object")
+                .and_then(|v| v.as_str())
+                .or_else(|| inner.get("object").and_then(|o| o.get("id")).and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if announced_id_in_other_community(pool, target_id, community_id).await?.unwrap_or(false) {
+                reject("announced Delete targets another community");
+                log_activity(pool, &log_id, "Delete", outer_actor.instance_id, false, Some(payload), "failure").await?;
+                return Ok(());
+            }
         }
     }
 
@@ -6474,6 +6496,11 @@ pub async fn inbox(
         .await?;
         return Ok((StatusCode::OK, Json(json!({ "status": "ignored" }))));
     }
+
+    // Upstream 72487b0f: concurrent deliveries from one actor must not run
+    // profile-refresh/task work at the same time. Serialize the whole inbox
+    // path for this actor; unrelated actors continue in parallel.
+    let _actor_guard = crate::inbox_lock::lock_actor(&actor_url).await;
 
     let source_instance_id: Option<i64> =
         sqlx::query_scalar("SELECT id FROM instance WHERE domain = $1")
@@ -6709,25 +6736,74 @@ pub async fn inbox(
     // the outer signer is allowed to vouch for it; see handle_announced.
     if activity_type == "Announce" {
         if let Some(object) = payload.get("object") {
-            if object.is_object() {
-                handle_announced(&pool, &payload, &actor).await?;
+            let ordered_items = if object
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|t| t == "OrderedCollection")
+                .unwrap_or(false)
+            {
+                object.get("orderedItems").and_then(|v| v.as_array())
+            } else {
+                None
+            };
+            if let Some(items) = object.as_array().or(ordered_items) {
+                for inner in items {
+                    if inner.is_object() {
+                        let mut wrapped = payload.clone();
+                        wrapped["object"] = inner.clone();
+                        handle_announced(&pool, &wrapped, &actor).await?;
+                    } else {
+                        // A URL string inside a list is resolved from its origin
+                        // like a top-level mastodon-style boost.
+                        let mut wrapped = payload.clone();
+                        wrapped["object"] = inner.clone();
+                        dispatch_inbox_activity(&pool, &wrapped, &actor, actor_type).await?;
+                    }
+                }
+                crate::site_activity::mark_site_active();
                 return Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))));
             }
-            if let Some(items) = object
-                .as_array()
-                .or_else(|| object.get("orderedItems").and_then(|v| v.as_array()))
-            {
-                for inner in items {
-                    let mut wrapped = payload.clone();
-                    wrapped["object"] = inner.clone();
-                    handle_announced(&pool, &wrapped, &actor).await?;
+            if object.is_object() {
+                handle_announced(&pool, &payload, &actor).await?;
+                crate::site_activity::mark_site_active();
+                return Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))));
+            }
+            if let Some(object_url) = object.as_str() {
+                // Mastodon-style boost: object is a URL. A Person may announce
+                // it because the content is fetched from its origin, not vouched
+                // for by the announcer. A local post is already present.
+                let url_lower = object_url.to_lowercase();
+                let host_lower = crate::config::stored_domain().to_lowercase();
+                let object_host = url_lower
+                    .strip_prefix("https://")
+                    .or_else(|| url_lower.strip_prefix("http://"))
+                    .and_then(|rest| rest.split('/').next())
+                    .and_then(|authority| authority.split(':').next())
+                    .unwrap_or("");
+                if !host_lower.is_empty() && object_host == host_lower {
+                    log_activity(
+                        &pool,
+                        &ap_id,
+                        "Announce",
+                        source_instance_id,
+                        false,
+                        Some(&payload),
+                        "ignored",
+                    )
+                    .await?;
+                    return Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))));
                 }
+                dispatch_inbox_activity(&pool, &payload, &actor, actor_type).await?;
+                crate::site_activity::mark_site_active();
                 return Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))));
             }
         }
     }
 
     dispatch_inbox_activity(&pool, &payload, &actor, actor_type).await?;
+    if matches!(activity_type.as_str(), "Create" | "Update") {
+        crate::site_activity::mark_site_active();
+    }
 
     Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))))
 }
@@ -6905,6 +6981,8 @@ pub fn signature_key_id(signature_header: &str) -> Option<String> {
 pub async fn fetch_actor_json(url: &str) -> Result<Value, AppError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        // Upstream 9c61f9e6: signed/actor GETs must not follow redirects.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| AppError::Internal(anyhow::anyhow!("HTTP client: {}", e)))?;
     let resp = client

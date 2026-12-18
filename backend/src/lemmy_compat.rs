@@ -304,12 +304,17 @@ pub async fn lemmy_site(State(pool): State<PgPool>) -> AppResult<Json<Value>> {
         .map(|(id, _, _)| *id)
         .collect();
 
-    // Local custom emojis (pyfedi: Emoji.query.filter_by(instance_id=1); the
-    // port's emoji table has no instance_id column — all emoji are local).
+    // Local custom emojis (pyfedi: Emoji.query.filter_by(instance_id=1); rows
+    // synced from remote instances carry instance_id and are not local). The
+    // port's legacy rows predate instance_id and are represented by NULL.
     let emojis: Vec<EmojiRow> = sqlx::query_as::<_, EmojiRow>(
         r#"
-        SELECT id, name, image_url, category, shortcut
+        SELECT id, COALESCE(token, ':' || COALESCE(shortcut, name) || ':') AS token,
+               COALESCE(url, image_url, '') AS url,
+               COALESCE(category, '') AS category,
+               COALESCE(aliases, '') AS aliases
         FROM emoji
+        WHERE instance_id IS NULL
         ORDER BY id
         "#,
     )
@@ -318,23 +323,19 @@ pub async fn lemmy_site(State(pool): State<PgPool>) -> AppResult<Json<Value>> {
     let emoji_patterns = crate::utils::emoji_filter_conditions(&pool).await?;
     let custom_emojis: Vec<Value> = emojis
         .iter()
-        .filter(|e| {
-            crate::utils::emoji_allowed(e.image_url.as_deref().unwrap_or(""), &emoji_patterns)
-        })
+        .filter(|e| crate::utils::emoji_allowed(&e.url, &emoji_patterns))
         .map(|e| {
-            let shortcode = e
-                .shortcut
-                .clone()
-                .or_else(|| Some(e.name.clone()))
-                .unwrap_or_default()
-                .trim_matches(':')
-                .to_string();
-            let keywords: Vec<Value> = Vec::new();
+            let shortcode = e.token.trim_matches(':').to_string();
+            let keywords: Vec<Value> = e
+                .aliases
+                .split_whitespace()
+                .map(|alias| json!({ "keyword": alias }))
+                .collect();
             json!({
                 "custom_emoji": {
                     "shortcode": shortcode,
-                    "image_url": e.image_url.clone().unwrap_or_default(),
-                    "category": e.category.clone().unwrap_or_default()
+                    "image_url": e.url,
+                    "category": e.category
                 },
                 "keywords": keywords
             })
@@ -475,11 +476,12 @@ pub async fn lemmy_site(State(pool): State<PgPool>) -> AppResult<Json<Value>> {
 
 #[derive(Debug, sqlx::FromRow)]
 struct EmojiRow {
+    #[allow(dead_code)]
     id: i64,
-    name: String,
-    image_url: Option<String>,
-    category: Option<String>,
-    shortcut: Option<String>,
+    token: String,
+    url: String,
+    category: String,
+    aliases: String,
 }
 
 #[derive(Debug, sqlx::FromRow)]

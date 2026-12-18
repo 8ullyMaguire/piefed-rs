@@ -6,6 +6,21 @@ use sqlx::PgPool;
 
 use crate::error::{AppError, AppResult};
 
+/// Upstream `calculate_rss_cache_timeout`: average gap between posts / 3,
+/// clamped to 10 minutes–6 hours; 3600 when fewer than two timestamps.
+fn calculate_rss_cache_timeout(mut timestamps: Vec<chrono::DateTime<chrono::Utc>>) -> i64 {
+    if timestamps.len() < 2 {
+        return 3600;
+    }
+    timestamps.sort();
+    let total: f64 = timestamps
+        .windows(2)
+        .map(|w| (w[1] - w[0]).num_milliseconds() as f64 / 1000.0)
+        .sum();
+    let average = total / (timestamps.len() - 1) as f64;
+    ((average / 3.0) as i64).clamp(600, 21600)
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -103,6 +118,7 @@ struct PostRow {
     url: Option<String>,
     slug: Option<String>,
     posted_at: chrono::DateTime<chrono::Utc>,
+    created_at: chrono::DateTime<chrono::Utc>,
     author: Option<String>,
 }
 
@@ -138,6 +154,7 @@ pub async fn community_feed(
             p.url,
             p.slug,
             p.posted_at,
+            p.created_at,
             u.user_name AS author
         FROM post p
         LEFT JOIN "user" u ON u.id = p.user_id
@@ -151,6 +168,7 @@ pub async fn community_feed(
     .fetch_all(&pool)
     .await?;
 
+    let cache_timeout = calculate_rss_cache_timeout(rows.iter().map(|r| r.created_at).collect());
     let items: Vec<RssItem> = rows
         .into_iter()
         .map(|r| {
@@ -190,6 +208,18 @@ pub async fn community_feed(
             .parse()
             .expect("valid header value"),
     );
+    response.headers_mut().insert(
+        header::ETAG,
+        format!("{}_{}", community.id, crate::site_activity::site_last_active())
+            .parse()
+            .expect("valid etag"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        format!("public, max-age={cache_timeout}")
+            .parse()
+            .expect("valid cache-control"),
+    );
     Ok(response)
 }
 
@@ -212,6 +242,7 @@ struct UserPostRow {
     url: Option<String>,
     slug: Option<String>,
     posted_at: chrono::DateTime<chrono::Utc>,
+    created_at: chrono::DateTime<chrono::Utc>,
     community_name: Option<String>,
 }
 
@@ -241,6 +272,7 @@ pub async fn user_feed(
             p.url,
             p.slug,
             p.posted_at,
+            p.created_at,
             c.name AS community_name
         FROM post p
         LEFT JOIN community c ON c.id = p.community_id
@@ -254,6 +286,7 @@ pub async fn user_feed(
     .fetch_all(&pool)
     .await?;
 
+    let cache_timeout = calculate_rss_cache_timeout(rows.iter().map(|r| r.created_at).collect());
     let items: Vec<RssItem> = rows
         .into_iter()
         .map(|r| {
@@ -287,6 +320,18 @@ pub async fn user_feed(
         "application/rss+xml; charset=utf-8"
             .parse()
             .expect("valid header value"),
+    );
+    response.headers_mut().insert(
+        header::ETAG,
+        format!("{}_{}", user.id, crate::site_activity::site_last_active())
+            .parse()
+            .expect("valid etag"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        format!("public, max-age={cache_timeout}")
+            .parse()
+            .expect("valid cache-control"),
     );
     Ok(response)
 }

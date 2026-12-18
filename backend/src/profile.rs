@@ -42,6 +42,10 @@ pub struct PublicProfileResponse {
     pub num_followers: i32,
     pub num_following: i32,
     pub is_following: bool,
+    /// `<link rel="alternate" type="application/activity+json">` target
+    /// upstream adds to profile pages (5e99cef3): `user.profile_id()`, i.e.
+    /// the actor URL or `SERVER_URL/u/<name>` for a local account.
+    pub alternate_url: String,
     /// Which hours of the day this account votes at — pyfedi v1.9.0's
     /// "voting pattern graph on user profiles to help spot automated voting"
     /// (`app/user/routes.py:168-190`). 24 entries, hour 0..23, always present.
@@ -316,6 +320,48 @@ struct ProfileRow {
     created: DateTime<Utc>,
     num_followers: i32,
     num_following: i32,
+    ap_profile_id: Option<String>,
+}
+
+fn profile_alternate_url(ap_profile_id: Option<String>, user_name: &str) -> String {
+    match ap_profile_id {
+        Some(url) if !url.is_empty() => url,
+        _ => format!(
+            "{}/u/{}",
+            crate::config::ap_base().trim_end_matches('/'),
+            user_name.to_lowercase()
+        ),
+    }
+}
+
+/// Upstream `user_settings()` interface-language choices
+/// (`app/user/routes.py:625-642`), including the Persian entry added in
+/// 40f02e5b. The SPA reads this list through `GET /api/languages/interface`.
+pub const INTERFACE_LANGUAGES: &[(&str, &str)] = &[
+    ("", "Auto-detect"),
+    ("eu", "Basque"),
+    ("ca", "Catalan"),
+    ("ceb", "Cebuano"),
+    ("zh", "Chinese"),
+    ("en", "English"),
+    ("fil", "Filipino / Tagalog"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("hi", "Hindi"),
+    ("ja", "Japanese"),
+    ("es", "Spanish"),
+    ("fa", "Persian"),
+    ("pl", "Polish"),
+    ("uk", "Ukrainian"),
+];
+
+pub async fn interface_languages() -> Json<serde_json::Value> {
+    let choices: Vec<serde_json::Value> = INTERFACE_LANGUAGES
+        .iter()
+        .map(|(code, name)| serde_json::json!({"code": code, "name": name}))
+        .collect();
+    Json(serde_json::json!({"interface_languages": choices}))
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -416,7 +462,7 @@ pub async fn get_profile(
         r#"
         SELECT id, user_name, title, about, avatar_id, cover_id,
                post_count, post_reply_count, reputation, created,
-               num_followers, num_following
+               num_followers, num_following, ap_profile_id
         FROM "user"
         WHERE user_name = $1 AND deleted = FALSE
         "#,
@@ -449,6 +495,7 @@ pub async fn get_profile(
     };
 
     let (voting_pattern, voting_pattern_total) = voting_pattern(&pool, row.id).await?;
+    let alternate_url = profile_alternate_url(row.ap_profile_id.clone(), &row.user_name);
 
     Ok(Json(PublicProfileResponse {
         id: row.id,
@@ -464,6 +511,7 @@ pub async fn get_profile(
         num_followers: row.num_followers,
         num_following: row.num_following,
         is_following,
+        alternate_url,
         voting_pattern,
         voting_pattern_total,
     }))
@@ -519,7 +567,7 @@ pub async fn update_profile(
         WHERE id = $1
         RETURNING id, user_name, title, about, avatar_id, cover_id,
                   post_count, post_reply_count, reputation, created,
-                  num_followers, num_following
+                  num_followers, num_following, ap_profile_id
         "#,
     )
     .bind(auth.user_id)
@@ -562,6 +610,7 @@ pub async fn update_profile(
 
     let avatar_url = resolve_avatar_url(&pool, result.avatar_id).await;
     let cover_url = resolve_cover_url(&pool, result.cover_id).await;
+    let alternate_url = profile_alternate_url(result.ap_profile_id.clone(), &result.user_name);
 
     Ok(Json(PublicProfileResponse {
         id: result.id,
@@ -577,6 +626,7 @@ pub async fn update_profile(
         num_followers: result.num_followers,
         num_following: result.num_following,
         is_following: false,
+        alternate_url,
         // Updating your profile is not a place that asks about voting patterns; the
         // series is a read of `/api/users/{username}` (see `voting_pattern`).
         voting_pattern: Vec::new(),
@@ -1460,6 +1510,7 @@ mod tests {
             num_followers: 10,
             num_following: 5,
             is_following: true,
+            alternate_url: "http://localhost:8006/u/testuser".to_string(),
             voting_pattern: vec![HourVotes { hour: 0, votes: 3 }],
             voting_pattern_total: 3,
         };

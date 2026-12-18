@@ -167,10 +167,77 @@ fn rust_sources() -> Vec<(String, String)> {
     out
 }
 
+/// CTE names named by `WITH [RECURSIVE] name AS (` are query-local aliases,
+/// not schema tables. PostgreSQL requires the recursive keyword for the
+/// ancestor walks in `tag.rs`, and the scanner's `FROM <name>` rule cannot tell
+/// the two apart without this list.
+fn cte_names(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for marker in ["WITH RECURSIVE", "WITH ", "with recursive", "with "] {
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(marker) {
+            let mut rest = &text[from + pos + marker.len()..];
+            loop {
+                rest = rest.trim_start();
+                if rest.starts_with('(') {
+                    break; // WITH ( ... ) query modifier, not a CTE list
+                }
+                let name: String = rest
+                    .trim_start_matches(['"', '`'])
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if name.is_empty() {
+                    break;
+                }
+                let after = &rest[name.len()..];
+                if let Some(as_at) = after.find(" AS ") {
+                    let between = &after[..as_at];
+                    if between.trim().is_empty() {
+                        out.insert(name.to_ascii_lowercase());
+                        rest = &after[as_at + 4..];
+                        rest = rest.trim_start();
+                        if rest.starts_with('(') {
+                            // skip balanced parens of the CTE body
+                            let mut depth = 0i32;
+                            let mut end = 0;
+                            for (i, ch) in rest.char_indices() {
+                                match ch {
+                                    '(' => depth += 1,
+                                    ')' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            end = i + 1;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if end == 0 {
+                                break;
+                            }
+                            rest = rest[end..].trim_start();
+                            if let Some(after_comma) = rest.strip_prefix(',') {
+                                rest = after_comma;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            from = from + pos + marker.len();
+        }
+    }
+    out
+}
+
 /// Tables named in real SQL (`FROM`/`INTO`/`UPDATE`/`JOIN <name>`), per file.
 fn sql_tables() -> std::collections::BTreeMap<String, BTreeSet<String>> {
     let mut out = std::collections::BTreeMap::new();
     for (file, text) in rust_sources() {
+        let ctes = cte_names(&text);
         let key = |re: &str| {
             // Deliberately hand-rolled rather than regex: the crate has no regex dep in
             // this target, and the shape is narrow.
@@ -189,7 +256,7 @@ fn sql_tables() -> std::collections::BTreeMap<String, BTreeSet<String>> {
                         .take_while(|c| c.is_alphanumeric() || *c == '_')
                         .collect();
                     let name = name.trim_matches('"').to_ascii_lowercase();
-                    if !name.is_empty() {
+                    if !name.is_empty() && !ctes.contains(&name) {
                         found.insert(name);
                     }
                     from = at;

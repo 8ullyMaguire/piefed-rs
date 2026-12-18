@@ -358,6 +358,36 @@ async fn drain_locked(pool: &PgPool) -> AppResult<DrainOutcome> {
     .fetch_all(pool)
     .await?;
 
+    // Upstream 930d1ae3's batch: read the instance state tables into sorted
+    // lists once per drain instead of per queued row. online_domains is exactly
+    // `dormant = false AND gone_forever = false`; anything absent from it that
+    // exists in gone_forever_domains is dropped, and drowsy/unknown domains are
+    // left for the next drain (unknown stays sendable here for the port's
+    // absence-tolerant enqueue paths, as before).
+    let online_domains: std::collections::HashSet<String> = sqlx::query_scalar(
+        r#"SELECT domain FROM instance
+           WHERE COALESCE(dormant, FALSE) = FALSE AND COALESCE(gone_forever, FALSE) = FALSE
+           ORDER BY domain"#,
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let gone_domains: std::collections::HashSet<String> = sqlx::query_scalar(
+        r#"SELECT domain FROM instance WHERE COALESCE(gone_forever, FALSE) = TRUE ORDER BY domain"#,
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let known_domains: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT domain FROM instance ORDER BY domain",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -397,23 +427,21 @@ async fn drain_locked(pool: &PgPool) -> AppResult<DrainOutcome> {
             continue;
         }
 
-        // Upstream's instance gate (`app/cli.py:986-993`). A domain with no
-        // instance row is *unknown* here rather than gone-for-ever: upstream can
-        // treat absence as permanent because its actor fetch creates the row
-        // first, while this port's enqueue paths do not guarantee it, and
-        // dropping on absence would lose activities with no error anywhere.
-        match instance_state(pool, &domain).await? {
-            InstanceState::GoneForever => {
-                finish(pool, row.id, Some("destination instance is marked gone forever")).await?;
-                out.dropped += 1;
-                continue;
-            }
-            InstanceState::Dormant => {
-                // Left unsent and not attempted — upstream waits for it to wake.
-                out.deferred += 1;
-                continue;
-            }
-            InstanceState::Online | InstanceState::Unknown => {}
+        // Upstream's instance gate (`app/cli.py:986-993`), batched. A domain
+        // with no instance row is *unknown* here rather than gone-for-ever:
+        // upstream can treat absence as permanent because its actor fetch
+        // creates the row first, while this port's enqueue paths do not
+        // guarantee it, and dropping on absence would lose activities with no
+        // error anywhere.
+        if gone_domains.contains(&domain) {
+            finish(pool, row.id, Some("destination instance is marked gone forever")).await?;
+            out.dropped += 1;
+            continue;
+        }
+        if known_domains.contains(&domain) && !online_domains.contains(&domain) {
+            // Dormant: left unsent and not attempted — upstream waits for it to wake.
+            out.deferred += 1;
+            continue;
         }
 
         if row.retries > row.max_retries {

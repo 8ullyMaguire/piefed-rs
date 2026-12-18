@@ -9,6 +9,21 @@ async fn main() {
     tracing_subscriber::fmt::init();
     dotenvy::dotenv().ok();
 
+    if std::env::args().nth(1).as_deref() == Some("refresh-jsonld-contexts") {
+        match piefed_backend::ld_signature::download_bundled_contexts().await {
+            Ok(written) => {
+                for (filename, url) in written {
+                    println!("{filename} <- {url}");
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("Failed to download contexts: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let database_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://localhost/piefed".to_string());
 
@@ -22,6 +37,43 @@ async fn main() {
         .run(&pool)
         .await
         .expect("Failed to run migrations");
+
+    if std::env::args().nth(1).as_deref() == Some("purge_remote_image_cache") {
+        let dry_run = std::env::args().any(|a| a == "--dry-run");
+        let upload_dir = std::env::var("UPLOAD_DIR").unwrap_or_else(|_| "uploads".to_string());
+        let server_prefix = format!("{}/", config::ap_base().trim_end_matches('/'));
+        match piefed_backend::ops::purge_remote_image_cache(
+            &pool,
+            std::path::Path::new(&upload_dir),
+            &server_prefix,
+            dry_run,
+        )
+        .await
+        {
+            Ok(summary) => {
+                println!("{} remote file rows to clear", summary.remote_rows_cleared);
+                if dry_run {
+                    for path in &summary.would_remove {
+                        println!("would remove {path}");
+                    }
+                    println!(
+                        "Done. Would remove {} orphaned remote cache files.",
+                        summary.would_remove.len()
+                    );
+                } else {
+                    println!(
+                        "Done. Removed {} orphaned remote cache files.",
+                        summary.removed
+                    );
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("purge_remote_image_cache failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     // pyfedi creates this instance's own row at init. Without it the site-wide
     // posting warning has nowhere to live (`WHERE domain = $1` matches nothing,

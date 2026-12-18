@@ -6,9 +6,10 @@ description = "FerrisFeed backend in Rust + Axum"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart", "ws"] }
+url = "2"
 openssl = "0.10"
 base64 = "0.22"
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking"], default-features = false }
 axum-extra = { version = "0.10", features = ["typed-header"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

@@ -149,21 +149,194 @@ fn is_global_ip(ip: IpAddr) -> bool {
     }
 }
 
+// Remote @context documents use upstream `app/jsonld_loader.py`'s rules:
+// public-URL validation happens in `validate_contexts`; the loader itself
+// retries 429/5xx three times with backoff, refuses redirects (9c61f9e6),
+// and caches parsed remote documents for 24 hours. The fetch runs on its own
+// thread because reqwest's blocking client cannot be driven from inside the
+// Axum Tokio runtime.
+fn load_remote_context(url: &str) -> LdResult<Vec<u8>> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+    const MAX_ATTEMPTS: usize = 3;
+    type Cache = std::collections::HashMap<String, (Instant, Vec<u8>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, body)) = guard.get(url) {
+            if at.elapsed() < CACHE_TTL {
+                return Ok(body.clone());
+            }
+        }
+    }
+
+    let own_url = url.to_string();
+    let fetched = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("context loader client: {e}"))?;
+        let mut last_error = String::from("no attempt made");
+        for attempt in 0..MAX_ATTEMPTS {
+            let response = client
+                .get(&own_url)
+                .header("Accept", "application/ld+json, application/json")
+                .send();
+            match response {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if status == 200 {
+                        let bytes = resp
+                            .bytes()
+                            .map_err(|e| format!("context body read failed: {e}"))?;
+                        serde_json::from_slice::<Value>(&bytes)
+                            .map_err(|e| format!("invalid JSON from {own_url}: {e}"))?;
+                        return Ok(bytes.to_vec());
+                    }
+                    last_error = format!("HTTP {status}");
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        std::thread::sleep(Duration::from_secs(1u64 << attempt));
+                    }
+                }
+                Err(e) => {
+                    last_error = e.to_string();
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        std::thread::sleep(Duration::from_secs(1u64 << attempt));
+                    }
+                }
+            }
+        }
+        Err(last_error)
+    })
+    .join()
+    .map_err(|_| LdError::Format("context loader thread panicked".into()))?
+    .map_err(|e| LdError::Format(format!("loading remote context {url} failed: {e}")))?;
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(url.to_string(), (Instant::now(), fetched.clone()));
+    }
+    Ok(fetched)
+}
+
+/// Directory holding the bundled contexts. Overridable for tests and for an
+/// operator who wants a refreshed copy outside the source checkout; default is
+/// the source tree the upstream `app/activitypub/contexts` equivalent lives in.
+pub fn contexts_dir() -> std::path::PathBuf {
+    std::env::var_os("PIEFED_AP_CONTEXTS_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ap_contexts")
+        })
+}
+
+fn read_bundled_or_embedded(dir: &std::path::Path, filename: &str, embedded: &str) -> Vec<u8> {
+    std::fs::read(dir.join(filename)).unwrap_or_else(|_| embedded.as_bytes().to_vec())
+}
+
 fn load_context(
     url: &str,
     _options: &JsonLdLoadDocumentOptions,
 ) -> Result<JsonLdRemoteDocument, Box<dyn Error + Send + Sync>> {
+    let dir = contexts_dir();
     let document = match url {
-        AS_CONTEXT_URL => AS_CONTEXT.as_bytes().to_vec(),
-        SECURITY_V1_URL | SECURITY_ALT_URL => SECURITY_CONTEXT.as_bytes().to_vec(),
+        AS_CONTEXT_URL => read_bundled_or_embedded(&dir, "activitystreams.jsonld", AS_CONTEXT),
+        SECURITY_V1_URL | SECURITY_ALT_URL => {
+            read_bundled_or_embedded(&dir, "security-v1.jsonld", SECURITY_CONTEXT)
+        }
         _ => {
-            return Err(format!("loading remote context {url} is not permitted").into());
+            // validate_contexts has already rejected non-public schemes,
+            // loopback and private addresses; the loader fetches public
+            // remote contexts under upstream's cache/retry/no-redirect rules.
+            if is_invalid_get_request_uri(url) {
+                return Err(format!("loading remote context {url} is not permitted").into());
+            }
+            load_remote_context(url).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
         }
     };
     Ok(JsonLdRemoteDocument {
         document,
         document_url: url.to_string(),
     })
+}
+
+/// `download_bundled_contexts()` from `app/jsonld_loader.py`: fetch the two
+/// canonical context documents (the w3id security URL is an alias sharing the
+/// file, skipped like upstream), require `@context`, and write pretty JSON.
+/// Returns `(filename, source_url)` in write order.
+pub async fn download_bundled_contexts() -> Result<Vec<(String, String)>, String> {
+    let dir = contexts_dir();
+    download_bundled_contexts_to(&dir).await
+}
+
+/// Testable core of [`download_bundled_contexts`] writing into `dir`.
+pub async fn download_bundled_contexts_to(
+    dir: &std::path::Path,
+) -> Result<Vec<(String, String)>, String> {
+    let entries = [
+        (AS_CONTEXT_URL, "activitystreams.jsonld"),
+        (SECURITY_V1_URL, "security-v1.jsonld"),
+        (SECURITY_ALT_URL, "security-v1.jsonld"),
+    ];
+    download_contexts_from(&entries, dir).await
+}
+
+async fn download_contexts_from(
+    entries: &[(&str, &str)],
+    dir: &std::path::Path,
+) -> Result<Vec<(String, String)>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        // upstream download_bundled_contexts follows redirects (unlike the
+        // signature verification loader, 9c61f9e6)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))?;
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let mut written = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &(url, filename) in entries {
+        if !seen.insert(filename) {
+            continue;
+        }
+        download_one_context(&client, url, dir, filename).await?;
+        written.push((filename.to_string(), url.to_string()));
+    }
+    Ok(written)
+}
+
+async fn download_one_context(
+    client: &reqwest::Client,
+    url: &str,
+    dir: &std::path::Path,
+    filename: &str,
+) -> Result<(), String> {
+    let response = client
+        .get(url)
+        .header("Accept", "application/ld+json, application/json")
+        .send()
+        .await
+        .map_err(|e| format!("fetch {url}: {e}"))?;
+    let response = response
+        .error_for_status()
+        .map_err(|e| format!("fetch {url}: {e}"))?;
+    let document: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("{url} did not return JSON: {e}"))?;
+    if document.get("@context").is_none() {
+        return Err(format!("{url} did not return a JSON-LD context"));
+    }
+    let mut text = serde_json::to_string_pretty(&document)
+        .map_err(|e| format!("serialise {url}: {e}"))?;
+    text.push('\n');
+    std::fs::write(dir.join(filename), text)
+        .map_err(|e| format!("write {}: {e}", filename))?;
+    Ok(())
 }
 
 fn parse_dataset(document: &Value) -> LdResult<Dataset> {
@@ -958,5 +1131,163 @@ mod tests {
         sign_doc(&mut doc, &key, &now_ld(), None);
         verify_signature(&mut doc, &public).expect("content padding preserved");
         assert_eq!(doc["object"]["content"], json!("  padded content  "));
+    }
+
+    #[test]
+    fn remote_context_loader_caches_and_never_follows_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 200 JSON-LD: one connection, then a cache hit must not open another
+        // (the listener is gone, so a cache miss would fail after retries).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            seen.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"@context": {"name": "http://xmlns.com/foaf/0.1/name"}}"#;
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/ld+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+        });
+        let url = format!("http://127.0.0.1:{port}/ctx.jsonld");
+        let first = load_remote_context(&url).expect("first fetch");
+        server.join().unwrap();
+        let second = load_remote_context(&url).expect("second fetch must be cached");
+        assert_eq!(first, second);
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "cache hit did not refetch");
+
+        // 302: three attempts, all to the redirecting URL; target never hit.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths = Arc::clone(&seen_paths);
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths.lock().unwrap().push(path);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let redirect_url = format!("http://127.0.0.1:{port}/redirect");
+        let err = load_remote_context(&redirect_url).expect_err("redirect status must fail");
+        server.join().unwrap();
+        assert!(err.to_string().contains("HTTP 302"), "{err}");
+        let seen_paths = seen_paths.lock().unwrap();
+        assert_eq!(seen_paths.len(), 3, "three attempts made: {seen_paths:?}");
+        assert!(seen_paths.iter().all(|p| p == "/redirect"), "{seen_paths:?}");
+    }
+
+    #[tokio::test]
+    async fn refresh_contexts_downloads_writes_pretty_and_skips_alias_filename() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&requests);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = if path == "/as" {
+                    r#"{"@context":{"name":"http://xmlns.com/foaf/0.1/name"},"x":1}"#
+                } else {
+                    r#"{"@context":{"key":"https://w3id.org/security#key"}}"#
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/ld+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("piefed-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let as_url = format!("http://127.0.0.1:{port}/as");
+        let sec_url = format!("http://127.0.0.1:{port}/sec");
+        let alias_url = format!("http://127.0.0.1:{port}/alias");
+        let entries = [
+            (as_url.as_str(), "activitystreams.jsonld"),
+            (sec_url.as_str(), "security-v1.jsonld"),
+            (alias_url.as_str(), "security-v1.jsonld"),
+        ];
+        let written = download_contexts_from(&entries, &dir)
+            .await
+            .expect("download succeeds");
+        server.join().unwrap();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2, "alias skipped");
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0].0, "activitystreams.jsonld");
+        assert_eq!(written[0].1, as_url);
+        assert_eq!(written[1].0, "security-v1.jsonld");
+        let text = std::fs::read_to_string(dir.join("activitystreams.jsonld")).unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(text.contains("\n  \"@context\": {"), "pretty printed: {text}");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed["@context"].is_object());
+        // Loader prefers the on-disk refreshed file over the compiled fallback.
+        let from_disk = read_bundled_or_embedded(&dir, "activitystreams.jsonld", "{}");
+        assert_eq!(from_disk, text.as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A JSON document without @context is rejected and writes nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let body = r#"{"notContext":true}"#;
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                )
+                .as_bytes(),
+            );
+        });
+        let bad_dir = std::env::temp_dir().join(format!("piefed-ctx-bad-{}", std::process::id()));
+        let bad_url = format!("http://127.0.0.1:{port}/bad");
+        let err = download_contexts_from(&[(bad_url.as_str(), "bad.jsonld")], &bad_dir)
+            .await
+            .expect_err("missing @context rejected");
+        server.join().unwrap();
+        assert!(err.contains("did not return a JSON-LD context"), "{err}");
+        assert!(!bad_dir.join("bad.jsonld").exists());
+        let _ = std::fs::remove_dir_all(&bad_dir);
     }
 }

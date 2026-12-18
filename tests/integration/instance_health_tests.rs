@@ -130,6 +130,8 @@ enum Mode {
     NoLink,
     /// Discovery answers, nodeinfo answers 200 but carries no `software`.
     NoSoftware,
+    /// Lemmy-family instance with usage counts, an admin actor and custom emoji.
+    Rich,
 }
 
 struct Fixture {
@@ -210,27 +212,98 @@ impl Fixture {
                                     200,
                                     json!({
                                         "version": "2.1",
-                                        "software": {"name": software, "version": version}
+                                        "software": {"name": software, "version": version},
+                                        "usage": {"users": {"activeMonth": 7, "activeHalfyear": 42}}
                                     })
                                     .to_string(),
                                 )
                             } else if path.starts_with("/api/v3/site") {
                                 (
                                     200,
-                                    json!({"site_view": {"local_site": {
-                                        "registration_mode": registration_mode,
-                                        "captcha_enabled": captcha,
-                                        "require_email_verification": email_verification
-                                    }}})
+                                    json!({
+                                        "site_view": {"local_site": {
+                                            "registration_mode": registration_mode,
+                                            "captcha_enabled": captcha,
+                                            "require_email_verification": email_verification
+                                        }},
+                                        "admins": [],
+                                        "custom_emojis": []
+                                    })
                                     .to_string(),
                                 )
                             } else {
                                 (404, "{}".to_string())
                             }
+                        },
+                        Mode::Rich => {
+                            if path.starts_with("/.well-known/nodeinfo") {
+                                (
+                                    200,
+                                    json!({"links": [{
+                                        "rel": "http://nodeinfo.diaspora.software/ns/schema/2.1",
+                                        "href": format!("http://127.0.0.1:{}{}", port, "/nodeinfo/2.1")
+                                    }]})
+                                    .to_string(),
+                                )
+                            } else if path.starts_with("/nodeinfo") {
+                                (
+                                    200,
+                                    json!({
+                                        "version": "2.1",
+                                        "software": {"name": "lemmy", "version": "0.19.5"},
+                                        "usage": {"users": {"activeMonth": 7, "activeHalfyear": 42}}
+                                    })
+                                    .to_string(),
+                                )
+                            } else if path.starts_with("/api/v3/site") {
+                                (
+                                    200,
+                                    json!({
+                                        "site_view": {"local_site": {
+                                            "registration_mode": "Open",
+                                            "captcha_enabled": false,
+                                            "require_email_verification": false
+                                        }},
+                                        "admins": [{"person": {
+                                            "actor_id": format!("http://127.0.0.1:{}/u/remote_admin", port)
+                                        }}],
+                                        "custom_emojis": [{
+                                            "custom_emoji": {
+                                                "shortcode": "party",
+                                                "image_url": "https://example.com/party.png",
+                                                "category": "Cats"
+                                            },
+                                            "keywords": [{"keyword": "par"}, {"keyword": "celebrate"}]
+                                        }]
+                                    })
+                                    .to_string(),
+                                )
+                            } else if path == "/u/remote_admin" {
+                                (
+                                    200,
+                                    json!({
+                                        "id": format!("http://127.0.0.1:{}/u/remote_admin", port),
+                                        "type": "Person",
+                                        "preferredUsername": "remote_admin",
+                                        "name": "Remote Admin",
+                                        "inbox": format!("http://127.0.0.1:{}/inbox", port)
+                                    })
+                                    .to_string(),
+                                )
+                            } else if path == "/redirect-actor" {
+                                (302, String::new())
+                            } else {
+                                (404, "{}".to_string())
+                            }
                         }
                     };
+                    let extra = if status == 302 {
+                        format!("Location: http://127.0.0.1:{port}/u/remote_admin\r\n")
+                    } else {
+                        String::new()
+                    };
                     let response = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(), body
                     );
                     let _ = sock.write_all(response.as_bytes()).await;
@@ -346,6 +419,16 @@ async fn clean_previous_rows(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("remove rows left by an earlier, interrupted run");
+    // Remote fixture users keep their `user_name` (`uremote_admin`) after their
+    // loopback instance row is deleted (instance_id is SET NULL); a later fixture
+    // on a new port would then collide on the unique user_name during upsert.
+    sqlx::query(
+        "DELETE FROM \"user\" WHERE ap_profile_id LIKE 'http://127.0.0.1:%' \
+         OR ap_profile_id LIKE 'http://localhost:%'",
+    )
+    .execute(pool)
+    .await
+    .expect("remove remote fixture actors left by an earlier run");
 }
 
 async fn admin_ctx() -> (reqwest::Client, PgPool, String) {
@@ -733,3 +816,173 @@ async fn four_failures_is_still_below_the_dormancy_line() {
 // there, and its *effect* was measured where it actually differs from upstream: on the
 // deployed instance, whose local row is not id 1 (see the round record). Deleting a test
 // that cannot fail as intended is the honest half of writing one that can.
+
+#[tokio::test]
+async fn active_counts_admin_roles_and_custom_emoji_are_synced_from_site() {
+    let _serial = suite_guard().await;
+    let fixture = Fixture::start().await;
+    fixture.set(Mode::Rich);
+    let (client, pool, token) = admin_ctx().await;
+    let seeded = seed_instance(&pool, &fixture.domain(), "lemmy", "", 0, false, false).await;
+    let actor_id = format!("http://{}/u/remote_admin", fixture.domain());
+
+    run_sweep(&client, &token).await;
+
+    let (active_1mo, active_6mo): (i32, i32) =
+        sqlx::query_as("SELECT active_1mo, active_6mo FROM instance WHERE id = $1")
+            .bind(seeded.id)
+            .fetch_one(&pool)
+            .await
+            .expect("usage counts stored");
+    assert_eq!((active_1mo, active_6mo), (7, 42));
+
+    let admin_user_id: i64 =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE LOWER(ap_profile_id) = LOWER($1)"#)
+            .bind(&actor_id)
+            .fetch_one(&pool)
+            .await
+            .expect("remote admin actor stored");
+    let role: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM instance_role WHERE instance_id = $1 AND user_id = $2 AND role = 'admin'",
+    )
+    .bind(seeded.id)
+    .bind(admin_user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("role read");
+    assert_eq!(role, 1, "the site's admin becomes an instance_role admin");
+
+    let (token_col, url, category, aliases, owner): (
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT token, url, category, aliases, instance_id FROM emoji WHERE token = ':party:'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("custom emoji stored");
+    assert_eq!(token_col, ":party:");
+    assert_eq!(url, "https://example.com/party.png");
+    assert_eq!(category, "Cats");
+    assert_eq!(aliases, "par celebrate");
+    assert_eq!(owner, Some(seeded.id));
+
+    // A later site response with an empty admin list removes the stale admin
+    // role; custom emoji rows are upserted and not deleted by an empty list.
+    fixture.set(Mode::Healthy {
+        software: "lemmy".into(),
+        version: "0.19.5".into(),
+        registration_mode: "Open",
+        captcha: false,
+        email_verification: false,
+    });
+    run_sweep(&client, &token).await;
+    let roles_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM instance_role WHERE instance_id = $1")
+            .bind(seeded.id)
+            .fetch_one(&pool)
+            .await
+            .expect("role count");
+    assert_eq!(roles_left, 0, "stale admin role is removed");
+    let emoji_left: i64 = sqlx::query_scalar("SELECT count(*) FROM emoji WHERE token = ':party:'")
+        .fetch_one(&pool)
+        .await
+        .expect("emoji count");
+    assert_eq!(emoji_left, 1);
+
+    sqlx::query("DELETE FROM instance WHERE id = $1")
+        .bind(seeded.id)
+        .execute(&pool)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn one_bad_instance_does_not_abort_the_sweep() {
+    let _serial = suite_guard().await;
+    let bad = Fixture::start().await;
+    bad.set(Mode::Status(500));
+    let good = Fixture::start().await;
+    good.set(Mode::Healthy {
+        software: "piefed".into(),
+        version: "1.9.8".into(),
+        registration_mode: "Closed",
+        captcha: true,
+        email_verification: true,
+    });
+    let (client, pool, token) = admin_ctx().await;
+    let bad_seed = seed_instance(&pool, &bad.domain(), "piefed", "", 0, false, false).await;
+    let good_seed = seed_instance(&pool, &good.domain(), "piefed", "", 0, false, false).await;
+
+    // Make every UPDATE of the first instance raise, the way a constraint or
+    // disk error during one instance's write used to abort the whole loop.
+    // A dedicated function captures the id; suite_guard serializes tests.
+    sqlx::query("DROP TRIGGER IF EXISTS test_isolate_instance_fail_trg ON instance")
+        .execute(&pool)
+        .await
+        .ok();
+    sqlx::query("DROP FUNCTION IF EXISTS test_isolate_instance_fail()")
+        .execute(&pool)
+        .await
+        .ok();
+    let trigger_fn = format!(
+        "CREATE OR REPLACE FUNCTION test_isolate_instance_fail() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ BEGIN \
+           IF NEW.id = {} THEN RAISE EXCEPTION 'isolated fixture failure'; END IF; \
+           RETURN NEW; \
+         END $$",
+        bad_seed.id
+    );
+    sqlx::query(&trigger_fn)
+        .execute(&pool)
+        .await
+        .expect("create per-id failure function");
+    sqlx::query(
+        "CREATE TRIGGER test_isolate_instance_fail_trg BEFORE UPDATE ON instance \
+         FOR EACH ROW EXECUTE FUNCTION test_isolate_instance_fail()",
+    )
+    .execute(&pool)
+    .await
+    .expect("create failure trigger");
+
+    let outcome = run_sweep(&client, &token).await;
+
+    sqlx::query("DROP TRIGGER IF EXISTS test_isolate_instance_fail_trg ON instance")
+        .execute(&pool)
+        .await
+        .ok();
+    sqlx::query("DROP FUNCTION IF EXISTS test_isolate_instance_fail()")
+        .execute(&pool)
+        .await
+        .ok();
+
+    let good_row = row(&pool, good_seed.id).await;
+    assert_eq!(good_row.0, "piefed", "the second instance was still refreshed");
+    assert_eq!(good_row.1, "1.9.8");
+    assert!(outcome.get("considered").is_some(), "sweep returned its summary: {outcome}");
+
+    sqlx::query("DELETE FROM instance WHERE id = ANY($1)")
+        .bind(vec![bad_seed.id, good_seed.id])
+        .execute(&pool)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn actor_fetch_refuses_to_follow_redirects() {
+    let fixture = Fixture::start().await;
+    fixture.set(Mode::Rich);
+    let base = format!("http://{}", fixture.domain());
+    let err = piefed_backend::activitypub::fetch_actor_json(&format!("{base}/redirect-actor"))
+        .await
+        .expect_err("302 is not a success and must not be followed");
+    assert!(err.to_string().contains("not found"), "unexpected error: {err}");
+    assert_eq!(fixture.count("/u/remote_admin"), 0, "the redirect target was fetched");
+    let ok = piefed_backend::activitypub::fetch_actor_json(&format!("{base}/u/remote_admin"))
+        .await
+        .expect("direct actor GET works");
+    assert_eq!(ok["preferredUsername"], "remote_admin");
+}

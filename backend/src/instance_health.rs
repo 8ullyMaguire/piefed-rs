@@ -98,8 +98,9 @@ const NODEINFO_RELS: [&str; 4] = [
     "https://nodeinfo.diaspora.software/ns/schema/2.1",
 ];
 
-/// The software families whose `/api/v3/site` upstream reads (`maintenance.py:636`).
-const SITE_VIEW_SOFTWARE: [&str; 3] = ["lemmy", "piefed", "pylova"];
+/// The software families whose `/api/v3/site` upstream reads
+/// (`maintenance.py:647`, including catodon).
+const SITE_VIEW_SOFTWARE: [&str; 4] = ["lemmy", "piefed", "pylova", "catodon"];
 
 /// Is this row *this* server?
 ///
@@ -152,6 +153,8 @@ struct Candidate {
     id: i64,
     domain: String,
     nodeinfo_href: String,
+    software: String,
+    version: String,
 }
 
 /// The first accepted nodeinfo link in a `/.well-known/nodeinfo` body
@@ -278,7 +281,9 @@ pub async fn monitor_healthy_instances(pool: &PgPool, scheme: &str) -> AppResult
     let candidates = sqlx::query_as::<_, Candidate>(
         r#"
         SELECT i.id, i.domain,
-               COALESCE(i.nodeinfo_href, '') AS nodeinfo_href
+               COALESCE(i.nodeinfo_href, '') AS nodeinfo_href,
+               COALESCE(i.software, '') AS software,
+               COALESCE(i.version, '') AS version
         FROM instance i
         WHERE COALESCE(i.gone_forever, FALSE) = FALSE
           AND COALESCE(i.dormant, FALSE) = FALSE
@@ -305,84 +310,359 @@ pub async fn monitor_healthy_instances(pool: &PgPool, scheme: &str) -> AppResult
         }
         outcome.considered += 1;
 
-        // 1. discovery, when the row has no href yet
-        let mut href = candidate.nodeinfo_href.clone();
-        if href.is_empty() {
-            let url = format!("{scheme}://{}/.well-known/nodeinfo", candidate.domain);
-            match get_json(&client, &url).await {
-                Some(body) => match nodeinfo_link(&body) {
-                    Some(found) => {
-                        sqlx::query(
-                            "UPDATE instance SET nodeinfo_href = $2, updated_at = NOW() WHERE id = $1",
-                        )
-                        .bind(candidate.id)
-                        .bind(&found)
-                        .execute(pool)
-                        .await?;
-                        record_success(pool, candidate.id).await?;
-                        href = found;
-                        outcome.discovered += 1;
-                    }
-                    None => {
-                        record_failure(pool, candidate.id).await?;
-                        outcome.failed += 1;
-                        continue;
-                    }
-                },
-                None => {
-                    record_failure(pool, candidate.id).await?;
-                    outcome.failed += 1;
-                    continue;
-                }
+        // Upstream's per-instance isolation (`maintenance.py:766-775`): an error
+        // from one misbehaving instance is rolled back and logged, and the rest
+        // of the sweep continues. Without this a single bad row aborted every
+        // instance after it in id order.
+        match monitor_instance(pool, &client, scheme, &candidate).await {
+            Ok(one) => {
+                outcome.discovered += one.discovered;
+                outcome.refreshed += one.refreshed;
+                outcome.failed += one.failed;
+                outcome.liability += one.liability;
             }
-        }
-
-        // 2. nodeinfo itself
-        let nodeinfo = get_json(&client, &href).await;
-        let software = nodeinfo.as_ref().and_then(nodeinfo_software);
-        match software {
-            Some((name, version)) => {
-                sqlx::query(
-                    "UPDATE instance SET software = $2, version = $3, updated_at = NOW() WHERE id = $1",
-                )
-                .bind(candidate.id)
-                .bind(&name)
-                .bind(&version)
-                .execute(pool)
-                .await?;
-                record_success(pool, candidate.id).await?;
-                outcome.refreshed += 1;
-                // 4. liability, for the three families that answer /api/v3/site
-                if SITE_VIEW_SOFTWARE.contains(&name.as_str()) {
-                    let site_url = format!("{scheme}://{}/api/v3/site", candidate.domain);
-                    if let Some(site) = get_json(&client, &site_url).await {
-                        if let Some(local_site) = site.get("site_view").and_then(|v| v.get("local_site"))
-                        {
-                            let liability = is_liability(local_site);
-                            sqlx::query("UPDATE instance SET liability = $2, updated_at = NOW() WHERE id = $1")
-                                .bind(candidate.id)
-                                .bind(liability)
-                                .execute(pool)
-                                .await?;
-                            outcome.liability += 1;
-                        }
-                    }
-                }
-            }
-            None => {
-                // upstream clears the href as well, so the next pass rediscovers it
-                // (`maintenance.py:596-598`)
-                sqlx::query("UPDATE instance SET nodeinfo_href = '', updated_at = NOW() WHERE id = $1")
-                    .bind(candidate.id)
-                    .execute(pool)
-                    .await?;
-                record_failure(pool, candidate.id).await?;
-                outcome.failed += 1;
+            Err(e) => {
+                tracing::warn!(
+                    "monitor_healthy_instances: error checking {}: {e}",
+                    candidate.domain
+                );
             }
         }
     }
 
     Ok(outcome)
+}
+
+#[derive(Debug, Default)]
+struct OneInstance {
+    discovered: i64,
+    refreshed: i64,
+    failed: i64,
+    liability: i64,
+}
+
+/// Refresh one remote instance: discovery, nodeinfo, site policy/admin roles/emoji.
+async fn monitor_instance(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    scheme: &str,
+    candidate: &Candidate,
+) -> AppResult<OneInstance> {
+    let mut out = OneInstance::default();
+    let mut href = candidate.nodeinfo_href.clone();
+    // Upstream's Lemmy workaround (`maintenance.py:548-552`): a Lemmy below
+    // 0.19.4 whose stored href ends in nodeinfo/2.0.json is treated as having
+    // none, so the next run rediscovers the schema path.
+    if candidate.software.eq_ignore_ascii_case("lemmy")
+        && !href.is_empty()
+        && candidate.version.as_str() >= "0.19.4"
+        && href.ends_with("nodeinfo/2.0.json")
+    {
+        href.clear();
+    }
+
+    if href.is_empty() {
+        let url = format!("{scheme}://{}/.well-known/nodeinfo", candidate.domain);
+        match get_json(client, &url).await {
+            Some(body) => match nodeinfo_link(&body) {
+                Some(found) => {
+                    sqlx::query(
+                        "UPDATE instance SET nodeinfo_href = $2, updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(candidate.id)
+                    .bind(&found)
+                    .execute(pool)
+                    .await?;
+                    record_success(pool, candidate.id).await?;
+                    href = found;
+                    out.discovered += 1;
+                }
+                None => {
+                    record_failure(pool, candidate.id).await?;
+                    out.failed += 1;
+                    return Ok(out);
+                }
+            },
+            None => {
+                record_failure(pool, candidate.id).await?;
+                out.failed += 1;
+                return Ok(out);
+            }
+        }
+    }
+
+    // 2. nodeinfo itself
+    let nodeinfo = get_json(client, &href).await;
+    let software = nodeinfo.as_ref().and_then(nodeinfo_software);
+    match software {
+        Some((name, version)) => {
+            let (active_1mo, active_6mo) = nodeinfo
+                .as_ref()
+                .map(|n| {
+                    let users = n.get("usage").and_then(|u| u.get("users"));
+                    (
+                        users
+                            .and_then(|u| u.get("activeMonth"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0) as i32,
+                        users
+                            .and_then(|u| u.get("activeHalfyear"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0) as i32,
+                    )
+                })
+                .unwrap_or((0, 0));
+            sqlx::query(
+                "UPDATE instance SET software = $2, version = $3, active_1mo = $4, \
+                 active_6mo = $5, updated_at = NOW() WHERE id = $1",
+            )
+            .bind(candidate.id)
+            .bind(&name)
+            .bind(&version)
+            .bind(active_1mo)
+            .bind(active_6mo)
+            .execute(pool)
+            .await?;
+            record_success(pool, candidate.id).await?;
+            out.refreshed += 1;
+
+            // 3. /api/v3/site for Lemmy-family instances (upstream includes
+            // catodon in this condition, maintenance.py:647).
+            if SITE_VIEW_SOFTWARE.contains(&name.as_str()) {
+                let site_url = format!("{scheme}://{}/api/v3/site", candidate.domain);
+                if let Some(site) = get_json(client, &site_url).await {
+                    if let Some(local_site) =
+                        site.get("site_view").and_then(|v| v.get("local_site"))
+                    {
+                        let liability = is_liability(local_site);
+                        sqlx::query(
+                            "UPDATE instance SET liability = $2, updated_at = NOW() WHERE id = $1",
+                        )
+                        .bind(candidate.id)
+                        .bind(liability)
+                        .execute(pool)
+                        .await?;
+                        out.liability += 1;
+                    }
+                    sync_site_admins_and_emoji(pool, candidate.id, &site).await?;
+                }
+            }
+
+            // 4. MBIN admin list (`maintenance.py:709-751`): only roles for
+            // users already known here; the endpoint carries no actor document.
+            if name == "mbin" {
+                let admins_url = format!("{scheme}://{}/api/users/admins", candidate.domain);
+                if let Some(body) = get_json(client, &admins_url).await {
+                    sync_mbin_admins(pool, candidate.id, &body).await?;
+                }
+            }
+        }
+        None => {
+            // upstream clears the href as well, so the next pass rediscovers it
+            // (`maintenance.py:596-598`)
+            sqlx::query("UPDATE instance SET nodeinfo_href = '', updated_at = NOW() WHERE id = $1")
+                .bind(candidate.id)
+                .execute(pool)
+                .await?;
+            record_failure(pool, candidate.id).await?;
+            out.failed += 1;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Sync remote instance admin roles and custom emoji from a Lemmy-family
+/// `/api/v3/site` response (`maintenance.py:647-706`).
+async fn sync_site_admins_and_emoji(
+    pool: &PgPool,
+    instance_id: i64,
+    site: &Value,
+) -> AppResult<()> {
+    let mut admin_user_ids: Vec<i64> = Vec::new();
+    if let Some(admins) = site.get("admins").and_then(|v| v.as_array()) {
+        for admin in admins {
+            let Some(actor_id) = admin
+                .get("person")
+                .and_then(|p| p.get("actor_id"))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if !(actor_id.starts_with("https://") || actor_id.starts_with("http://")) {
+                continue;
+            }
+            let actor_lower = actor_id.to_lowercase();
+            // Upstream `find_actor_or_create(profile_id)`: use an existing row
+            // first; fetch and store the actor document when unknown.
+            let user_id: Option<i64> = sqlx::query_scalar(
+                r#"SELECT id FROM "user" WHERE LOWER(ap_profile_id) = $1 AND deleted = FALSE"#,
+            )
+            .bind(&actor_lower)
+            .fetch_optional(pool)
+            .await?;
+            let user_id = match user_id {
+                Some(id) => Some(id),
+                None => {
+                    match crate::activitypub::fetch_actor_json(actor_id).await {
+                        Ok(actor_json) => {
+                            match crate::activitypub::upsert_remote_actor(pool, &actor_json).await {
+                                Ok((kind, id, _)) if kind == "user" => Some(id),
+                                Ok((kind, _, _)) => {
+                                    tracing::warn!(%actor_id, kind, "instance admin actor is not a user");
+                                    None
+                                }
+                                Err(e) => {
+                                    tracing::warn!(%actor_id, error = %e, "storing instance admin actor failed");
+                                    None
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(%actor_id, error = %e, "fetching instance admin actor failed");
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(id) = user_id {
+                admin_user_ids.push(id);
+                sqlx::query(
+                    "INSERT INTO instance_role (instance_id, user_id, role) \
+                     SELECT $1, $2, 'admin' \
+                     WHERE NOT EXISTS (SELECT 1 FROM instance_role \
+                                       WHERE instance_id = $1 AND user_id = $2)",
+                )
+                .bind(instance_id)
+                .bind(id)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+    // Remove stale admin roles (only the role='admin' rows, like upstream).
+    sqlx::query(
+        "DELETE FROM instance_role WHERE instance_id = $1 AND role = 'admin' \
+         AND NOT (user_id = ANY($2))",
+    )
+    .bind(instance_id)
+    .bind(&admin_user_ids)
+    .execute(pool)
+    .await?;
+
+    // Custom emoji, refreshed only when the instance itself is not banned (the
+    // outer sweep skips banned domains already). Existing rows are matched by
+    // upstream's colon-delimited token globally.
+    if let Some(emojis) = site.get("custom_emojis").and_then(|v| v.as_array()) {
+        for item in emojis {
+            let Some(ce) = item.get("custom_emoji") else {
+                continue;
+            };
+            let Some(shortcode) = ce.get("shortcode").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let token = format!(":{shortcode}:");
+            let url = ce.get("image_url").and_then(|v| v.as_str()).unwrap_or("");
+            let category = ce
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let aliases: Vec<&str> = item
+                .get("keywords")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|k| k.get("keyword").and_then(|v| v.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let aliases = aliases.join(" ");
+            let updated = sqlx::query(
+                "UPDATE emoji SET url = $2, image_url = $2, category = $3, aliases = $4 \
+                 WHERE token = $1",
+            )
+            .bind(&token)
+            .bind(url)
+            .bind(category)
+            .bind(&aliases)
+            .execute(pool)
+            .await?;
+            if updated.rows_affected() == 0 {
+                sqlx::query(
+                    "INSERT INTO emoji \
+                     (name, token, url, image_url, category, shortcut, aliases, instance_id) \
+                     VALUES ($1, $1, $2, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (name) DO UPDATE SET \
+                       token = EXCLUDED.token, url = EXCLUDED.url, \
+                       image_url = EXCLUDED.image_url, category = EXCLUDED.category, \
+                       aliases = EXCLUDED.aliases, instance_id = EXCLUDED.instance_id",
+                )
+                .bind(&token)
+                .bind(url)
+                .bind(category)
+                .bind(shortcode)
+                .bind(&aliases)
+                .bind(instance_id)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sync MBIN admin roles (`maintenance.py:709-751`): only known users matching
+/// `user_name` on the instance; items flagged `isAdmin` or `isGlobalModerator`.
+async fn sync_mbin_admins(pool: &PgPool, instance_id: i64, body: &Value) -> AppResult<()> {
+    let mut admin_user_ids: Vec<i64> = Vec::new();
+    if let Some(items) = body.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            let admin_flag = item.get("isAdmin").and_then(|v| v.as_bool()).unwrap_or(false)
+                || item
+                    .get("isGlobalModerator")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            if !admin_flag {
+                continue;
+            }
+            let Some(username) = item
+                .get("username")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let user_id: Option<i64> = sqlx::query_scalar(
+                r#"SELECT id FROM "user" WHERE user_name = $1 AND instance_id = $2 AND deleted = FALSE"#,
+            )
+            .bind(username)
+            .bind(instance_id)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(id) = user_id {
+                admin_user_ids.push(id);
+                sqlx::query(
+                    "INSERT INTO instance_role (instance_id, user_id, role) \
+                     SELECT $1, $2, 'admin' \
+                     WHERE NOT EXISTS (SELECT 1 FROM instance_role \
+                                       WHERE instance_id = $1 AND user_id = $2)",
+                )
+                .bind(instance_id)
+                .bind(id)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+    sqlx::query(
+        "DELETE FROM instance_role WHERE instance_id = $1 AND role = 'admin' \
+         AND NOT (user_id = ANY($2))",
+    )
+    .bind(instance_id)
+    .bind(&admin_user_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
