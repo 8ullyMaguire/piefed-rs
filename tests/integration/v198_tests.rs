@@ -2328,3 +2328,125 @@ async fn v198_tag_cloud_limits_window_ordering_and_relationships() {
         .await
         .unwrap();
 }
+
+fn add_ld_proof(activity: &mut Value, private_pem: &str, key_id: &str, created: &str) {
+    use openssl::hash::MessageDigest;
+    use openssl::sign::Signer;
+    use piefed_backend::ld_signature::{
+        normalized_hash, strip_id_whitespace, SECURITY_V1_URL,
+    };
+    let options = json!({
+        "@context": SECURITY_V1_URL,
+        "creator": key_id,
+        "created": created,
+    });
+    strip_id_whitespace(activity);
+    let final_hash = format!(
+        "{}{}",
+        normalized_hash(&options).expect("options hash"),
+        normalized_hash(activity).expect("document hash")
+    );
+    let key = openssl::pkey::PKey::private_key_from_pem(private_pem.as_bytes()).unwrap();
+    let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+    signer
+        .set_rsa_padding(openssl::rsa::Padding::PKCS1)
+        .unwrap();
+    signer.update(final_hash.as_bytes()).unwrap();
+    let signature_value = base64::encode(signer.sign_to_vec().unwrap());
+    activity.as_object_mut().unwrap().insert(
+        "signature".into(),
+        json!({
+            "type": "RsaSignature2017",
+            "creator": key_id,
+            "created": created,
+            "signatureValue": signature_value,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn v198_ld_signature_fallback_accepts_only_verified_graph() {
+    let db = pool().await;
+    let client = client();
+    let (_news_id, news) = remote_signer_community(&db, "ldnews").await;
+    let alice = remote_signer_user(&db, "ldalice").await;
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    // Valid LD-only delivery (no HTTP Signature header) must dispatch the
+    // rebuilt document: community announces a Create in its own community.
+    let object_id = format!("https://lemmy.world/post/{}", unique("ldpost"));
+    let inner = announced_create(
+        &alice.url,
+        &object_id,
+        &format!("https://lemmy.world/a/{}", unique("ldcreate")),
+        &news.url,
+    );
+    let mut activity = announce(
+        &news.url,
+        &format!("https://lemmy.world/announce/{}", unique("ldann")),
+        inner,
+    );
+    add_ld_proof(&mut activity, &news.private_pem, &news.key_id, &now);
+    let resp = client
+        .post(format!("{}/inbox", base_url()))
+        .header("content-type", "application/activity+json")
+        .header("host", host_header())
+        .body(serde_json::to_vec(&activity).unwrap())
+        .send()
+        .await
+        .expect("LD-only inbox delivery");
+    assert!(
+        resp.status().is_success(),
+        "LD fallback should accept a genuine signature (got {}): {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+    let created: i64 = sqlx::query_scalar("SELECT count(*) FROM post WHERE ap_id = $1")
+        .bind(&object_id)
+        .fetch_one(&db)
+        .await
+        .expect("count LD post");
+    assert_eq!(created, 1, "LD-verified Create must dispatch");
+
+    // Tampering after signing breaks the proof; the forged content is never
+    // dispatched (and the failure is logged like upstream routes.py).
+    let forged_object_id = format!("https://lemmy.world/post/{}", unique("ldforged"));
+    let inner_forged = announced_create(
+        &alice.url,
+        &forged_object_id,
+        &format!("https://lemmy.world/a/{}", unique("ldfcreate")),
+        &news.url,
+    );
+    let mut forged = announce(
+        &news.url,
+        &format!("https://lemmy.world/announce/{}", unique("ldfann")),
+        inner_forged,
+    );
+    add_ld_proof(&mut forged, &news.private_pem, &news.key_id, &now);
+    forged["object"]["object"]["content"] = json!("tampered after signing");
+    let forged_id = forged["id"].as_str().unwrap().to_string();
+    let resp = client
+        .post(format!("{}/inbox", base_url()))
+        .header("content-type", "application/activity+json")
+        .header("host", host_header())
+        .body(serde_json::to_vec(&forged).unwrap())
+        .send()
+        .await
+        .expect("forged LD delivery");
+    assert_eq!(resp.status().as_u16(), 400, "tampered LD must be rejected");
+    let forged_created: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM post WHERE ap_id = $1")
+            .bind(&forged_object_id)
+            .fetch_one(&db)
+            .await
+            .expect("count forged LD post");
+    assert_eq!(forged_created, 0);
+    let failures: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM activity_pub_log WHERE ap_id = $1 AND status = 'sig_failed'",
+    )
+    .bind(&forged_id)
+    .fetch_one(&db)
+    .await
+    .expect("LD rejection log");
+    assert!(failures > 0, "LD rejection must be logged");
+}

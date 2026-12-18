@@ -36,6 +36,13 @@ lettre = { version = "0.11", features = ["tokio1-native-tls"] }
 pulldown-cmark = "0.13.4"
 ammonia = "4.2.3"
 feed-rs = "2.4"
+json-ld = { version = "0.23", default-features = false, features = ["algorithms"] }
+rdf-canon = "0.15.3"
+oxrdf = "0.3.6"
+oxrdfio = "0.2.8"
+oxjsonld = "0.2.8"
+oxrdf02 = { version = "0.2.4", package = "oxrdf" }
+oxttl02 = { version = "0.1.7", package = "oxttl" }
 
 [dev-dependencies]
 reqwest = { version = "0.12", features = ["json"] }

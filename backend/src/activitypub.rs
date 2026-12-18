@@ -6427,7 +6427,7 @@ pub async fn inbox(
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
     // Parse JSON body
-    let payload: Value = serde_json::from_slice(&body)
+    let mut payload: Value = serde_json::from_slice(&body)
         .map_err(|_| AppError::BadRequest("Unable to parse JSON body".into()))?;
 
     let activity_type = payload
@@ -6493,7 +6493,7 @@ pub async fn inbox(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    if signature_header.is_empty() {
+    if signature_header.is_empty() && payload.get("signature").is_none() {
         log_activity(
             &pool,
             &ap_id,
@@ -6511,10 +6511,15 @@ pub async fn inbox(
     // public key. If we don't know the actor yet we can't verify, so
     // attempt to fetch and store it (matching pyfedi's find_actor_or_create).
     let key_id = http_signature::signature_key_id(&signature_header).unwrap_or_default();
-    let key_actor_url = key_id
+    let mut key_actor_url = key_id
         .split_once('#')
         .map(|(u, _)| u.to_string())
         .unwrap_or_else(|| key_id.clone());
+    if key_actor_url.is_empty() {
+        // LD-only delivery (a.gup.pe/PeerTube bounce the HTTP signature):
+        // resolve the actor named by the activity itself, like upstream.
+        key_actor_url = actor_url.clone();
+    }
 
     // A shared blocklist signs its own activities from `{base}/b/{name}`
     // (pyfedi v1.9.0). Dispatch before the actor lookup: a blocklist is not a `user`
@@ -6626,25 +6631,58 @@ pub async fn inbox(
     let path = parts.uri.path().to_string();
     let method = "post"; // the three inbox routes are POST-only
 
-    if let Err(e) = http_signature::verify_request(
-        method,
-        &path,
-        &header_map,
-        &signature_header,
-        &public_key,
-        &body,
-    ) {
-        log_activity(
-            &pool,
-            &ap_id,
-            &activity_type,
-            source_instance_id,
-            false,
-            Some(&payload),
-            "sig_failed",
+    let http_result = if signature_header.is_empty() {
+        Err(AppError::BadRequest("No signature header present".into()))
+    } else {
+        http_signature::verify_request(
+            method,
+            &path,
+            &header_map,
+            &signature_header,
+            &public_key,
+            &body,
         )
-        .await?;
-        return Err(e);
+    };
+    if let Err(e) = http_result {
+        // HTTP signature failed (or was absent): fall back to the embedded
+        // RsaSignature2017 proof when present, and process only the document
+        // rebuilt from the verified graph. This mirrors routes.py's
+        // `except VerificationError: if 'signature' in request_json` branch.
+        if payload.get("signature").is_some() {
+            let mut verified = payload.clone();
+            match crate::ld_signature::verify_and_rebuild(&mut verified, &public_key) {
+                Ok(()) => {
+                    payload = verified;
+                }
+                Err(ld_err) => {
+                    log_activity(
+                        &pool,
+                        &ap_id,
+                        &activity_type,
+                        source_instance_id,
+                        false,
+                        Some(&payload),
+                        "sig_failed",
+                    )
+                    .await?;
+                    return Err(AppError::BadRequest(format!(
+                        "Could not verify LD signature: {ld_err}"
+                    )));
+                }
+            }
+        } else {
+            log_activity(
+                &pool,
+                &ap_id,
+                &activity_type,
+                source_instance_id,
+                false,
+                Some(&payload),
+                "sig_failed",
+            )
+            .await?;
+            return Err(e);
+        }
     }
 
     // Update instance last_seen

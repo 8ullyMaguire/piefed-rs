@@ -48,6 +48,7 @@ pub mod http_signature;
 pub mod instance_health;
 pub mod instance;
 pub mod lemmy_compat;
+pub mod ld_signature;
 pub mod markdown;
 pub mod media;
 pub mod mentions;
