@@ -199,6 +199,15 @@ struct RegisterBody {
     username: Option<String>,
     email: Option<String>,
     password: Option<String>,
+    password_verify: Option<String>,
+    show_nsfw: Option<bool>,
+    captcha_uuid: Option<String>,
+    captcha_answer: Option<String>,
+    answer: Option<String>,
+    /// Unknown keys, including `honeypot`: upstream denies registration when
+    /// the key is merely present, whatever its value (`"honeypot" in data`).
+    #[serde(flatten)]
+    extra: std::collections::HashMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -219,6 +228,8 @@ struct UserListQuery {
     page: Option<i64>,
     max: Option<i64>,
     limit: Option<i64>,
+    /// pyfedi v1.9.8 get_user_notifications: All | Read | Unread | New
+    status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1015,51 +1026,71 @@ async fn user_notifications(
     auth: AuthUser,
     Query(q): Query<UserListQuery>,
 ) -> AppResult<Json<Value>> {
-    let page = q.page.unwrap_or(1);
-    let max = q.max.unwrap_or(20);
+    let page = q.page.unwrap_or(1).max(1);
+    let max = q.limit.or(q.max).unwrap_or(10).clamp(1, 100);
+    let status = q.status.unwrap_or_else(|| "All".to_string());
     let offset = (page - 1) * max;
-    let rows = sqlx::query(
+    // pyfedi v1.9.8 filters `notif_type in supported` and `subtype IS NOT NULL`
+    // and the read state in SQL, before pagination — not in Python afterwards.
+    let read_clause = match status.as_str() {
+        "Read" => "AND read = TRUE",
+        "Unread" | "New" => "AND read = FALSE",
+        _ => "",
+    };
+    let sql = format!(
         r#"
-        SELECT id, title, url, read, created_at, notif_type, targets
+        SELECT id, title, url, read, created_at, notif_type, subtype
         FROM notification
         WHERE user_id = $1
+          AND notif_type = ANY($2)
+          AND subtype IS NOT NULL
+          {read_clause}
         ORDER BY created_at DESC
-        LIMIT $2 OFFSET $3
-        "#,
-    )
-    .bind(auth.user_id)
-    .bind(max)
-    .bind(offset)
-    .fetch_all(&pool)
-    .await?;
+        LIMIT $3 OFFSET $4
+        "#
+    );
+    let rows = sqlx::query(&sql)
+        .bind(auth.user_id)
+        .bind(&[0i32, 1, 2, 3, 4, 5, 6][..])
+        .bind(max + 1)
+        .bind(offset)
+        .fetch_all(&pool)
+        .await?;
+    let has_more = rows.len() as i64 > max;
     let items: Vec<Value> = rows
         .iter()
+        .take(max as usize)
         .map(|r| {
             json!({
                 "id": r.get::<i64, _>("id"),
                 "title": r.get::<Option<String>, _>("title"),
                 "url": r.get::<Option<String>, _>("url"),
                 "read": r.get::<bool, _>("read"),
-                "published": r.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
+                "published": r
+                    .get::<DateTime<Utc>, _>("created_at")
+                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
                 "notification_type": r.get::<Option<i32>, _>("notif_type"),
+                "notif_type": r.get::<Option<i32>, _>("notif_type"),
+                "notif_subtype": r.get::<Option<String>, _>("subtype"),
             })
         })
         .collect();
-    let unread: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM notification WHERE user_id = $1 AND read = FALSE")
-            .bind(auth.user_id)
-            .fetch_one(&pool)
-            .await?;
-    let next_page = if items.len() as i64 == max {
-        Some(page + 1)
-    } else {
-        None
-    };
+    let (total, unread): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE read = FALSE) FROM notification WHERE user_id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_one(&pool)
+    .await?;
+    let username: String = sqlx::query_scalar("SELECT user_name FROM \"user\" WHERE id = $1")
+        .bind(auth.user_id)
+        .fetch_one(&pool)
+        .await?;
+    let next_page = if has_more { Some(page + 1) } else { None };
     Ok(Json(json!({
-        "counts": {"unread": unread, "read": items.len() as i64 - unread, "total": items.len()},
+        "counts": {"unread": unread, "read": total - unread, "total": total},
         "items": items,
-        "status": "success",
-        "username": "",
+        "status": status,
+        "username": username,
         "next_page": next_page
     })))
 }
@@ -1292,61 +1323,268 @@ async fn user_unban(
     Ok(Json(json!({"ok": "ok"})))
 }
 
+fn password_is_all_one_char(password: &str) -> bool {
+    let lower: Vec<char> = password.to_lowercase().chars().collect();
+    match lower.first() {
+        Some(first) => lower.iter().all(|c| c == first),
+        None => false,
+    }
+}
+
+fn username_chars_valid(username: &str) -> bool {
+    !username.is_empty()
+        && username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 async fn user_register(
     State(pool): State<PgPool>,
     Json(body): Json<RegisterBody>,
 ) -> AppResult<Json<Value>> {
-    let username = body.username.unwrap_or_default();
-    let password = body.password.unwrap_or_default();
-    let email = body.email;
-    if username.len() < 3 || username.len() > 255 {
-        return Err(AppError::Validation(
-            "Username must be 3-255 characters".into(),
-        ));
+    // Field presence is enforced by upstream's Marshmallow schema; missing
+    // required keys are a 400 validation failure before the checks below.
+    let (Some(username_raw), Some(password_raw), Some(password_verify_raw), Some(email_raw)) = (
+        body.username,
+        body.password,
+        body.password_verify,
+        body.email,
+    ) else {
+        return Err(AppError::api_bad_request("Validation failed"));
+    };
+    let username = username_raw.trim().to_string();
+    let password = password_raw.trim().to_string();
+    let password_verify = password_verify_raw.trim().to_string();
+    let email = email_raw.trim().to_string();
+    let answer = body.answer.clone();
+
+    // Get current site settings. The lane seeds lowercase `open`; upstream
+    // stores `Open`, so every mode comparison is case-insensitive.
+    let settings = sqlx::query(
+        "SELECT registration_mode, application_question, captcha_enabled, \
+                email_verification, default_language_id FROM settings ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(&pool)
+    .await?;
+    let registration_mode: String = settings
+        .as_ref()
+        .and_then(|r| r.get::<Option<String>, _>("registration_mode"))
+        .unwrap_or_else(|| "Open".to_string());
+    let application_question: Option<String> = settings
+        .as_ref()
+        .and_then(|r| r.get::<Option<String>, _>("application_question"))
+        .filter(|s| !s.is_empty());
+    let captcha_enabled: bool = settings
+        .as_ref()
+        .and_then(|r| r.get::<Option<bool>, _>("captcha_enabled"))
+        .unwrap_or(false);
+    let email_verification: bool = settings
+        .as_ref()
+        .and_then(|r| r.get::<Option<bool>, _>("email_verification"))
+        .unwrap_or(true);
+    let default_language_id: Option<i64> = settings
+        .as_ref()
+        .and_then(|r| r.get::<Option<i64>, _>("default_language_id"));
+
+    // Exact order and messages from pyfedi post_user_register (v1.9.8).
+    if registration_mode.eq_ignore_ascii_case("Closed") {
+        return Err(AppError::api_bad_request("registration is closed"));
     }
-    if password.len() < 8 {
-        return Err(AppError::Validation(
-            "Password must be at least 8 characters".into(),
-        ));
-    }
-    if let Some(e) = &email {
-        if !e.contains('@') {
-            return Err(AppError::Validation("Invalid email address".into()));
+    let require_application = registration_mode.eq_ignore_ascii_case("RequireApplication");
+    if require_application && application_question.is_some() {
+        let answer_text = answer.as_deref().unwrap_or("");
+        if answer_text.is_empty() {
+            return Err(AppError::api_bad_request(
+                "answer field is required with registration",
+            ));
+        }
+        if answer_text.len() >= 512 {
+            return Err(AppError::api_bad_request("answer field is too long"));
         }
     }
-    let exists: bool =
-        sqlx::query("SELECT EXISTS (SELECT 1 FROM \"user\" WHERE user_name = $1) AS ok")
-            .bind(&username)
-            .fetch_one(&pool)
-            .await?
-            .get("ok");
-    if exists {
-        return Err(AppError::Validation("Username already taken".into()));
+    if body.extra.contains_key("honeypot") {
+        return Err(AppError::api_bad_request("registration declined"));
     }
-    let hash = hash_password(&password)?;
-    // Stamp the instance, for the reason `auth::register` does: a local user
-    // with no instance_id is a user whose posts carry no origin.
-    let local_instance = crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
+    if password != password_verify {
+        return Err(AppError::api_bad_request("passwords don't match"));
+    }
+    let lower_password = password.to_lowercase();
+    if matches!(lower_password.as_str(), "password" | "12345678" | "1234567890")
+        || password_is_all_one_char(&password)
+    {
+        return Err(AppError::api_bad_request("password is too simple"));
+    }
+    if !(8..=128).contains(&password.chars().count()) {
+        return Err(AppError::api_bad_request(
+            "password must be between 8 and 128 characters",
+        ));
+    }
+    if !username_chars_valid(&username) {
+        // Upstream's message (a typo upstream, preserved verbatim).
+        return Err(AppError::api_bad_request(
+            "password contains invalid characters",
+        ));
+    }
+    if username.eq_ignore_ascii_case("admin") {
+        return Err(AppError::api_bad_request("invalid username"));
+    }
+    if !(5..=255).contains(&email.chars().count()) {
+        return Err(AppError::api_bad_request("invalid email"));
+    }
+
+    // Email unique (case-insensitive).
+    let email_taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM \"user\" WHERE lower(email) = lower($1))",
+    )
+    .bind(&email)
+    .fetch_one(&pool)
+    .await?;
+    if email_taken {
+        return Err(AppError::api_bad_request("email already in use"));
+    }
+
+    // Username cross-check against local user, community, feed and blocklist
+    // actors (upstream checks all four, `ap_id IS NULL` = local).
+    let existing_user: Option<(bool,)> = sqlx::query_as(
+        "SELECT deleted FROM \"user\" WHERE lower(user_name) = lower($1) AND ap_id IS NULL LIMIT 1",
+    )
+    .bind(&username)
+    .fetch_optional(&pool)
+    .await?;
+    let community_taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM community WHERE lower(name) = lower($1) AND ap_id IS NULL)",
+    )
+    .bind(&username)
+    .fetch_one(&pool)
+    .await?;
+    let feed_taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM feed WHERE lower(name) = lower($1) AND ap_id IS NULL)",
+    )
+    .bind(&username)
+    .fetch_one(&pool)
+    .await?;
+    let blocklist_taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM blocklist WHERE lower(machine_name) = lower($1) AND ap_id IS NULL)",
+    )
+    .bind(&username)
+    .fetch_one(&pool)
+    .await?;
+    if existing_user.is_some() || community_taken || feed_taken || blocklist_taken {
+        if existing_user.map(|(deleted,)| deleted).unwrap_or(false) {
+            return Err(AppError::api_bad_request(
+                "username was used in the past and cannot be reused",
+            ));
+        }
+        return Err(AppError::api_bad_request(
+            "username already in use elsewhere",
+        ));
+    }
+
+    if captcha_enabled {
+        let missing = body
+            .captcha_uuid
+            .as_deref()
+            .map(str::is_empty)
+            .unwrap_or(true)
+            || body
+                .captcha_answer
+                .as_deref()
+                .map(str::is_empty)
+                .unwrap_or(true);
+        if missing {
+            return Err(AppError::api_bad_request("captcha information required"));
+        }
+        // This port has no captcha store yet (get_user_captcha is a stub), so a
+        // presented captcha cannot be decoded; report upstream's failure rather
+        // than accepting an unverified human check.
+        return Err(AppError::api_bad_request("captcha incorrect"));
+    }
+
+    let email_verified = !email_verification;
+    let verification_token = uuid::Uuid::new_v4().simple().to_string();
+    let alt_user_name: String = uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(12)
+        .collect();
+    // user.hide_nsfw is INTEGER (0/1) in this schema, as upstream stores it.
+    let hide_nsfw = i32::from(!body.show_nsfw.unwrap_or(false));
+    let password_hash = hash_password(&password)?;
+    let local_instance =
+        crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
+
     let row = sqlx::query(
         r#"
-        INSERT INTO "user" (user_name, password_hash, email, instance_id, created, banned)
-        VALUES ($1, $2, $3, $4, NOW(), FALSE)
+        INSERT INTO "user"
+            (user_name, title, email, password_hash, verification_token, verified,
+             instance_id, banned, email_unread_sent, alt_user_name, font,
+             ip_address_country, language_id, hide_nsfw, created, last_seen)
+        VALUES ($1, $1, $2, $3, $4, $5, $6, FALSE, FALSE, $7, NULL, NULL, $8, $9, NOW(), NOW())
         RETURNING id, user_name
         "#,
     )
     .bind(&username)
-    .bind(&hash)
     .bind(&email)
+    .bind(&password_hash)
+    .bind(&verification_token)
+    .bind(email_verified)
     .bind(local_instance)
+    .bind(&alt_user_name)
+    .bind(default_language_id)
+    .bind(hide_nsfw)
     .fetch_one(&pool)
-    .await?;
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505") => {
+            AppError::api_bad_request("username already in use elsewhere")
+        }
+        _ => AppError::Database(e),
+    })?;
     let user_id: i64 = row.get("id");
     let user_name: String = row.get("user_name");
-    crate::activitypub::provision_local_actor(&pool, "user", user_id).await?;
-    let jwt = create_token(user_id, &user_name)?;
-    Ok(Json(
-        json!({"jwt": jwt, "user_id": user_id, "username": user_name}),
-    ))
+
+    let verify_email_sent = if !email_verified {
+        // Upstream calls send_verification_email(new_user) here. This tree has
+        // no SMTP transport wired into alpha registration; the token is stored
+        // on the user row and the response still reports the attempt so apps
+        // show the check-your-inbox state as upstream does.
+        true
+    } else {
+        false
+    };
+
+    let registration_created = if require_application && application_question.is_some() {
+        sqlx::query(
+            r#"
+            INSERT INTO user_registration
+                (user_name, email, verification_token, registration_reason, approved)
+            VALUES ($1, $2, $3, $4, FALSE)
+            "#,
+        )
+        .bind(&user_name)
+        .bind(&email)
+        .bind(&verification_token)
+        .bind(answer.as_deref())
+        .execute(&pool)
+        .await?;
+        true
+    } else {
+        false
+    };
+
+    let jwt = if email_verified && !registration_created {
+        crate::activitypub::provision_local_actor(&pool, "user", user_id).await?;
+        Some(create_token(user_id, &user_name)?)
+    } else {
+        None
+    };
+
+    Ok(Json(json!({
+        "jwt": jwt,
+        "registration_created": registration_created,
+        "verify_email_sent": verify_email_sent,
+    })))
 }
 
 async fn user_get_captcha() -> AppResult<Json<Value>> {

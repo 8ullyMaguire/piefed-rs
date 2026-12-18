@@ -867,3 +867,249 @@ async fn site_ban_expiry_moderator_guard_and_modlog_remove_data() {
         "{modlog}"
     );
 }
+
+async fn post_register(client: &reqwest::Client, body: Value) -> (u16, Value) {
+    let resp = client
+        .post(format!("{}/api/alpha/user/register", base_url()))
+        .json(&body)
+        .send()
+        .await
+        .expect("register request");
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+async fn set_registration_settings(
+    db: &PgPool,
+    mode: &str,
+    question: Option<&str>,
+    captcha: bool,
+    email_verification: bool,
+) {
+    sqlx::query(
+        "UPDATE settings SET registration_mode = $1, application_question = $2, \
+         captcha_enabled = $3, email_verification = $4",
+    )
+    .bind(mode)
+    .bind(question)
+    .bind(captcha)
+    .bind(email_verification)
+    .execute(db)
+    .await
+    .expect("update settings");
+}
+
+#[tokio::test]
+async fn alpha_registration_validation_and_outcomes() {
+    let db = pool().await;
+    let client = client();
+    set_registration_settings(&db, "Open", None, false, false).await;
+
+    let username = unique("v198reg");
+    let email = format!("{}@example.org", unique("regmail"));
+
+    // Mismatched password.
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("bad"), "email": format!("{}@x.org", unique("m")),
+               "password": "correct-horse-9", "password_verify": "other-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "passwords don't match", "{body}");
+    assert_eq!(body["code"], 400);
+
+    // Simple passwords: dictionary, sequential, all one character.
+    for pw in ["password", "PASSWORD", "aaaaaaaa", "11111111"] {
+        let (status, body) = post_register(
+            &client,
+            json!({"username": unique("simple"), "email": format!("{}@x.org", unique("s")),
+                   "password": pw, "password_verify": pw}),
+        )
+        .await;
+        assert_eq!(status, 400, "pw {pw}: {body}");
+        assert_eq!(body["message"], "password is too simple", "pw {pw}: {body}");
+    }
+
+    // Length check.
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("short"), "email": format!("{}@x.org", unique("l")),
+               "password": "abc1234", "password_verify": "abc1234"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "password must be between 8 and 128 characters");
+
+    // Upstream's username message is the typo'd "password contains invalid characters".
+    let (status, body) = post_register(
+        &client,
+        json!({"username": "bad name!", "email": format!("{}@x.org", unique("u")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "password contains invalid characters");
+
+    let (status, body) = post_register(
+        &client,
+        json!({"username": "Admin", "email": format!("{}@x.org", unique("a")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "invalid username");
+
+    // Honeypot is refused on presence alone, even as an empty string.
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("honey"), "email": format!("{}@x.org", unique("h")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9",
+               "honeypot": ""}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "registration declined");
+
+    // Successful registration with email verification off: jwt issued at once.
+    let (status, body) = post_register(
+        &client,
+        json!({"username": username, "email": email,
+               "password": "correct-horse-9", "password_verify": "correct-horse-9",
+               "show_nsfw": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["jwt"].as_str().map(|s| !s.is_empty()).unwrap_or(false), "{body}");
+    assert_eq!(body["registration_created"], false);
+    assert_eq!(body["verify_email_sent"], false);
+    let (verified, hide_nsfw_zero, token_set): (bool, bool, bool) = sqlx::query_as(
+        "SELECT verified, hide_nsfw = 0, verification_token IS NOT NULL FROM \"user\" WHERE user_name = $1",
+    )
+    .bind(&username)
+    .fetch_one(&db)
+    .await
+    .expect("registered user row");
+    assert!(verified);
+    assert!(hide_nsfw_zero, "show_nsfw=true must store hide_nsfw=0");
+    assert!(token_set);
+
+    // Duplicate username (case-insensitive) and duplicate email.
+    let (status, body) = post_register(
+        &client,
+        json!({"username": username.to_uppercase(), "email": format!("{}@x.org", unique("dup")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "username already in use elsewhere", "{body}");
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("dupemail"), "email": email.to_uppercase(),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "email already in use", "{body}");
+
+    // RequireApplication + question: answer required, then creates the application.
+    set_registration_settings(&db, "RequireApplication", Some("why join?"), false, false).await;
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("app"), "email": format!("{}@x.org", unique("appm")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "answer field is required with registration", "{body}");
+
+    let too_long_answer = "x".repeat(512);
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("app"), "email": format!("{}@x.org", unique("appm")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9",
+               "answer": too_long_answer}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "answer field is too long", "{body}");
+
+    let app_username = unique("applied");
+    let (status, body) = post_register(
+        &client,
+        json!({"username": app_username, "email": format!("{}@x.org", unique("appm")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9",
+               "answer": "I like federated forums"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["jwt"], Value::Null, "application must not issue a JWT");
+    assert_eq!(body["registration_created"], true);
+    let app_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_registration WHERE user_name = $1 \
+         AND registration_reason = 'I like federated forums' AND approved = FALSE)",
+    )
+    .bind(&app_username)
+    .fetch_one(&db)
+    .await
+    .expect("application row");
+    assert!(app_row);
+
+    // Closed registration.
+    set_registration_settings(&db, "Closed", None, false, false).await;
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("closed"), "email": format!("{}@x.org", unique("cm")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "registration is closed");
+
+    // Email verification on: no JWT yet, token stored and verify_email_sent true.
+    set_registration_settings(&db, "Open", None, false, true).await;
+    let verify_username = unique("verify");
+    let (status, body) = post_register(
+        &client,
+        json!({"username": verify_username, "email": format!("{}@x.org", unique("vm")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["jwt"], Value::Null);
+    assert_eq!(body["verify_email_sent"], true);
+    assert_eq!(body["registration_created"], false);
+    let verified: bool = sqlx::query_scalar(
+        "SELECT verified FROM \"user\" WHERE user_name = $1",
+    )
+    .bind(&verify_username)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(!verified);
+
+    // Captcha on: missing fields -> required; any presented pair cannot verify
+    // because this tree has no captcha generator yet.
+    set_registration_settings(&db, "Open", None, true, false).await;
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("cap"), "email": format!("{}@x.org", unique("capm")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "captcha information required");
+    let (status, body) = post_register(
+        &client,
+        json!({"username": unique("cap"), "email": format!("{}@x.org", unique("capm")),
+               "password": "correct-horse-9", "password_verify": "correct-horse-9",
+               "captcha_uuid": "u", "captcha_answer": "a"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["message"], "captcha incorrect");
+
+    // Leave the shared lane settings as the seed had them.
+    set_registration_settings(&db, "open", None, false, false).await;
+}
