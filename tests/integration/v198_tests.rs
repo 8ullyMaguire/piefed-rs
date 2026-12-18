@@ -1710,3 +1710,186 @@ async fn v198_community_announce_create_in_own_community_dispatches() {
         .expect("count announced post");
     assert_eq!(created, 1, "a community may announce a Create in its own community");
 }
+
+#[tokio::test]
+async fn v198_captcha_generation_and_consumption() {
+    let db = pool().await;
+    let client = client();
+    set_registration_settings(&db, "Open", None, true, false).await;
+
+    let resp = client
+        .get(format!("{}/api/alpha/user/get_captcha", base_url()))
+        .send()
+        .await
+        .expect("get captcha");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let ok = &body["ok"];
+    let png = ok["png"].as_str().unwrap_or("");
+    let wav = ok["wav"].as_str().unwrap_or("");
+    let uuid = ok["uuid"].as_str().unwrap_or("");
+    assert_eq!(uuid.len(), 24, "{body}");
+    assert!(uuid.chars().all(|c| c.is_ascii_hexdigit()), "{body}");
+    assert!(!png.is_empty() && !wav.is_empty(), "{body}");
+
+    let code: String = sqlx::query_scalar("SELECT code FROM captcha_challenge WHERE uuid = $1")
+        .bind(uuid)
+        .fetch_one(&db)
+        .await
+        .expect("captcha row stored");
+    assert_eq!(code.len(), 4);
+
+    // Wrong answer is refused and consumes the one-shot challenge.
+    let username = unique("v198cap");
+    let (status, body) = post_register(
+        &client,
+        json!({
+            "username": &username,
+            "email": format!("{}@example.org", username),
+            "password": "correct-horse-9",
+            "password_verify": "correct-horse-9",
+            "captcha_uuid": uuid,
+            "captcha_answer": "0000"
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["message"], "captcha incorrect", "{body}");
+    let consumed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM captcha_challenge WHERE uuid = $1",
+    )
+    .bind(uuid)
+    .fetch_one(&db)
+    .await
+    .expect("count consumed captcha");
+    assert_eq!(consumed, 0, "a wrong answer still consumes the challenge");
+
+    // Fresh challenge + correct answer lets registration complete.
+    let resp = client
+        .get(format!("{}/api/alpha/user/get_captcha", base_url()))
+        .send()
+        .await
+        .expect("get second captcha");
+    let body: Value = resp.json().await.unwrap();
+    let uuid2 = body["ok"]["uuid"].as_str().unwrap().to_string();
+    let code2: String = sqlx::query_scalar("SELECT code FROM captcha_challenge WHERE uuid = $1")
+        .bind(&uuid2)
+        .fetch_one(&db)
+        .await
+        .expect("second captcha row");
+    let (status, body) = post_register(
+        &client,
+        json!({
+            "username": &username,
+            "email": format!("{}@example.org", username),
+            "password": "correct-horse-9",
+            "password_verify": "correct-horse-9",
+            "captcha_uuid": &uuid2,
+            "captcha_answer": code2.to_lowercase()
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["jwt"].is_string(), "{body}");
+
+    // Disabled captcha route returns upstream's refusal, not an empty stub.
+    set_registration_settings(&db, "Open", None, false, false).await;
+    let resp = client
+        .get(format!("{}/api/alpha/user/get_captcha", base_url()))
+        .send()
+        .await
+        .expect("disabled captcha");
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["message"], "Captcha disabled on this instance", "{body}");
+}
+
+#[tokio::test]
+async fn v198_email_verification_token_link_verifies_once_and_rotates() {
+    let db = pool().await;
+    let client = client();
+    set_registration_settings(&db, "Open", None, false, true).await;
+    let username = unique("v198mail");
+    let email = format!("{}@example.org", username);
+    let (status, body) = post_register(
+        &client,
+        json!({
+            "username": &username,
+            "email": &email,
+            "password": "correct-horse-9",
+            "password_verify": "correct-horse-9"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["jwt"].is_null(), "unverified account gets no jwt: {body}");
+    assert_eq!(body["verify_email_sent"], true, "{body}");
+
+    let token: String = sqlx::query_scalar(
+        r#"SELECT verification_token FROM "user" WHERE user_name = $1"#,
+    )
+    .bind(&username)
+    .fetch_one(&db)
+    .await
+    .expect("verification token stored");
+    assert!(!token.is_empty());
+
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = no_redirect
+        .get(format!("{}/verify_email/{}", base_url(), token))
+        .send()
+        .await
+        .expect("open verification link");
+    assert!(resp.status().is_redirection(), "status {}", resp.status());
+    assert_eq!(resp.headers().get("location").unwrap(), "/login");
+
+    let (verified, new_token): (bool, Option<String>) = sqlx::query_as(
+        r#"SELECT verified, verification_token FROM "user" WHERE user_name = $1"#,
+    )
+    .bind(&username)
+    .fetch_one(&db)
+    .await
+    .expect("user after verify");
+    assert!(verified, "link must verify the account");
+    assert_ne!(new_token.as_deref(), Some(token.as_str()), "token rotates");
+
+    // Replaying the old link no longer finds a user and lands on index.
+    let replay = no_redirect
+        .get(format!("{}/verify_email/{}", base_url(), token))
+        .send()
+        .await
+        .expect("replay link");
+    assert!(replay.status().is_redirection());
+    assert_eq!(replay.headers().get("location").unwrap(), "/");
+
+    // Resend path mints a fresh token and the link verifies a second account.
+    let username2 = unique("v198mail2");
+    let email2 = format!("{}@example.org", username2);
+    let (status, body) = post_register(
+        &client,
+        json!({
+            "username": &username2,
+            "email": &email2,
+            "password": "correct-horse-9",
+            "password_verify": "correct-horse-9"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let resp = client
+        .post(format!("{}/api/auth/verify-email-request", base_url()))
+        .json(&json!({"email": &email2}))
+        .send()
+        .await
+        .expect("resend verification");
+    assert_eq!(resp.status().as_u16(), 200);
+    let resent: Value = resp.json().await.unwrap();
+    let resent_token = resent["token"].as_str().unwrap_or("");
+    assert!(!resent_token.is_empty(), "{resent}");
+    assert_ne!(resent_token, token);
+
+    set_registration_settings(&db, "Open", None, false, false).await;
+}

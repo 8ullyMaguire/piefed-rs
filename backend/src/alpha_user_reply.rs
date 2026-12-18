@@ -1481,23 +1481,14 @@ async fn user_register(
     }
 
     if captcha_enabled {
-        let missing = body
-            .captcha_uuid
-            .as_deref()
-            .map(str::is_empty)
-            .unwrap_or(true)
-            || body
-                .captcha_answer
-                .as_deref()
-                .map(str::is_empty)
-                .unwrap_or(true);
-        if missing {
+        let uuid = body.captcha_uuid.as_deref().unwrap_or("");
+        let captcha_answer = body.captcha_answer.as_deref().unwrap_or("");
+        if uuid.is_empty() || captcha_answer.is_empty() {
             return Err(AppError::api_bad_request("captcha information required"));
         }
-        // This port has no captcha store yet (get_user_captcha is a stub), so a
-        // presented captcha cannot be decoded; report upstream's failure rather
-        // than accepting an unverified human check.
-        return Err(AppError::api_bad_request("captcha incorrect"));
+        if !crate::captcha::decode(&pool, uuid, captcha_answer).await? {
+            return Err(AppError::api_bad_request("captcha incorrect"));
+        }
     }
 
     let email_verified = !email_verification;
@@ -1545,10 +1536,10 @@ async fn user_register(
     let user_name: String = row.get("user_name");
 
     let verify_email_sent = if !email_verified {
-        // Upstream calls send_verification_email(new_user) here. This tree has
-        // no SMTP transport wired into alpha registration; the token is stored
-        // on the user row and the response still reports the attempt so apps
-        // show the check-your-inbox state as upstream does.
+        // Same order as upstream: the token exists on the row before the mail
+        // is handed to SMTP, and a transport failure does not undo the account
+        // or change the check-your-inbox response.
+        let _ = crate::email::send_verification_email(&pool, user_id).await;
         true
     } else {
         false
@@ -1587,13 +1578,16 @@ async fn user_register(
     })))
 }
 
-async fn user_get_captcha() -> AppResult<Json<Value>> {
-    Ok(Json(json!({
-        "ok": true,
-        "png": "",
-        "uuid": "",
-        "captcha": {"png": "", "uuid": "", "question": "", "answers": json!([])}
-    })))
+async fn user_get_captcha(State(pool): State<PgPool>) -> AppResult<Json<Value>> {
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT captcha_enabled FROM settings ORDER BY id LIMIT 1")
+            .fetch_optional(&pool)
+            .await?;
+    if enabled == Some(false) {
+        return Err(AppError::api_bad_request("Captcha disabled on this instance"));
+    }
+    let challenge = crate::captcha::create(&pool).await?;
+    Ok(Json(json!({ "ok": challenge })))
 }
 
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@ use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use axum::{extract::State, http::HeaderMap, Json};
+use axum::{extract::{Path, State}, http::HeaderMap, response::Redirect, Json};
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -406,6 +406,7 @@ pub async fn verify_email_request(
         .bind(user.id)
         .execute(&pool)
         .await?;
+    let _ = crate::email::send_verification_email(&pool, user.id).await;
 
     Ok(Json(ResetTokenResponse {
         message: "If an account with that email exists, a verification link has been sent".into(),
@@ -442,6 +443,45 @@ pub async fn verify_email(
     Ok(Json(MessageResponse {
         message: "Email verified".into(),
     }))
+}
+
+/// GET /verify_email/{token} — the link in the verification email
+/// (`app/auth/routes.py:187`). Invalid tokens and banned accounts land on the
+/// index; an already-verified account lands on login; a live token verifies
+/// once and rotates the token so a replayed URL cannot verify again.
+pub async fn verify_email_link(
+    State(pool): State<PgPool>,
+    Path(token): Path<String>,
+) -> Redirect {
+    if token.is_empty() {
+        return Redirect::to("/");
+    }
+    let row: Option<(i64, bool, bool)> = sqlx::query_as(
+        r#"SELECT id, COALESCE(banned, FALSE), COALESCE(verified, FALSE)
+           FROM "user" WHERE verification_token = $1"#,
+    )
+    .bind(&token)
+    .fetch_optional(&pool)
+    .await
+    .unwrap_or(None);
+    let Some((user_id, banned, verified)) = row else {
+        return Redirect::to("/");
+    };
+    if banned {
+        return Redirect::to("/");
+    }
+    if verified {
+        return Redirect::to("/login");
+    }
+    let next_token = uuid::Uuid::new_v4().simple().to_string();
+    let _ = sqlx::query(
+        r#"UPDATE "user" SET verified = TRUE, verification_token = $1 WHERE id = $2"#,
+    )
+    .bind(&next_token)
+    .bind(user_id)
+    .execute(&pool)
+    .await;
+    Redirect::to("/login")
 }
 
 #[cfg(test)]

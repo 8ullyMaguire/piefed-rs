@@ -29,6 +29,7 @@ pub mod auth;
 pub mod auth_middleware;
 pub mod auto_ban;
 pub mod blocklist;
+pub mod captcha;
 pub mod chat;
 pub mod comment;
 pub mod community;
@@ -37,6 +38,7 @@ pub mod config;
 pub mod federation;
 pub mod db;
 pub mod domain;
+pub mod email;
 pub mod error;
 pub mod event;
 pub mod favorite;
@@ -393,6 +395,8 @@ pub fn build_router(pool: PgPool) -> Router {
         .merge(ap_routes)
         .merge(rss_routes)
         .route("/sitemap.xml", get(sitemap::sitemap_xml))
+        // The verification email's link (pyfedi app/auth/routes.py:187).
+        .route("/verify_email/{token}", get(auth::verify_email_link))
         .fallback_service(get(|uri: axum::http::Uri| async move {
             // An unrouted /api path must never answer with the SPA shell. This estate has shipped
             // that trap four times (gravity, whitebois, stash-box, shortwave) and every time it made
