@@ -512,37 +512,46 @@ pub async fn conversation(
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(10).clamp(1, 100);
     let offset = (page - 1) * limit;
+    let user_id = auth.user_id;
 
-    let conversation_ids: Vec<i64> = if let Some(cid) = params.conversation_id {
-        if !is_member_of(&pool, cid, auth.user_id).await? {
+    // pyfedi v1.9.8 get_private_message_conversation: `person_id` is optional.
+    // With neither parameter the result is an empty list, not a validation
+    // error; with conversation_id that id is the only conversation considered.
+    let mut conversation_ids: Vec<i64> = Vec::new();
+    if let Some(cid) = params.conversation_id {
+        let conversation_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation WHERE id = $1)")
+                .bind(cid)
+                .fetch_one(&pool)
+                .await?;
+        if !conversation_exists || !is_member_of(&pool, cid, user_id).await? {
             return Err(AppError::Forbidden(
                 "User is not a member of this conversation".to_string(),
             ));
         }
-        vec![cid]
+        conversation_ids.push(cid);
     } else if let Some(person_id) = params.person_id {
-        let mut ids: Vec<i64> = sqlx::query_scalar(
-            r#"
-            SELECT cm1.conversation_id
-            FROM conversation_member cm1
-            JOIN conversation_member cm2 ON cm2.conversation_id = cm1.conversation_id
-            WHERE cm1.user_id = $1 AND cm2.user_id = $2
-            "#,
+        conversation_ids = sqlx::query_scalar(
+            "SELECT conversation_id FROM conversation_member WHERE user_id = $1",
         )
-        .bind(auth.user_id)
         .bind(person_id)
         .fetch_all(&pool)
         .await?;
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    } else {
-        return Err(AppError::Validation(
-            "One of either person_id or conversation_id must be specified".to_string(),
-        ));
-    };
+    }
 
-    if conversation_ids.is_empty() {
+    let joined_conversations: Vec<i64> = sqlx::query_scalar(
+        "SELECT conversation_id FROM conversation_member WHERE user_id = $1 AND joined = TRUE",
+    )
+    .bind(user_id)
+    .fetch_all(&pool)
+    .await?;
+    conversation_ids.retain(|cid| joined_conversations.contains(cid));
+    // Upstream `in_` over both sets: the candidate list already reflects
+    // both; sorting is not semantic (the message ordering is by created_at).
+    conversation_ids.sort_unstable();
+    conversation_ids.dedup();
+
+    if conversation_ids.is_empty() || joined_conversations.is_empty() {
         return Ok(Json(PrivateMessageListResponse {
             private_messages: vec![],
             next_page: None,
@@ -555,10 +564,10 @@ pub async fn conversation(
         JOIN conversation_member m ON m.conversation_id = cm.conversation_id AND m.user_id = $1
         WHERE m.joined = TRUE
           AND cm.conversation_id = ANY($2)
-          AND (cm.user_id = $1 OR cm.user_id = (
+          AND (cm.user_id = $1 OR (
                 SELECT cm2.user_id FROM conversation_member cm2
-                WHERE cm2.conversation_id = cm.conversation_id AND cm2.user_id != $1
-                LIMIT 1))
+                WHERE cm2.conversation_id = cm.conversation_id AND cm2.user_id != cm.user_id
+                ORDER BY cm2.user_id LIMIT 1) = $1)
         ORDER BY cm.created_at DESC
         LIMIT $3 OFFSET $4
         "#,
@@ -566,7 +575,7 @@ pub async fn conversation(
     );
 
     let rows = sqlx::query_as::<_, MessageRow>(&query_sql)
-        .bind(auth.user_id)
+        .bind(user_id)
         .bind(&conversation_ids)
         .bind(limit)
         .bind(offset)
@@ -580,13 +589,13 @@ pub async fn conversation(
         JOIN conversation_member m ON m.conversation_id = cm.conversation_id AND m.user_id = $1
         WHERE m.joined = TRUE
           AND cm.conversation_id = ANY($2)
-          AND (cm.user_id = $1 OR cm.user_id = (
+          AND (cm.user_id = $1 OR (
                 SELECT cm2.user_id FROM conversation_member cm2
-                WHERE cm2.conversation_id = cm.conversation_id AND cm2.user_id != $1
-                LIMIT 1))
+                WHERE cm2.conversation_id = cm.conversation_id AND cm2.user_id != cm.user_id
+                ORDER BY cm2.user_id LIMIT 1) = $1)
         "#,
     )
-    .bind(auth.user_id)
+    .bind(user_id)
     .bind(&conversation_ids)
     .fetch_one(&pool)
     .await?;

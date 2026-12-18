@@ -1245,3 +1245,71 @@ async fn deleted_posts_and_comments_are_served_as_tombstones() {
         assert!(body["@context"].is_array(), "{body}");
     }
 }
+
+#[tokio::test]
+async fn private_message_conversation_person_id_is_optional() {
+    let db = pool().await;
+    let client = client();
+    let (sender_id, sender_token) = register(&client, &db, "v198pms").await;
+    let (recipient_id, recipient_token) = register(&client, &db, "v198pmr").await;
+    let (_other_id, other_token) = register(&client, &db, "v198pmo").await;
+
+    let content = unique("pm-body");
+    let resp = client
+        .post(format!("{}/api/alpha/private_message", base_url()))
+        .header("Authorization", format!("Bearer {sender_token}"))
+        .json(&json!({"recipient_id": recipient_id, "content": content}))
+        .send()
+        .await
+        .expect("send pm");
+    assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap_or_default());
+
+    // No person_id/conversation_id: upstream returns an empty page, not 400.
+    let resp = client
+        .get(format!("{}/api/alpha/private_message/conversation", base_url()))
+        .header("Authorization", format!("Bearer {sender_token}"))
+        .send()
+        .await
+        .expect("conversation no params");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["private_messages"], json!([]), "{body}");
+    assert_eq!(body["next_page"], Value::Null, "{body}");
+
+    // person_id alone returns their shared conversation, from both sides.
+    for (token, person_id) in [
+        (&sender_token, recipient_id),
+        (&recipient_token, sender_id),
+    ] {
+        let resp = client
+            .get(format!(
+                "{}/api/alpha/private_message/conversation?person_id={}",
+                base_url(),
+                person_id
+            ))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("conversation by person");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.unwrap();
+        let items = body["private_messages"].as_array().cloned().unwrap_or_default();
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0]["private_message"]["content"], content, "{body}");
+    }
+
+    // A person with no shared conversation yields an empty list.
+    let resp = client
+        .get(format!(
+            "{}/api/alpha/private_message/conversation?person_id={}",
+            base_url(),
+            sender_id
+        ))
+        .header("Authorization", format!("Bearer {other_token}"))
+        .send()
+        .await
+        .expect("conversation unrelated");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["private_messages"], json!([]), "{body}");
+}
