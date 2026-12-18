@@ -400,7 +400,9 @@ async fn keyword_filters_crud_and_ownership() {
             req = req.json(&p);
         }
         let resp = req.send().await.expect("ownership request");
-        assert_eq!(resp.status().as_u16(), 403, "other user must be refused");
+        assert_eq!(resp.status().as_u16(), 400, "other user must be refused with upstream's API envelope");
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        assert_eq!(body["message"], "incorrect_login");
     }
 
     // Edit: partial fields keep the rest; explicit null clears expire_after.
@@ -433,10 +435,10 @@ async fn keyword_filters_crud_and_ownership() {
         .send()
         .await
         .expect("get deleted filter");
-    assert_eq!(resp.status().as_u16(), 404);
+    assert_eq!(resp.status().as_u16(), 400);
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     assert!(
-        body.to_string().contains("filter does not exist"),
+        body["message"].as_str() == Some("filter does not exist"),
         "missing-filter error must carry upstream's message: {body}"
     );
 }
@@ -663,4 +665,205 @@ async fn community_and_site_expose_v198_fields() {
         .expect("chooser json");
     assert!(chooser.get("new_account_posts_need_approval").map(|v| v.is_boolean()).unwrap_or(false), "{chooser}");
     assert!(chooser.get("allow_local_image_posts").map(|v| v.is_boolean()).unwrap_or(false), "{chooser}");
+}
+
+async fn grant_admin(db: &PgPool, user_id: i64) {
+    sqlx::query("INSERT INTO role (name) SELECT 'Admin' WHERE NOT EXISTS (SELECT 1 FROM role WHERE lower(name) = 'admin')")
+        .execute(db)
+        .await
+        .expect("ensure admin role");
+    sqlx::query(
+        "INSERT INTO user_role (user_id, role_id) \
+         SELECT $1, id FROM role WHERE lower(name) = 'admin' AND NOT EXISTS \
+         (SELECT 1 FROM user_role WHERE user_id = $1 AND role_id = role.id) LIMIT 1",
+    )
+    .bind(user_id)
+    .execute(db)
+    .await
+    .expect("grant admin role");
+}
+
+#[tokio::test]
+async fn site_ban_expiry_moderator_guard_and_modlog_remove_data() {
+    let db = pool().await;
+    let client = client();
+    let (actor_id, actor_token) = register(&client, &db, "v198admin").await;
+    grant_admin(&db, actor_id).await;
+    let (target_id, _t) = register(&client, &db, "v198target").await;
+    let (plain_id, _p) = register(&client, &db, "v198plain").await;
+    let (exp_id, _e) = register(&client, &db, "v198exp").await;
+    let base = format!("{}/api/alpha", base_url());
+
+    // A ban in the past is refused.
+    let resp = client
+        .post(format!("{base}/user/ban"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .json(&json!({"person_id": exp_id, "expires_at": "2020-01-01T00:00:00.000000Z"}))
+        .send()
+        .await
+        .expect("past ban");
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(body["message"].as_str().unwrap_or("").starts_with("expires_at must be a time in the future"), "{body}");
+
+    // Ban with purge_content=true logs remove_data=true.
+    let resp = client
+        .post(format!("{base}/user/ban"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .json(&json!({"person_id": target_id, "purge_content": true, "reason": "spam"}))
+        .send()
+        .await
+        .expect("purge ban");
+    assert!(resp.status().is_success());
+    let banned: bool = sqlx::query_scalar("SELECT banned FROM \"user\" WHERE id = $1")
+        .bind(target_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(banned);
+
+    // Plain ban logs remove_data=false.
+    let resp = client
+        .post(format!("{base}/user/ban"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .json(&json!({"person_id": plain_id, "purge_content": false, "reason": "plain"}))
+        .send()
+        .await
+        .expect("plain ban");
+    assert!(resp.status().is_success());
+
+    // Future expires_at is stored on banned_until.
+    let resp = client
+        .post(format!("{base}/user/ban"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .json(&json!({"person_id": exp_id, "expires_at": "2099-01-01T00:00:00.000000Z"}))
+        .send()
+        .await
+        .expect("future ban");
+    assert!(resp.status().is_success(), "{:?}", resp.status());
+    let until: bool = sqlx::query_scalar("SELECT banned_until IS NOT NULL FROM \"user\" WHERE id = $1")
+        .bind(exp_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(until, "banned_until must be persisted");
+
+    // Alpha modlog exposes ModBan with remove_data and banned_person.
+    let modlog: Value = client
+        .get(format!("{base}/modlog?limit=50"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .send()
+        .await
+        .expect("modlog")
+        .json()
+        .await
+        .expect("modlog json");
+    let ban_entries = modlog["banned"].as_array().expect("banned array");
+    let purge_entry = ban_entries
+        .iter()
+        .find(|e| e["banned_person"]["id"].as_i64() == Some(target_id))
+        .unwrap_or_else(|| panic!("purge ban missing from modlog: {modlog}"));
+    assert_eq!(purge_entry["mod_ban"]["banned"], true);
+    assert_eq!(purge_entry["mod_ban"]["remove_data"], true);
+    let plain_entry = ban_entries
+        .iter()
+        .find(|e| e["banned_person"]["id"].as_i64() == Some(plain_id))
+        .expect("plain ban in modlog");
+    assert_eq!(plain_entry["mod_ban"]["remove_data"], false);
+
+    // Unban clears banned_until and logs a banned=false ModBan entry.
+    let resp = client
+        .post(format!("{base}/user/unban"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .json(&json!({"person_id": exp_id}))
+        .send()
+        .await
+        .expect("unban");
+    assert!(resp.status().is_success());
+    let until_after: bool =
+        sqlx::query_scalar("SELECT banned_until IS NULL FROM \"user\" WHERE id = $1")
+            .bind(exp_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(until_after);
+    let modlog: Value = client
+        .get(format!("{base}/modlog?limit=50"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .send()
+        .await
+        .expect("modlog after unban")
+        .json()
+        .await
+        .unwrap_or(Value::Null);
+    assert!(
+        modlog["banned"]
+            .as_array()
+            .map(|a| a.iter().any(|e| {
+                e["banned_person"]["id"].as_i64() == Some(exp_id)
+                    && e["mod_ban"]["banned"] == false
+            }))
+            .unwrap_or(false),
+        "{modlog}"
+    );
+    let unbanned_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mod_log WHERE action = 'unban_user' AND target_user_id = $1)",
+    )
+    .bind(exp_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(unbanned_row);
+
+    // Banning a community moderator is refused with upstream's message.
+    let community_id = create_community(&client, &actor_token).await;
+    sqlx::query(
+        "INSERT INTO community_member (user_id, community_id, role, joined) VALUES ($1, $2, 2, NOW()) \
+         ON CONFLICT (user_id, community_id) DO UPDATE SET role = 2",
+    )
+    .bind(target_id)
+    .bind(community_id)
+    .execute(&db)
+    .await
+    .expect("make target a moderator");
+    let resp = client
+        .post(format!("{base}/community/moderate/ban"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .json(&json!({"community_id": community_id, "person_id": target_id}))
+        .send()
+        .await
+        .expect("ban moderator");
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert_eq!(body["message"], "Cannot ban a moderator", "{body}");
+
+    // A normal member ban logs a ModBanFromCommunity entry.
+    let resp = client
+        .post(format!("{base}/community/moderate/ban"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .json(&json!({"community_id": community_id, "person_id": plain_id, "reason": "rule 1"}))
+        .send()
+        .await
+        .expect("ban member");
+    assert!(resp.status().is_success(), "{:?}", resp.status());
+    let modlog: Value = client
+        .get(format!("{base}/modlog?limit=50"))
+        .header("Authorization", format!("Bearer {actor_token}"))
+        .send()
+        .await
+        .expect("modlog after community ban")
+        .json()
+        .await
+        .expect("modlog json");
+    let entries = modlog["banned_from_community"]
+        .as_array()
+        .expect("banned_from_community array");
+    assert!(
+        entries.iter().any(|e| {
+            e["banned_person"]["id"].as_i64() == Some(plain_id)
+                && e["mod_ban_from_community"]["banned"] == true
+                && e["mod_ban_from_community"]["community_id"].as_i64() == Some(community_id)
+        }),
+        "{modlog}"
+    );
 }

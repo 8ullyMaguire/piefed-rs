@@ -188,6 +188,10 @@ struct BanBody {
     ban: Option<bool>,
     reason: Option<String>,
     expires: Option<String>,
+    /// pyfedi v1.9.8 post_user_ban fields.
+    expires_at: Option<DateTime<Utc>>,
+    purge_content: Option<bool>,
+    ban_ip_address: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1220,10 +1224,36 @@ async fn user_ban(
         .person_id
         .or(body.user_id)
         .ok_or_else(|| AppError::Validation("person_id required".into()))?;
-    sqlx::query("UPDATE \"user\" SET banned = TRUE WHERE id = $1")
+    if target == auth.user_id {
+        return Err(AppError::api_bad_request("cannot_ban_self"));
+    }
+    if let Some(expires_at) = body.expires_at {
+        if expires_at < Utc::now() {
+            return Err(AppError::api_bad_request(format!(
+                "expires_at must be a time in the future. - Current time: {} - Time provided: {}",
+                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                expires_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            )));
+        }
+    }
+    sqlx::query("UPDATE \"user\" SET banned = TRUE, banned_until = $2 WHERE id = $1")
         .bind(target)
+        .bind(body.expires_at)
         .execute(&pool)
         .await?;
+    crate::modlog::add_modlog_entry_with_remove_data(
+        &pool,
+        "ban_user",
+        None,
+        None,
+        None,
+        Some(auth.user_id),
+        Some(target),
+        body.reason.as_deref(),
+        false,
+        Some(body.purge_content.unwrap_or(false)),
+    )
+    .await?;
     Ok(Json(json!({"ok": "ok"})))
 }
 
@@ -1239,10 +1269,26 @@ async fn user_unban(
         .person_id
         .or(body.user_id)
         .ok_or_else(|| AppError::Validation("person_id required".into()))?;
-    sqlx::query("UPDATE \"user\" SET banned = FALSE WHERE id = $1")
+    if target == auth.user_id {
+        return Err(AppError::api_bad_request("cannot_unban_self"));
+    }
+    sqlx::query("UPDATE \"user\" SET banned = FALSE, banned_until = NULL WHERE id = $1")
         .bind(target)
         .execute(&pool)
         .await?;
+    crate::modlog::add_modlog_entry_with_remove_data(
+        &pool,
+        "unban_user",
+        None,
+        None,
+        None,
+        Some(auth.user_id),
+        Some(target),
+        body.reason.as_deref(),
+        false,
+        None,
+    )
+    .await?;
     Ok(Json(json!({"ok": "ok"})))
 }
 
@@ -1436,7 +1482,7 @@ async fn fetch_filter_row(pool: &PgPool, filter_id: i64) -> AppResult<FilterRow>
     .bind(filter_id)
     .fetch_optional(pool)
     .await?
-    .ok_or_else(|| AppError::NotFound("filter does not exist".into()))?;
+    .ok_or_else(|| AppError::api_bad_request("filter does not exist"))?;
     Ok(filter_from_row(&row))
 }
 
@@ -1509,7 +1555,7 @@ async fn user_filter_get(
         .ok_or_else(|| AppError::Validation("filter_id required".into()))?;
     let row = fetch_filter_row(&pool, id).await?;
     if row.user_id != auth.user_id {
-        return Err(AppError::Forbidden("incorrect_login".into()));
+        return Err(AppError::api_bad_request("incorrect_login"));
     }
     Ok(Json(filter_view(&row)))
 }
@@ -1521,7 +1567,7 @@ async fn user_filter_update(
 ) -> AppResult<Json<Value>> {
     let existing = fetch_filter_row(&pool, body.filter_id).await?;
     if existing.user_id != auth.user_id {
-        return Err(AppError::Forbidden("incorrect_login".into()));
+        return Err(AppError::api_bad_request("incorrect_login"));
     }
     let title = body.title.unwrap_or_else(|| existing.title.unwrap_or_default());
     let filter_home = body.filter_home.unwrap_or(existing.filter_home.unwrap_or(true));
@@ -1571,7 +1617,7 @@ async fn user_filter_delete(
         .ok_or_else(|| AppError::Validation("filter_id required".into()))?;
     let existing = fetch_filter_row(&pool, id).await?;
     if existing.user_id != auth.user_id {
-        return Err(AppError::Forbidden("incorrect_login".into()));
+        return Err(AppError::api_bad_request("incorrect_login"));
     }
     sqlx::query("DELETE FROM filter WHERE id = $1 AND user_id = $2")
         .bind(id)

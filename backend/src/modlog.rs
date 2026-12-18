@@ -284,10 +284,43 @@ pub async fn add_modlog_entry(
     // place a peer's action becomes visible, so the flag is a parameter now.
     via_ap: bool,
 ) -> Result<(), sqlx::Error> {
+    add_modlog_entry_with_remove_data(
+        pool,
+        action,
+        post_id,
+        post_reply_id,
+        community_id,
+        user_id,
+        target_user_id,
+        reason,
+        via_ap,
+        // Existing callers predate ModLog.remove_data (pyfedi v1.9.8); a row
+        // logged without the flag is a legacy-null row, not false.
+        None,
+    )
+    .await
+}
+
+/// Same insert as [`add_modlog_entry`], plus pyfedi v1.9.8's
+/// `mod_log.remove_data` (`TRUE` only for a ban that purged the user's data,
+/// `FALSE` for a plain ban, `None` for rows that never had the flag).
+#[allow(clippy::too_many_arguments)]
+pub async fn add_modlog_entry_with_remove_data(
+    pool: &PgPool,
+    action: &str,
+    post_id: Option<i64>,
+    post_reply_id: Option<i64>,
+    community_id: Option<i64>,
+    user_id: Option<i64>,
+    target_user_id: Option<i64>,
+    reason: Option<&str>,
+    via_ap: bool,
+    remove_data: Option<bool>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
-        INSERT INTO mod_log (action, post_id, post_reply_id, community_id, user_id, target_user_id, reason, created_at, via_ap)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8)
+        INSERT INTO mod_log (action, post_id, post_reply_id, community_id, user_id, target_user_id, reason, created_at, via_ap, remove_data)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8, $9)
         "#,
     )
     .bind(action)
@@ -298,6 +331,7 @@ pub async fn add_modlog_entry(
     .bind(target_user_id)
     .bind(reason)
     .bind(via_ap)
+    .bind(remove_data)
     .execute(pool)
     .await?;
 

@@ -873,26 +873,32 @@ async fn alpha_modlog(
     let sql = if let Some(cid) = community_id {
         r#"
         SELECT ml.id, ml.action, ml.post_id, ml.post_reply_id, ml.community_id,
-               ml.user_id, ml.target_user_id, ml.reason, ml.created_at,
-               c.name AS community_name, u.user_name AS mod_name
+               ml.user_id, ml.target_user_id, ml.reason, ml.created_at, ml.remove_data,
+               c.name AS community_name, u.user_name AS mod_name,
+               tu.user_name AS target_name
         FROM mod_log ml
         LEFT JOIN community c ON c.id = ml.community_id
         LEFT JOIN "user" u ON u.id = ml.user_id
+        LEFT JOIN "user" tu ON tu.id = ml.target_user_id
         WHERE ml.community_id = $1
         ORDER BY ml.created_at DESC LIMIT $2 OFFSET $3
         "#
     } else {
         r#"
         SELECT ml.id, ml.action, ml.post_id, ml.post_reply_id, ml.community_id,
-               ml.user_id, ml.target_user_id, ml.reason, ml.created_at,
-               c.name AS community_name, u.user_name AS mod_name
+               ml.user_id, ml.target_user_id, ml.reason, ml.created_at, ml.remove_data,
+               c.name AS community_name, u.user_name AS mod_name,
+               tu.user_name AS target_name
         FROM mod_log ml
         LEFT JOIN community c ON c.id = ml.community_id
         LEFT JOIN "user" u ON u.id = ml.user_id
+        LEFT JOIN "user" tu ON tu.id = ml.target_user_id
         ORDER BY ml.created_at DESC LIMIT $1 OFFSET $2
         "#
     };
 
+    let mut site_bans: Vec<Value> = Vec::new();
+    let mut community_bans: Vec<Value> = Vec::new();
     let entries: Vec<Value> = if let Some(cid) = community_id {
         sqlx::query(sql)
             .bind(cid)
@@ -911,6 +917,69 @@ async fn alpha_modlog(
     .map(|r| {
         let action: String = r.get("action");
         let when_: DateTime<Utc> = r.get("created_at");
+        if matches!(action.as_str(), "ban_user" | "unban_user" | "delete_user") {
+            // pyfedi v1.9.8 alpha modlog: ModBan (no community) and
+            // ModBanFromCommunity (with community) are separate top-level lists;
+            // each entry carries `banned`, upstream `remove_data` (NULL for
+            // legacy rows), moderator and target person stubs.
+            let moderator_id: Option<i64> = r.get("user_id");
+            let target_id: Option<i64> = r.get("target_user_id");
+            let when_s = when_.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            let remove_data: Option<bool> = r
+                .try_get::<Option<bool>, _>("remove_data")
+                .ok()
+                .flatten();
+            let moderator = r
+                .try_get::<Option<String>, _>("mod_name")
+                .ok()
+                .flatten()
+                .map(|name| json!({"id": moderator_id, "name": name}));
+            let banned_person = target_id.map(|id| {
+                json!({
+                    "id": id,
+                    "name": r.try_get::<Option<String>, _>("target_name").ok().flatten(),
+                })
+            });
+            let community_id_row: Option<i64> = r.get("community_id");
+            let is_community_ban =
+                community_id_row.is_some() && action != "delete_user";
+            if is_community_ban {
+                community_bans.push(json!({
+                    "mod_ban_from_community": {
+                        "id": r.get::<i64, _>("id"),
+                        "mod_person_id": moderator_id,
+                        "other_person_id": target_id,
+                        "community_id": community_id_row,
+                        "reason": r.get::<Option<String>, _>("reason"),
+                        "banned": action == "ban_user",
+                        "when_": when_s,
+                        "remove_data": remove_data,
+                    },
+                    "moderator": moderator,
+                    "community": r
+                        .try_get::<Option<String>, _>("community_name")
+                        .ok()
+                        .flatten()
+                        .map(|name| json!({"id": community_id_row, "name": name})),
+                    "banned_person": banned_person,
+                }));
+            } else {
+                site_bans.push(json!({
+                    "mod_ban": {
+                        "id": r.get::<i64, _>("id"),
+                        "mod_person_id": moderator_id,
+                        "other_person_id": target_id,
+                        "reason": r.get::<Option<String>, _>("reason"),
+                        "banned": action != "unban_user",
+                        "when_": when_s,
+                        "remove_data": remove_data,
+                    },
+                    "moderator": moderator,
+                    "banned_person": banned_person,
+                }));
+            }
+            return json!(null);
+        }
         let key = match action.as_str() {
             "remove_post" => "mod_remove_post",
             "remove_comment" => "mod_remove_comment",
@@ -982,6 +1051,12 @@ async fn alpha_modlog(
             resp[top].as_array_mut().unwrap().push(e);
         }
     }
+    resp["banned"] = json!(site_bans);
+    resp["banned_from_community"] = json!(community_bans);
+    // pyfedi returns an empty list here; keep the key so clients that index
+    // every ModlogView field do not KeyError.
+    resp["transferred_to_community"] = json!([]);
+    resp["added"] = json!([]);
     Ok(Json(resp))
 }
 
@@ -1544,6 +1619,18 @@ async fn community_moderate_ban(
     if !is_mod_or_owner(&pool, auth.user_id, community_id).await? {
         return Err(AppError::Forbidden("Moderator privileges required".into()));
     }
+    // pyfedi v1.9.8 (`post_community_moderate_ban` / `ban_user` guard):
+    // moderators and owners of the community cannot be banned.
+    let target_role: Option<i32> = sqlx::query_scalar(
+        "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
+    )
+    .bind(person_id)
+    .bind(community_id)
+    .fetch_optional(&pool)
+    .await?;
+    if target_role.unwrap_or(0) >= 2 {
+        return Err(AppError::api_bad_request("Cannot ban a moderator"));
+    }
     // One definition of the effect: the same function the inbound `Block` calls. `initiator_id` is
     // written here too, so the ban list can name who did it and a remote `Undo` can tell whether
     // the ban it is being asked to lift is its own.
@@ -1554,6 +1641,18 @@ async fn community_moderate_ban(
         auth.user_id,
         body.reason.as_deref(),
         body.expires_at,
+    )
+    .await?;
+    crate::modlog::add_modlog_entry(
+        &pool,
+        "ban_user",
+        None,
+        None,
+        Some(community_id),
+        Some(auth.user_id),
+        Some(person_id),
+        body.reason.as_deref(),
+        false,
     )
     .await?;
     Ok(Json(json!({"banned": true})))
@@ -1576,6 +1675,18 @@ async fn community_moderate_unban(
     // A moderator of this community may lift any ban in it, whoever imposed it (`None`), which is
     // what the local route has always done; only the remote `Undo` is restricted to its own ban.
     crate::community::lift_community_ban(&pool, person_id, community_id, None).await?;
+    crate::modlog::add_modlog_entry(
+        &pool,
+        "unban_user",
+        None,
+        None,
+        Some(community_id),
+        Some(auth.user_id),
+        Some(person_id),
+        None,
+        false,
+    )
+    .await?;
     Ok(Json(json!({"banned": false})))
 }
 
