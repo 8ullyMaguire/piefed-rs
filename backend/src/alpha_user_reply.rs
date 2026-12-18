@@ -212,7 +212,11 @@ struct RegisterBody {
 
 #[derive(Deserialize)]
 struct NotificationStateBody {
+    /// Upstream `notif_id`; the port historically called it `id`.
+    #[serde(alias = "notif_id")]
     id: Option<i64>,
+    /// Upstream `read_state`; the port historically called it `state`.
+    #[serde(alias = "read_state")]
     state: Option<bool>,
 }
 
@@ -1021,6 +1025,230 @@ async fn save_user_settings(
     Ok(Json(json!({"ok": "ok"})))
 }
 
+/// `reply_view(..., variant=1)` (app/api/alpha/views.py:781): the flat comment
+/// model used for notification `comment` fields and mention payloads.
+async fn reply_variant1(pool: &PgPool, comment_id: i64) -> AppResult<Value> {
+    use chrono::SecondsFormat;
+    let r = sqlx::query(
+        r#"
+        SELECT id, user_id, post_id, community_id, body, deleted, answer,
+               emoji_reactions, distinguished, replies_enabled, created_at,
+               posted_at, edited_at, ap_id, instance_id, language_id,
+               COALESCE(array_to_string(path, '.'), '') AS path,
+               COALESCE(deleted_by, 0) AS deleted_by
+        FROM post_reply WHERE id = $1
+        "#,
+    )
+    .bind(comment_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("comment".into()))?;
+    let deleted: bool = r.get::<Option<bool>, _>("deleted").unwrap_or(false);
+    let deleted_by: i64 = r.get("deleted_by");
+    let user_id: Option<i64> = r.get("user_id");
+    let mut body = r.get::<Option<String>, _>("body").unwrap_or_default();
+    let mut removed = false;
+    if deleted {
+        if deleted_by != 0 && Some(deleted_by) != user_id {
+            removed = true;
+        } else {
+            body = String::new();
+        }
+    }
+    let posted = r
+        .get::<Option<DateTime<Utc>>, _>("posted_at")
+        .or_else(|| r.get::<Option<DateTime<Utc>>, _>("created_at"))
+        .map(|d| d.to_rfc3339_opts(SecondsFormat::Micros, true))
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));
+    let ap_id: String = r
+        .get::<Option<String>, _>("ap_id")
+        .unwrap_or_else(|| format!("{}/comment/{}", ap_base(), comment_id));
+    let replies_enabled: bool = r.get::<Option<bool>, _>("replies_enabled").unwrap_or(true);
+    let mut v = json!({
+        "id": comment_id,
+        "user_id": user_id,
+        "post_id": r.get::<i64, _>("post_id"),
+        "body": body,
+        "deleted": deleted && !removed,
+        "answer": r.get::<Option<bool>, _>("answer").unwrap_or(false),
+        "emoji_reactions": r.get::<Option<Value>, _>("emoji_reactions").unwrap_or_else(|| json!({})),
+        "published": posted,
+        "ap_id": ap_id,
+        "local": r.get::<Option<i64>, _>("instance_id").is_none(),
+        "language_id": r.get::<Option<i64>, _>("language_id").unwrap_or(0),
+        "distinguished": r.get::<Option<bool>, _>("distinguished").unwrap_or(false),
+        "locked": !replies_enabled,
+        "removed": removed,
+        "repliesEnabled": replies_enabled,
+        "path": r.get::<String, _>("path"),
+    });
+    if let Some(edited) = r.get::<Option<DateTime<Utc>>, _>("edited_at") {
+        v["updated"] = json!(edited.to_rfc3339_opts(SecondsFormat::Micros, true));
+    }
+    Ok(v)
+}
+
+async fn attach_notification_post(
+    pool: &PgPool,
+    item: &mut Value,
+    pid: i64,
+    viewer: i64,
+) -> AppResult<bool> {
+    let row = match crate::alpha_post_pm::fetch_post_row(pool, pid).await {
+        Ok(r) => r,
+        Err(AppError::NotFound(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let post = crate::alpha_post_pm::post_json(&row);
+    let cid = row.get::<Option<i64>, _>("community_id");
+    item["post"] = post.clone();
+    item["post_id"] = json!(pid);
+    item["notif_body"] = json!(post.get("body").and_then(|b| b.as_str()).unwrap_or(""));
+    if let Some(cid) = cid {
+        item["community"] = crate::alpha_site_comm::community_view(pool, cid, Some(viewer))
+            .await
+            .unwrap_or(Value::Null);
+    }
+    Ok(true)
+}
+
+/// `_process_notification_item` (app/api/alpha/utils/user.py:738): build the
+/// nested author/post/community/comment views each subtype advertises. Returns
+/// None for an unsupported type or a row whose referenced entity vanished —
+/// callers skip those exactly like upstream skips AttributeError.
+async fn notification_item_json(
+    pool: &PgPool,
+    r: &sqlx::postgres::PgRow,
+    viewer: i64,
+) -> AppResult<Option<Value>> {
+    use chrono::SecondsFormat;
+
+    let notif_id: i64 = r.get("id");
+    let notif_type: Option<i32> = r.get("notif_type");
+    let subtype: Option<String> = r.get("subtype");
+    let read: bool = r.get::<Option<bool>, _>("read").unwrap_or(false);
+    let created_at: Option<DateTime<Utc>> = r.get("created_at");
+    let published = created_at
+        .map(|d| d.to_rfc3339_opts(SecondsFormat::Micros, true))
+        .unwrap_or_else(|| {
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        });
+    let targets: Value = r
+        .get::<Option<Value>, _>("targets")
+        .unwrap_or_else(|| json!({}));
+    let author_id: Option<i64> = r.get("author_id");
+
+    let target_i64 = |key: &str| -> Option<i64> {
+        targets
+            .get(key)
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+    };
+    let comment_id = target_i64("comment_id");
+    let mut post_id = target_i64("post_id");
+    if post_id.is_none() {
+        if let Some(cid) = comment_id {
+            post_id = sqlx::query_scalar("SELECT post_id FROM post_reply WHERE id = $1")
+                .bind(cid)
+                .fetch_optional(pool)
+                .await?;
+        }
+    }
+
+    // The port historically exposed a flat row; keep those aliases and add
+    // the upstream nested fields.
+    let mut item = json!({
+        "notif_id": notif_id,
+        "notif_type": notif_type,
+        "notif_subtype": subtype,
+        "status": if read { "Read" } else { "Unread" },
+        "published": published,
+        "id": notif_id,
+        "title": r.get::<Option<String>, _>("title"),
+        "url": r.get::<Option<String>, _>("url"),
+        "read": read,
+        "notification_type": notif_type,
+    });
+    let nt = notif_type.unwrap_or(-1);
+    let needs_author = |nt: i32| matches!(nt, 0..=6);
+    if !needs_author(nt) {
+        return Ok(None);
+    }
+    let Some(author_id) = author_id else {
+        return Ok(None);
+    };
+    let author = match fetch_person(pool, author_id).await {
+        Ok(a) => a,
+        Err(AppError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+
+    match nt {
+        0 | 1 | 2 | 5 => {
+            let Some(pid) = post_id else { return Ok(None) };
+            item["author"] = author;
+            if !attach_notification_post(pool, &mut item, pid, viewer).await? {
+                return Ok(None);
+            }
+            if nt == 1 {
+                if let Some(cid) = target_i64("community_id") {
+                    item["community"] =
+                        crate::alpha_site_comm::community_view(pool, cid, Some(viewer)).await?;
+                }
+            }
+        }
+        3 => {
+            let (Some(pid), Some(cid)) = (post_id, comment_id) else {
+                return Ok(None);
+            };
+            let comment = reply_variant1(pool, cid).await?;
+            let body = comment["body"].as_str().unwrap_or("").to_string();
+            item["author"] = author;
+            if !attach_notification_post(pool, &mut item, pid, viewer).await? {
+                return Ok(None);
+            }
+            item["comment"] = comment;
+            item["comment_id"] = json!(cid);
+            item["notif_body"] = json!(body);
+        }
+        4 => {
+            let (Some(pid), Some(cid)) = (post_id, comment_id) else {
+                return Ok(None);
+            };
+            let comment = reply_variant1(pool, cid).await?;
+            let body = comment["body"].as_str().unwrap_or("").to_string();
+            item["author"] = author;
+            if !attach_notification_post(pool, &mut item, pid, viewer).await? {
+                return Ok(None);
+            }
+            item["comment"] = comment;
+            item["comment_view"] = comment_view(pool, cid, Some(viewer)).await?;
+            item["comment_id"] = json!(cid);
+            item["notif_body"] = json!(body);
+        }
+        6 => match subtype.as_deref() {
+            Some("post_mention") => {
+                let Some(pid) = post_id else { return Ok(None) };
+                item["author"] = author;
+                if !attach_notification_post(pool, &mut item, pid, viewer).await? {
+                    return Ok(None);
+                }
+            }
+            Some("comment_mention") => {
+                let Some(cid) = comment_id else { return Ok(None) };
+                let comment = reply_variant1(pool, cid).await?;
+                let body = comment["body"].as_str().unwrap_or("").to_string();
+                item["author"] = author;
+                item["comment"] = comment;
+                item["comment_id"] = json!(cid);
+                item["notif_body"] = json!(body);
+            }
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    }
+    Ok(Some(item))
+}
+
 async fn user_notifications(
     State(pool): State<PgPool>,
     auth: AuthUser,
@@ -1039,7 +1267,7 @@ async fn user_notifications(
     };
     let sql = format!(
         r#"
-        SELECT id, title, url, read, created_at, notif_type, subtype
+        SELECT id, title, url, read, created_at, notif_type, subtype, author_id, targets
         FROM notification
         WHERE user_id = $1
           AND notif_type = ANY($2)
@@ -1057,24 +1285,12 @@ async fn user_notifications(
         .fetch_all(&pool)
         .await?;
     let has_more = rows.len() as i64 > max;
-    let items: Vec<Value> = rows
-        .iter()
-        .take(max as usize)
-        .map(|r| {
-            json!({
-                "id": r.get::<i64, _>("id"),
-                "title": r.get::<Option<String>, _>("title"),
-                "url": r.get::<Option<String>, _>("url"),
-                "read": r.get::<bool, _>("read"),
-                "published": r
-                    .get::<DateTime<Utc>, _>("created_at")
-                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-                "notification_type": r.get::<Option<i32>, _>("notif_type"),
-                "notif_type": r.get::<Option<i32>, _>("notif_type"),
-                "notif_subtype": r.get::<Option<String>, _>("subtype"),
-            })
-        })
-        .collect();
+    let mut items: Vec<Value> = Vec::new();
+    for r in rows.iter().take(max as usize) {
+        if let Some(item) = notification_item_json(&pool, r, auth.user_id).await? {
+            items.push(item);
+        }
+    }
     let (total, unread): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE read = FALSE) FROM notification WHERE user_id = $1",
     )
@@ -1085,7 +1301,7 @@ async fn user_notifications(
         .bind(auth.user_id)
         .fetch_one(&pool)
         .await?;
-    let next_page = if has_more { Some(page + 1) } else { None };
+    let next_page = if has_more { Some((page + 1).to_string()) } else { None };
     Ok(Json(json!({
         "counts": {"unread": unread, "read": total - unread, "total": total},
         "items": items,
@@ -1102,7 +1318,7 @@ async fn user_notification_state(
 ) -> AppResult<Json<Value>> {
     let id = body
         .id
-        .ok_or_else(|| AppError::Validation("id required".into()))?;
+        .ok_or_else(|| AppError::Validation("notif_id required".into()))?;
     let read = body.state.unwrap_or(true);
     sqlx::query("UPDATE notification SET read = $1 WHERE id = $2 AND user_id = $3")
         .bind(read)
@@ -1110,7 +1326,23 @@ async fn user_notification_state(
         .bind(auth.user_id)
         .execute(&pool)
         .await?;
-    Ok(Json(json!({"ok": "ok"})))
+    let row = sqlx::query(
+        r#"
+        SELECT id, title, url, read, created_at, notif_type, subtype, author_id, targets
+        FROM notification WHERE id = $1 AND user_id = $2
+        "#,
+    )
+    .bind(id)
+    .bind(auth.user_id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("notification".into()))?;
+    let item = notification_item_json(&pool, &row, auth.user_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::api_bad_request("This notification type is currently unsupported in the api")
+        })?;
+    Ok(Json(item))
 }
 
 async fn user_notifications_count(

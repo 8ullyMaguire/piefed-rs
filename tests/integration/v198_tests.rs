@@ -1893,3 +1893,114 @@ async fn v198_email_verification_token_link_verifies_once_and_rotates() {
 
     set_registration_settings(&db, "Open", None, false, false).await;
 }
+
+#[tokio::test]
+async fn v198_notifications_return_nested_views_and_accept_upstream_state_keys() {
+    let db = pool().await;
+    let client = client();
+    let (viewer_id, viewer_token) = register(&client, &db, "v198notv").await;
+    let (author_id, author_token) = register(&client, &db, "v198nota").await;
+    let community_id = create_community(&client, &author_token).await;
+    let post_id = create_post(&client, &author_token, community_id).await;
+    let reply_id = create_reply(&client, &author_token, post_id).await;
+
+    let reply_notif: i64 = sqlx::query_scalar(
+        r#"INSERT INTO notification (title, url, user_id, author_id, notif_type, subtype, targets)
+           VALUES ('reply', '/c/1/post/1', $1, $2, 4, 'new_reply',
+                   jsonb_build_object('post_id', $3::bigint, 'comment_id', $4::bigint))
+           RETURNING id"#,
+    )
+    .bind(viewer_id)
+    .bind(author_id)
+    .bind(post_id)
+    .bind(reply_id)
+    .fetch_one(&db)
+    .await
+    .expect("insert reply notification");
+    let community_notif: i64 = sqlx::query_scalar(
+        r#"INSERT INTO notification (title, url, user_id, author_id, notif_type, subtype, targets)
+           VALUES ('community post', '/c/1/post/1', $1, $2, 1, 'new_post',
+                   jsonb_build_object('post_id', $3::bigint, 'community_id', $4::bigint))
+           RETURNING id"#,
+    )
+    .bind(viewer_id)
+    .bind(author_id)
+    .bind(post_id)
+    .bind(community_id)
+    .fetch_one(&db)
+    .await
+    .expect("insert community notification");
+    let mention_notif: i64 = sqlx::query_scalar(
+        r#"INSERT INTO notification (title, url, user_id, author_id, notif_type, subtype, targets)
+           VALUES ('mention', '/c/1/post/1', $1, $2, 6, 'comment_mention',
+                   jsonb_build_object('comment_id', $3::bigint))
+           RETURNING id"#,
+    )
+    .bind(viewer_id)
+    .bind(author_id)
+    .bind(reply_id)
+    .fetch_one(&db)
+    .await
+    .expect("insert mention notification");
+
+    let resp = client
+        .get(format!("{}/api/alpha/user/notifications?status=All", base_url()))
+        .header("Authorization", format!("Bearer {viewer_token}"))
+        .send()
+        .await
+        .expect("notifications list");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let items = body["items"].as_array().expect("items");
+    let reply_item = items
+        .iter()
+        .find(|i| i["notif_id"] == json!(reply_notif))
+        .unwrap_or_else(|| panic!("reply notification missing in {body}"));
+    assert_eq!(reply_item["notif_type"], json!(4));
+    assert_eq!(reply_item["notif_subtype"], json!("new_reply"));
+    assert_eq!(reply_item["status"], json!("Unread"));
+    assert_eq!(reply_item["author"]["id"], json!(author_id));
+    assert_eq!(reply_item["post"]["id"], json!(post_id));
+    assert_eq!(reply_item["comment"]["id"], json!(reply_id));
+    assert_eq!(reply_item["comment"]["post_id"], json!(post_id));
+    assert!(reply_item["comment_view"]["comment"].is_object(), "{reply_item}");
+    assert_eq!(reply_item["notif_body"], json!(reply_item["comment"]["body"]));
+    assert!(reply_item["published"].as_str().unwrap().ends_with('Z'));
+
+    let comm_item = items
+        .iter()
+        .find(|i| i["notif_id"] == json!(community_notif))
+        .unwrap_or_else(|| panic!("community notification missing in {body}"));
+    assert_eq!(comm_item["notif_type"], json!(1));
+    assert_eq!(comm_item["community"]["community"]["id"], json!(community_id));
+    assert_eq!(comm_item["post"]["id"], json!(post_id));
+    assert_eq!(comm_item["author"]["id"], json!(author_id));
+
+    let mention_item = items
+        .iter()
+        .find(|i| i["notif_id"] == json!(mention_notif))
+        .unwrap_or_else(|| panic!("mention notification missing in {body}"));
+    assert_eq!(mention_item["notif_subtype"], json!("comment_mention"));
+    assert_eq!(mention_item["comment"]["id"], json!(reply_id));
+    assert_eq!(mention_item["comment_id"], json!(reply_id));
+    assert_eq!(mention_item["notif_body"], json!(mention_item["comment"]["body"]));
+
+    // Upstream request keys `notif_id` / `read_state`; response is the item.
+    let resp = client
+        .put(format!("{}/api/alpha/user/notification_state", base_url()))
+        .header("Authorization", format!("Bearer {viewer_token}"))
+        .json(&json!({"notif_id": reply_notif, "read_state": true}))
+        .send()
+        .await
+        .expect("notification state");
+    assert_eq!(resp.status().as_u16(), 200);
+    let state_body: Value = resp.json().await.unwrap();
+    assert_eq!(state_body["notif_id"], json!(reply_notif));
+    assert_eq!(state_body["status"], json!("Read"), "{state_body}");
+    let read: bool = sqlx::query_scalar("SELECT read FROM notification WHERE id = $1")
+        .bind(reply_notif)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(read);
+}

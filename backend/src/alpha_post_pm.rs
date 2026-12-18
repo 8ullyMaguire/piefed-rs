@@ -231,7 +231,7 @@ async fn comment_view(pool: &PgPool, comment_id: i64) -> AppResult<serde_json::V
 }
 
 /// Build a post JSON object from a post row (pyfedi GetPostResponse shape).
-fn post_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
+pub(crate) fn post_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
     use sqlx::Row;
     let id: i64 = r.get("id");
     let community_id: Option<i64> = r.get("community_id");
@@ -289,7 +289,7 @@ fn post_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
 }
 
 /// Fetch a post row by id (deleted posts still returned for mod views).
-async fn fetch_post_row(pool: &PgPool, post_id: i64) -> AppResult<sqlx::postgres::PgRow> {
+pub(crate) async fn fetch_post_row(pool: &PgPool, post_id: i64) -> AppResult<sqlx::postgres::PgRow> {
     use sqlx::Row;
     let row = sqlx::query(
         r#"

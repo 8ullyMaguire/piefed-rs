@@ -264,7 +264,7 @@ fn community_view_json(
 }
 
 /// Build a pyfedi CommunityView for a community id (or None if missing).
-async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -> AppResult<Value> {
+pub(crate) async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -> AppResult<Value> {
     let row = sqlx::query(
         r#"
         SELECT c.id, c.name, c.title, c.description, c.nsfw, c.nsfl,
