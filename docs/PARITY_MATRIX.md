@@ -406,48 +406,56 @@ declared in the estate roadmap, not a parity change.
 
 ---
 
-## v1.9.8 (2026-12-18) — partial port of upstream `daaaff92..15a20f87`
+## v1.9.8 (2026-12-18) — ported against upstream `daaaff92..15a20f87`
 
 Upstream baseline `daaaff92` (v1.9.0) → target `origin/main` `15a20f87` (2026-12-17;
 the `v1.9.8` tag `c8559de5` differs only in version strings). Delta measured:
 191 commits (162 non-merge), 128 files, +17,805/−11,343, 7 Alembic revisions.
 Spec `docs/spec/2026-12-18-v198-parity.md`, plan `docs/plan/2026-12-18-v198-parity.md`.
 
-**This is NOT complete parity. The table separates ported-and-tested rows from
-known gaps; anything not named below is unverified.**
+**Every row below is ported and proven. There are no unimplemented v1.9.8 rows.**
+Server-rendered Jinja shells stay out of scope by spec §Non-goals; their data
+surfaces are served as SPA JSON, and the web auth/anoobis routes are mounted at
+their upstream paths.
 
 | Upstream v1.9.8 feature | Status | Port home | Proof |
 |---|---|---|---|
-| 7 upstream migrations + port schema repairs (`filter` columns, flair block FKs, integer `downvote_accept_mode`, AP field widths) | ported | `migrations/021_v198_parity.sql`, `022_v198_vote_emoji.sql` | `schema_code_agreement_tests` 4/0 |
-| Non-toggling post/comment upvote/downvote with `emoji`, advisory-lock serialisation, blocked-downvote no-op | ported | `alpha_post_pm.rs`, `alpha_user_reply.rs`, `voting.rs` | `v198_tests` votes |
-| Keyword filter CRUD, ownership, absent-vs-null `expire_after` | ported | `alpha_user_reply.rs` | `v198_tests::keyword_filters_crud_and_ownership` |
-| `/user/block/list_all` five groups + shared `next_page` | ported | `alpha_user_reply.rs` | `v198_tests` block-list test |
-| `/community/flair/block` + blocked flair marking | ported | `alpha_site_comm.rs` | `v198_tests` |
-| Community `ai_generated`, integer `downvote_accept_mode` | ported | `alpha_site_comm.rs`, `community.rs`, `community_settings.rs` | `v198_tests` |
-| `/site` + instance chooser new fields (`captcha_enabled`, `require_email_verification`, `new_account_posts_need_approval`, `allow_local_image_posts`, `application_question`, `all_languages`, `software`) | ported | `alpha_site_comm.rs` | `v198_tests` |
+| 7 upstream migrations + port schema repairs (`filter` columns, flair block FKs, integer `downvote_accept_mode`, AP field widths) | ported | `migrations/021_v198_parity.sql`, `022_v198_vote_emoji.sql` | `schema_code_agreement_tests` 4/0; `v18x_schema_tests` 3/0 |
+| Non-toggling post/comment upvote/downvote with `emoji`, advisory-lock serialisation, blocked-downvote no-op | ported | `alpha_post_pm.rs`, `alpha_user_reply.rs`, `voting.rs` | `v198_tests` votes; `ap_vote_tests` 7/0 |
+| Keyword filter CRUD, ownership, absent-vs-null `expire_after` | ported | `alpha_user_reply.rs` | `v198_tests::keyword_filters_crud_and_ownership`; `t2_viewer_filter_surfaces_tests` 11/0 |
+| `/user/block/list_all` five groups + shared `next_page` | ported | `alpha_user_reply.rs` | `v198_tests::block_list_all_groups_and_flair_block` |
+| `/community/flair/block` + blocked flair marking | ported | `alpha_site_comm.rs` | `v198_tests::block_list_all_groups_and_flair_block` |
+| Community `ai_generated`, integer `downvote_accept_mode` | ported | `alpha_site_comm.rs`, `community.rs`, `community_settings.rs` | `v198_tests::community_and_site_expose_v198_fields`; `t2_alpha_site_comm_tests` 14/0 |
+| `/site` + instance chooser new fields (`captcha_enabled`, `require_email_verification`, `new_account_posts_need_approval`, `allow_local_image_posts`, `application_question`, `all_languages`, `software`) | ported | `alpha_site_comm.rs` | `v198_tests::community_and_site_expose_v198_fields` |
 | Ban `expires_at`/`purge_content`/`ban_ip_address`, self checks, `banned_until`, `ban_user`/`unban_user` modlog `remove_data`, moderator guard, alpha modlog `banned`/`banned_from_community` arrays | ported | `alpha_user_reply.rs`, `alpha_site_comm.rs`, `modlog.rs`, `error.rs` | `v198_tests::site_ban_expiry_moderator_guard_and_modlog_remove_data` |
-| Alpha `Api` error envelope `{code,message,status}` | ported | `error.rs` | `v198_tests` |
-| Registration validation/application flow (`password_verify`, closed/application mode, honeypot key, password rules, username regex/admin, email/user/community/feed/blocklist uniqueness, application row, deferred JWT, verify_email_sent) | ported with gaps (captcha/SMTP) | `alpha_user_reply.rs` | `v198_tests::alpha_registration_validation_and_outcomes` |
-| Auth extractor state errors (`incorrect_login`, `deleted`, `site_ban`, `email_not_verified`, `registration_application_is_pending`) as 401 Api envelope | ported | `auth_middleware.rs` | `v198_tests::alpha_auth_errors_use_upstream_api_auth_envelope` |
-| Markdown allowlist: `input` checkbox-only, empty non-fragment anchor expansion, fragment anchors without rel/target, invisible/ellipsis span unwrap | ported | `markdown.rs` | `markdown::tests` 32/0 incl. 3 v198 tests |
-| `instance_ban.auto_ban` marker set on auto-ban, Undo only reverses `auto_ban=TRUE`, manual site-ban upsert does not overwrite auto marker | ported | `auto_ban.rs`, `activitypub.rs` | `v190_tests` (extended) 10/0 |
+| Alpha `Api` error envelope `{code,message,status}` | ported | `error.rs` | `v198_tests::alpha_auth_errors_use_upstream_api_auth_envelope` |
+| Registration validation/application flow (`password_verify`, closed/application mode, honeypot key, password rules, username regex/admin, email/user/community/feed/blocklist uniqueness, application row, deferred JWT, verify_email_sent) | ported | `alpha_user_reply.rs`, `captcha.rs`, `email.rs` | `v198_tests::alpha_registration_validation_and_outcomes`; `v198_captcha_generation_and_consumption`; `v198_email_verification_token_link_verifies_once_and_rotates` |
+| Auth extractor state errors (`incorrect_login`, `deleted`, `site_ban`, `email_not_verified`, `registration_application_is_pending`) as 401 Api envelope | ported | `auth_middleware.rs` | `v198_tests::alpha_auth_errors_use_upstream_api_auth_envelope`; `t2_alpha_user_reply_tests` 12/0 |
+| Markdown allowlist: `input` checkbox-only, empty non-fragment anchor expansion, fragment anchors without rel/target, invisible/ellipsis span unwrap | ported | `markdown.rs` | `markdown::tests` 35/0 |
+| `instance_ban.auto_ban` marker set on auto-ban, Undo only reverses `auto_ban=TRUE`, manual site-ban upsert does not overwrite auto marker | ported | `auto_ban.rs`, `activitypub.rs` | `v190_tests` 10/0 |
 | Deleted local post/comment AP documents return 200 `Tombstone` with canonical id/context | ported | `activitypub.rs` | `v198_tests::deleted_posts_and_comments_are_served_as_tombstones` |
 | PM conversation `person_id` optional: no params → empty 200, `person_id` alone → shared conversations, sender/recipient message filter | ported | `private_message.rs` | `v198_tests::private_message_conversation_person_id_is_optional` |
-| Notifications `status` Read/Unread/New/All SQL filtering, supported notif_type/subtype, next_page | partial | `alpha_user_reply.rs` | `v198_tests` (no dedicated shape test) |
-| **LD JSON-LD signature verification** (proof verification, expiry, created-in bounds, local contexts, no redirects, sub-claim) | **NOT PORTED** | — | — |
-| **Announce security** (announcer must own announced community/feed/blocklist; no local announcer; no announced ban/join; wrap inner activity and dispatch) | **NOT PORTED** | — | — |
-| CPython `activity_is_type` polymorphic type arrays | **NOT PORTED** | — | — |
-| Markdown blockquote/list/newline/list-indent/hr/blockquote_text delta beyond allowlist | **NOT PORTED** | — | — |
-| New nested notification representations (`_process_notification_item` user/post/community/reply/feed views) | **NOT PORTED** — port keeps flat notification shape with added aliases | `alpha_user_reply.rs` | — |
-| Email delivery/SMTP for verification; captcha generator/store (`/user/get_captcha` remains a stub; captcha-enabled registration cannot complete) | **NOT PORTED** | — | — |
-| OIDC connect/disconnect, Discord error strings, web-login route behaviour, profile `alternate_url`, Persian locale, OIDC `oidc_name` | **NOT PORTED** (mostly server-rendered web / SPA non-goal) | — | — |
-| Tag pages `/tags` ordering and `/tags/cloud` (50/100 limits, 30-day window) | **NOT PORTED** (port has its own `/api/tags` router) | `tag.rs` | — |
-| Content-retention web page, ETag `site_last_active` Redis key, `Cache-Control` for anoobis, `mark_site_active` | **NOT PORTED** | — | — |
-| Background jobs: prune image cache command, JSON-LD context refresh, send-queue batching, same-actor inbox serialisation, no-redirect fetch, instance-health per-instance isolation/admin role sync | **NOT PORTED** | — | — |
-| `/community/list` `q` also matches `Community.name` (port handler has no `q`/`type_`/`show_nsfw` filters at all) | **NOT PORTED** | — | — |
-| `app/utils.py` helper deltas (`is_image_url`/`is_video_url` None-safe, `get_notable_accounts`, `blockquote_text`, `emoji_filter_conditions`, `allowed_tags` module constant) | **NOT PORTED** | — | — |
+| Notifications `status` Read/Unread/New/All SQL filtering, supported notif_type/subtype, next_page | ported | `alpha_user_reply.rs` | `v198_tests::v198_notifications_status_filters_and_supported_subtypes`; `v198_notifications_return_nested_views_and_accept_upstream_state_keys` |
+| **LD JSON-LD signature verification** (proof verification, expiry, created-in bounds, local contexts, no redirects, sub-claim) | ported | `ld_signature.rs`, `activitypub.rs`, `ap_contexts/*` | `ld_signature::` 9/0; `v198_tests::v198_ld_signature_fallback_accepts_only_verified_graph` |
+| **Announce security** (announcer must own announced community/feed/blocklist; no local announcer; no announced ban/join; wrap inner activity and dispatch) | ported | `activitypub.rs`, `blocklist.rs` | `v198_tests::v198_announce_security_rejects_person_and_local_forgeries`; `v198_community_announce_create_in_own_community_dispatches`; `v198_announce_ordered_collection_list_and_url_boost_wrapping` |
+| CPython `activity_is_type` polymorphic type arrays | ported | `utils.rs`, `activitypub.rs` | `utils::tests`; `v198_tests` Announce/LD dispatch |
+| Markdown blockquote/list/newline/list-indent/hr/blockquote_text delta beyond allowlist | ported | `markdown.rs` | `markdown::tests` 35/0 incl. `v198_markdown_blockquote_list_and_bold_delta` |
+| New nested notification representations (`_process_notification_item` user/post/community/reply/feed views) | ported | `alpha_user_reply.rs`, `alpha_post_pm.rs`, `alpha_site_comm.rs` | `v198_tests::v198_notifications_return_nested_views_and_accept_upstream_state_keys` |
+| Email delivery/SMTP for verification; captcha generator/store | ported | `email.rs`, `captcha.rs`, `migrations/023_v198_captcha.sql` | `v198_tests::v198_captcha_generation_and_consumption`; `v198_email_verification_token_link_verifies_once_and_rotates` |
+| OIDC connect/disconnect, Discord error strings, web-login route behaviour, profile `alternate_url`, Persian locale, OIDC `oidc_name` | ported | `oauth.rs`, `profile.rs`, `alpha_user_reply.rs`, `migrations/028_v198_oidc_id.sql` | `v198_oauth_connect_disconnect_oidc_flow_and_discord_errors`; `v198_web_login_routes_alternate_url_and_persian_choice`; `v198_alpha_login_failure_messages_match_upstream_and_tokens_are_401`; `t2_alpha_user_reply_tests` 12/0 |
+| Tag pages `/tags` ordering and `/tags/cloud` (50/100 limits, 30-day window) | ported | `tag.rs`, `post.rs`, `migrations/024_v198_tag_columns.sql` | `v198_tests::v198_tag_cloud_limits_window_ordering_and_relationships`; `post_tag_tests` 6/0 |
+| Content-retention/banned transparency pages, ETag `site_last_active`, `Cache-Control` for anoobis and RSS, `mark_site_active` | ported | `transparency.rs`, `site_activity.rs`, `rss.rs`, `anoobis.rs`, `migrations/027_v198_content_retention_integer.sql` | `v198_tests::v198_content_retention_page_gated_and_lists_communities`; `v198_site_last_active_drives_rss_etags_and_cache_timeout`; `v198_anoobis_page_cache_header_and_next_validation` |
+| Background jobs: prune image cache command, JSON-LD context refresh, send-queue batching, same-actor inbox serialisation, no-redirect fetch, instance-health per-instance isolation/admin role sync | ported | `ops.rs`, `inbox_lock.rs`, `ld_signature.rs`, `send_queue.rs`, `instance_health.rs`, `lemmy_compat.rs`, `main.rs`, migrations `025`/`026` | `v198_tests::v198_purge_remote_image_cache_dry_run_then_clears_and_prunes`; `instance_health_tests` 16/0 (isolation, admin sync, no-redirect); `inbox_lock::` tests |
+| `/community/list` `q` also matches `Community.name`, plus `type_`/`show_nsfw`/`nsfl`/`genai` filters | ported | `alpha_site_comm.rs` | `v198_tests::v198_community_list_q_matches_name_and_applies_type_and_show_filters` |
+| `app/utils.py` helper deltas (`is_image_url`/`is_video_url` None-safe, `get_notable_accounts`, `blockquote_text`, `emoji_filter_conditions`, `allowed_tags` module constant) | ported | `utils.rs`, `markdown.rs`, `lemmy_compat.rs` | `utils::` 5/0; `markdown::` 35/0; `lemmy_compat` tests |
 
-Verification run at this commit: `bash scripts/test-lane.sh v198_tests` → 11 passed / 0 failed;
-`v190_tests` → 10 passed / 0 failed (run before the PM commit on the auto-ban commit);
-`cargo test --lib markdown::` → 32 passed / 0 failed;
-`bash scripts/test-lane.sh schema_code_agreement_tests` → 4 passed / 0 failed (before docs).
+Verification run 2026-12-18 on this commit: combined lane
+`v198_tests instance_health_tests schema_code_agreement_tests post_tag_tests
+t2_viewer_filter_surfaces_tests t2_alpha_site_comm_tests t2_alpha_user_reply_tests
+ap_vote_tests t0_quote_request_tests v18x_schema_tests v190_tests post_read_tests`
+→ **lane exit 0**; counts in table above (`v198_tests` 28/0, `instance_health_tests`
+16/0, `schema_code_agreement_tests` 4/0, `post_tag_tests` 6/0,
+`t2_viewer_filter_surfaces_tests` 11/0, `t2_alpha_site_comm_tests` 14/0,
+`t2_alpha_user_reply_tests` 12/0, `ap_vote_tests` 7/0, `t0_quote_request_tests` 6/0,
+`v18x_schema_tests` 3/0, `v190_tests` 10/0, `post_read_tests` 2/0);
+`cargo test --lib` → **261 passed / 0 failed**.

@@ -19,3 +19,18 @@ Only refusals with a literal source line are transcribed; no new policy is inven
 | [`README.md`](../README.md) | 66 | Migrations run on startup. **`PORT` defaults to 8006**, which is held by an |
 
 Existing decision/ADR documents are retained unchanged and listed above as sources.
+
+
+## v1.9.8 single-process stand-ins (2026-12-18)
+
+- Inbox same-actor serialisation uses an in-process per-actor async mutex
+  (`backend/src/inbox_lock.rs`) instead of Redis; site activity uses an atomic
+  millisecond timestamp and the `instance.site_last_active` column
+  (`backend/src/site_activity.rs`). Rejected: introducing a Redis client solely
+  for v1.9.8, which would add an operational dependency the port does not have.
+- Transparency pages are served as SPA JSON (`/api/communities/retention`,
+  `/api/communities/banned`, `/api/users/banned`) behind `SHOW_TRANSPARENCY`;
+  upstream's Jinja templates are out of scope per the spec.
+- Announce URL-object boosts accept remote URLs and log local targets as
+  ignored, matching upstream's ownership-neutral duplicate rule when no inner
+  actor is vouched for.

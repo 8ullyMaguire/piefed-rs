@@ -433,7 +433,10 @@ F0431,api,v1.9.8 ApiAuthError state semantics,implemented,docs/PARITY_MATRIX.md#
 F0432,markdown,v1.9.8 allowlist inputs/anchors/invisible spans,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
 F0433,federation,v1.9.8 auto_ban marker semantics + content tombstones,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
 F0434,api,v1.9.8 PM conversation optional person_id,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
-F0435,federation,v1.9.8 LD-signature verification + Announce security,planned,docs/PARITY_MATRIX.md#v198,2026-12-18
-F0436,content,v1.9.8 markdown list/blockquote/newline delta,planned,docs/PARITY_MATRIX.md#v198,2026-12-18
-F0437,ops,v1.9.8 background jobs / site_last_active / inbox serialisation,planned,docs/PARITY_MATRIX.md#v198,2026-12-18
-F0438,api,v1.9.8 nested notification representations + captcha/email/SMTP/OIDC/tag cloud,planned,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0435,federation,v1.9.8 LD-signature verification + Announce security/wrapping,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0436,content,v1.9.8 markdown list/blockquote/newline delta,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0437,ops,v1.9.8 background jobs / site_last_active / inbox serialisation,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0438,api,v1.9.8 nested notifications + captcha/email/SMTP + OIDC/tag cloud,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0439,web,v1.9.8 transparency retention/banned payloads + RSS/site ETag/cache + anoobis,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0440,auth,v1.9.8 OIDC/Discord routes + web login + alternate_url + Persian locale,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0441,api,v1.9.8 community-list q/type/show filters + utils helpers,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
