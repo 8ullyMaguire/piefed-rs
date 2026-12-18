@@ -423,3 +423,17 @@ F0421,plan,Acceptance,planned,docs/plan/2026-11-15-v190-parity.md:132,2026-11-15
 F0422,plan,"Corrections to the plan above, and why",planned,docs/plan/2026-11-15-v190-parity.md:166,2026-11-15
 F0423,plan,Deviations from upstream (each one recorded in the module that carries it),planned,docs/plan/2026-11-15-v190-parity.md:188,2026-11-15
 F0424,plan,Mutation evidence (the tests can fail),planned,docs/plan/2026-11-15-v190-parity.md:208,2026-11-15
+F0425,plan,"v1.9.8 schema/migrations (021,022) and integer downvote_accept_mode",implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0426,api,v1.9.8 non-toggling post/comment votes with emoji,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0427,api,v1.9.8 keyword filters CRUD + ownership,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0428,api,v1.9.8 block list_all + flair block/blocked flag,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0429,api,v1.9.8 site/community fields and modlog remove_data/ban arrays,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0430,api,v1.9.8 registration validation/application flow,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0431,api,v1.9.8 ApiAuthError state semantics,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0432,markdown,v1.9.8 allowlist inputs/anchors/invisible spans,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0433,federation,v1.9.8 auto_ban marker semantics + content tombstones,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0434,api,v1.9.8 PM conversation optional person_id,implemented,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0435,federation,v1.9.8 LD-signature verification + Announce security,planned,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0436,content,v1.9.8 markdown list/blockquote/newline delta,planned,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0437,ops,v1.9.8 background jobs / site_last_active / inbox serialisation,planned,docs/PARITY_MATRIX.md#v198,2026-12-18
+F0438,api,v1.9.8 nested notification representations + captcha/email/SMTP/OIDC/tag cloud,planned,docs/PARITY_MATRIX.md#v198,2026-12-18
