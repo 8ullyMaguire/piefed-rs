@@ -61,6 +61,9 @@ pub struct EditCommunityRequest {
     /// The hashtag a post in this community is composed with (pyfedi:
     /// `form.tags.data = community.default_hashtag`).
     pub default_hashtag: Option<String>,
+    /// pyfedi v1.9.8 `put_community` accepts both (schema EditCommunityRequest).
+    pub ai_generated: Option<bool>,
+    pub downvote_accept_mode: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -940,6 +943,8 @@ pub async fn edit(
             posting_warning = COALESCE($19, posting_warning),
             posting_warning_override = COALESCE($20, posting_warning_override),
             default_hashtag = COALESCE($21, default_hashtag),
+            ai_generated = COALESCE($22, ai_generated),
+            downvote_accept_mode = COALESCE($23, downvote_accept_mode),
             last_active    = NOW()
         WHERE id = $1
         RETURNING id, name, title, description, icon_id, image_id, user_id,
@@ -989,6 +994,8 @@ pub async fn edit(
     .bind(&req.posting_warning)
     .bind(&req.posting_warning_override)
     .bind(&req.default_hashtag)
+    .bind(req.ai_generated)
+    .bind(req.downvote_accept_mode)
     .fetch_optional(&pool)
     .await?
     .ok_or_else(|| AppError::NotFound("Community not found".into()))?;

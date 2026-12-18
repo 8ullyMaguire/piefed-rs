@@ -335,3 +335,332 @@ async fn downvote_refused_by_community_mode_is_a_noop() {
         .expect("post score");
     assert_eq!(score, 0);
 }
+
+#[tokio::test]
+async fn keyword_filters_crud_and_ownership() {
+    let db = pool().await;
+    let client = client();
+    let (_a, owner_token) = register(&client, &db, "v198fa").await;
+    let (_b, other_token) = register(&client, &db, "v198fb").await;
+    let base = format!("{}/api/alpha", base_url());
+
+    let resp = client
+        .post(format!("{base}/user/filter"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({
+            "title": "spoilers",
+            "filter_home": true,
+            "filter_posts": true,
+            "filter_replies": false,
+            "hide_type": "Hide",
+            "expire_after": "2030-01-02",
+            "keywords": "spoiler\nleak"
+        }))
+        .send()
+        .await
+        .expect("create filter");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "create filter ({status}): {body}");
+    let filter_id = body["id"].as_i64().expect("filter id");
+    assert_eq!(body["hide_type"], "Hide");
+    assert_eq!(body["expire_after"], "2030-01-02");
+    assert_eq!(body["filter_replies"], false);
+
+    // List is ordered by title and carries the same shape.
+    let list: Value = client
+        .get(format!("{base}/user/filter/list"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .send()
+        .await
+        .expect("list filters")
+        .json()
+        .await
+        .expect("list json");
+    assert!(
+        list["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"].as_i64() == Some(filter_id)),
+        "created filter missing from list: {list}"
+    );
+    assert_eq!(list["next_page"], Value::Null);
+
+    // A different user may not read, edit or delete it.
+    for (method, path, payload) in [
+        (reqwest::Method::GET, format!("{base}/user/filter?filter_id={filter_id}"), None),
+        (reqwest::Method::PUT, format!("{base}/user/filter"), Some(json!({"filter_id": filter_id, "title": "stolen"}))),
+        (reqwest::Method::POST, format!("{base}/user/filter/delete"), Some(json!({"filter_id": filter_id}))),
+    ] {
+        let mut req = client
+            .request(method, path)
+            .header("Authorization", format!("Bearer {other_token}"));
+        if let Some(p) = payload {
+            req = req.json(&p);
+        }
+        let resp = req.send().await.expect("ownership request");
+        assert_eq!(resp.status().as_u16(), 403, "other user must be refused");
+    }
+
+    // Edit: partial fields keep the rest; explicit null clears expire_after.
+    let updated: Value = client
+        .put(format!("{base}/user/filter"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({"filter_id": filter_id, "hide_type": "Transparent", "expire_after": null}))
+        .send()
+        .await
+        .expect("update filter")
+        .json()
+        .await
+        .expect("update json");
+    assert_eq!(updated["hide_type"], "Transparent");
+    assert_eq!(updated["expire_after"], Value::Null);
+    assert_eq!(updated["title"], "spoilers");
+
+    // Delete then GET is a 404 ("filter does not exist").
+    let resp = client
+        .post(format!("{base}/user/filter/delete"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({"filter_id": filter_id}))
+        .send()
+        .await
+        .expect("delete filter");
+    assert!(resp.status().is_success());
+    let resp = client
+        .get(format!("{base}/user/filter?filter_id={filter_id}"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .send()
+        .await
+        .expect("get deleted filter");
+    assert_eq!(resp.status().as_u16(), 404);
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(
+        body.to_string().contains("filter does not exist"),
+        "missing-filter error must carry upstream's message: {body}"
+    );
+}
+
+#[tokio::test]
+async fn block_list_all_groups_and_flair_block() {
+    let db = pool().await;
+    let client = client();
+    let (_a, owner_token) = register(&client, &db, "v198ba").await;
+    let (other_id, other_token) = register(&client, &db, "v198bb").await;
+    let community_id = create_community(&client, &owner_token).await;
+    let base = format!("{}/api/alpha", base_url());
+
+    // Block the other user, the community, a domain, an instance.
+    let resp = client
+        .post(format!("{base}/user/block"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({"person_id": other_id, "block": true}))
+        .send()
+        .await
+        .expect("block user");
+    assert!(resp.status().is_success());
+    let resp = client
+        .post(format!("{base}/community/block"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({"community_id": community_id, "block": true}))
+        .send()
+        .await
+        .expect("block community");
+    assert!(resp.status().is_success());
+
+    let domain_name = unique("domain") + ".example";
+    sqlx::query("INSERT INTO domain (name) VALUES ($1)")
+        .bind(&domain_name)
+        .execute(&db)
+        .await
+        .expect("insert domain");
+    let resp = client
+        .post(format!("{base}/domain/block"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({"domain": domain_name, "block": true}))
+        .send()
+        .await
+        .expect("block domain");
+    assert!(resp.status().is_success());
+
+    // Flair: create one via alpha, block it, then list_all must include it.
+    let resp = client
+        .post(format!("{base}/community/flair"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({"community_id": community_id, "flair_title": "v198 flair"}))
+        .send()
+        .await
+        .expect("create flair");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "create flair ({status}): {body}");
+    let flair_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM community_flair WHERE community_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(community_id)
+    .fetch_one(&db)
+    .await
+    .expect("flair id");
+
+    let resp = client
+        .post(format!("{base}/community/flair/block"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .json(&json!({"flair_id": flair_id, "block": true}))
+        .send()
+        .await
+        .expect("block flair");
+    let status = resp.status();
+    let blocked_view: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "flair block ({status}): {blocked_view}");
+    assert_eq!(blocked_view["blocked"], true);
+    let row_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM community_flair_block WHERE user_id = \
+         (SELECT id FROM \"user\" WHERE user_name LIKE 'v198ba%' ORDER BY id DESC LIMIT 1) \
+         AND community_flair_id = $1",
+    )
+    .bind(flair_id)
+    .fetch_one(&db)
+    .await
+    .expect("count flair blocks");
+    assert_eq!(row_count, 1);
+
+    // Viewing the community as the owner marks the blocked flair.
+    let community: Value = client
+        .get(format!("{base}/community?id={community_id}"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .send()
+        .await
+        .expect("get community")
+        .json()
+        .await
+        .expect("community json");
+    let flairs = community["community_view"]["flair_list"]
+        .as_array()
+        .expect("flair_list array");
+    let blocked = flairs
+        .iter()
+        .find(|f| f["id"].as_i64() == Some(flair_id))
+        .expect("flair in community view");
+    assert_eq!(blocked["blocked"], true);
+
+    let list: Value = client
+        .get(format!("{base}/user/block/list_all"))
+        .header("Authorization", format!("Bearer {owner_token}"))
+        .send()
+        .await
+        .expect("list blocks")
+        .json()
+        .await
+        .expect("list json");
+    assert_eq!(list["users"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["users"][0]["id"].as_i64(), Some(other_id));
+    assert_eq!(
+        list["communities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["community"]["id"].as_i64() == Some(community_id))
+            .count(),
+        1,
+        "{list}"
+    );
+    assert!(
+        list["domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"].as_str() == Some(domain_name.as_str()) && d["blocked"] == true),
+        "{list}"
+    );
+    assert!(
+        list["flair"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"].as_i64() == Some(flair_id) && f["blocked"] == true),
+        "{list}"
+    );
+    assert_eq!(list["next_page"], Value::Null);
+    let _ = other_token;
+}
+
+#[tokio::test]
+async fn community_and_site_expose_v198_fields() {
+    let db = pool().await;
+    let client = client();
+    let (_a, token) = register(&client, &db, "v198sa").await;
+    let base = format!("{}/api/alpha", base_url());
+    let community_name = unique("v198site");
+
+    let resp = client
+        .post(format!("{base}/community"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "name": community_name,
+            "title": "v198 site fields",
+            "description": "fields",
+            "ai_generated": true,
+            "downvote_accept_mode": 2
+        }))
+        .send()
+        .await
+        .expect("create community");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "create community ({status}): {body}");
+    let community_id = body["community_view"]["community"]["id"]
+        .as_i64()
+        .expect("community id");
+    let cv = &body["community_view"]["community"];
+    assert_eq!(cv["ai_generated"], true);
+    assert_eq!(cv["downvote_accept_mode"], 2);
+
+    // Edit through alpha keeps/replaces both fields.
+    let resp = client
+        .put(format!("{base}/community"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "community_id": community_id,
+            "ai_generated": false,
+            "downvote_accept_mode": -1
+        }))
+        .send()
+        .await
+        .expect("edit community");
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "edit community ({status}): {body}");
+    assert_eq!(body["community_view"]["community"]["ai_generated"], false);
+    assert_eq!(body["community_view"]["community"]["downvote_accept_mode"], -1);
+
+    // Site view carries the five v1.9.8 booleans.
+    let site: Value = client
+        .get(format!("{base}/site"))
+        .send()
+        .await
+        .expect("get site")
+        .json()
+        .await
+        .expect("site json");
+    for key in [
+        "captcha_enabled",
+        "require_email_verification",
+        "new_account_posts_need_approval",
+        "allow_local_image_posts",
+    ] {
+        assert!(
+            site["site"].get(key).map(|v| v.is_boolean()).unwrap_or(false),
+            "site missing boolean {key}: {site}"
+        );
+    }
+    let chooser: Value = client
+        .get(format!("{base}/site/instance_chooser"))
+        .send()
+        .await
+        .expect("get chooser")
+        .json()
+        .await
+        .expect("chooser json");
+    assert!(chooser.get("new_account_posts_need_approval").map(|v| v.is_boolean()).unwrap_or(false), "{chooser}");
+    assert!(chooser.get("allow_local_image_posts").map(|v| v.is_boolean()).unwrap_or(false), "{chooser}");
+}

@@ -63,6 +63,7 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/community/flair", axum_post(create_community_flair))
         .route("/community/flair", put(edit_community_flair))
         .route("/community/flair/delete", axum_post(delete_community_flair))
+        .route("/community/flair/block", axum_post(community_flair_block))
         // Feed
         .route("/feed", get(get_feed))
         .route("/feed/list", get(list_feeds))
@@ -155,6 +156,13 @@ fn community_view_json(
             "restricted_to_mods": row.get::<Option<bool>, _>("restricted_to_mods").unwrap_or(false),
             "question_answer": row.get::<Option<bool>, _>("question_answer").unwrap_or(false),
             "ai_generated": row.get::<Option<bool>, _>("ai_generated").unwrap_or(false),
+            // v1.9.8: AI flag + the integer downvote policy are part of the
+            // community view and accepted by the create/edit routes.
+            "downvote_accept_mode": row
+                .try_get::<Option<i32>, _>("downvote_accept_mode")
+                .ok()
+                .flatten()
+                .unwrap_or(0),
             "published": row.get::<DateTime<Utc>, _>("created_at"),
             "updated": row.get::<Option<DateTime<Utc>>, _>("last_active"),
             "deleted": false,
@@ -266,7 +274,8 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
                c.icon_id, c.image_id,
                c.posting_warning, c.posting_warning_override, c.default_hashtag,
                c.content_warning, c.rules, c.local_only, c.topic_id,
-               c.new_mods_wanted, c.searchable, c.theme, c.user_id AS owner_id
+               c.new_mods_wanted, c.searchable, c.theme, c.user_id AS owner_id,
+               c.downvote_accept_mode
         FROM community c
         WHERE c.id = $1
         "#,
@@ -298,8 +307,20 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
         false
     };
 
+    let blocked_flair_ids: Vec<i64> = match viewer {
+        Some(v) => sqlx::query_scalar(
+            "SELECT community_flair_id FROM community_flair_block \
+             WHERE user_id = $1 AND community_flair_id IN \
+             (SELECT id FROM community_flair WHERE community_id = $2)",
+        )
+        .bind(v)
+        .bind(community_id)
+        .fetch_all(pool)
+        .await?,
+        None => Vec::new(),
+    };
     let flair_rows = sqlx::query(
-        "SELECT id, community_id, name, colour, created_at FROM community_flair WHERE community_id = $1 ORDER BY id",
+        "SELECT id, community_id, name, colour, ap_id, created_at FROM community_flair WHERE community_id = $1 ORDER BY id",
     )
     .bind(community_id)
     .fetch_all(pool)
@@ -307,14 +328,20 @@ async fn community_view(pool: &PgPool, community_id: i64, viewer: Option<i64>) -
     let flair: Value = json!(flair_rows
         .iter()
         .map(|r| {
-            json!({
-                "id": r.get::<i64, _>("id"),
+            let id: i64 = r.get::<i64, _>("id");
+            let mut item = json!({
+                "id": id,
                 "community_id": r.get::<Option<i64>, _>("community_id"),
                 "flair_title": r.get::<Option<String>, _>("name"),
                 "text_color": r.get::<Option<String>, _>("colour"),
                 "background_color": serde_json::Value::Null,
                 "blur_images": false,
-            })
+                "ap_id": r.get::<Option<String>, _>("ap_id"),
+            });
+            if viewer.is_some() {
+                item["blocked"] = json!(blocked_flair_ids.contains(&id));
+            }
+            item
         })
         .collect::<Vec<_>>());
     // The same resolver the core `CommunityResponse` uses, so the two surfaces
@@ -418,24 +445,47 @@ async fn get_site(State(pool): State<PgPool>, _auth: OptionalAuthUser) -> AppRes
             .await?
             .unwrap_or_default();
 
+    // v1.9.8 site_view additions (app/api/alpha/views.py): the four booleans
+    // come from the settings row, and application_question is only present in
+    // RequireApplication mode.
+    let mut site_json = json!({
+        "enable_downvotes": true,
+        "icon": icon,
+        "registration_mode": registration_mode,
+        "name": site_name,
+        "actor_id": format!("{}/site", ap_base()),
+        "user_count": user_count,
+        "posting_warning": posting_warning,
+        "captcha_enabled": settings
+            .get::<Option<bool>, _>("captcha_enabled")
+            .unwrap_or(false),
+        "require_email_verification": settings
+            .get::<Option<bool>, _>("email_verification")
+            .unwrap_or(true),
+        "new_account_posts_need_approval": settings
+            .get::<Option<bool>, _>("ban_posts")
+            .unwrap_or(false),
+        "allow_local_image_posts": settings
+            .get::<Option<bool>, _>("allow_local_image_posts")
+            .unwrap_or(true),
+        "all_languages": [
+            {"id": 1, "code": "und", "name": "Undetermined"},
+            {"id": 2, "code": "en", "name": "English"}
+        ],
+        "sidebar": sidebar,
+        "description": description,
+    });
+    if registration_mode == "RequireApplication" {
+        site_json["application_question"] = settings
+            .get::<Option<String>, _>("application_question")
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+    }
+
     Ok(Json(json!({
         "version": site_version(),
         "admins": admins,
-        "site": {
-            "enable_downvotes": true,
-            "icon": icon,
-            "registration_mode": registration_mode,
-            "name": site_name,
-            "actor_id": format!("{}/site", ap_base()),
-            "user_count": user_count,
-            "posting_warning": posting_warning,
-            "all_languages": [
-                {"id": 1, "code": "und", "name": "Undetermined"},
-                {"id": 2, "code": "en", "name": "English"}
-            ],
-            "sidebar": sidebar,
-            "description": description,
-        }
+        "site": site_json,
     })))
 }
 
@@ -534,6 +584,13 @@ async fn get_instance_chooser(State(pool): State<PgPool>) -> AppResult<Json<Valu
         "defederation": defederation,
         "trusts": [],
         "registration_mode": registration_mode,
+        "new_account_posts_need_approval": settings
+            .get::<Option<bool>, _>("ban_posts")
+            .unwrap_or(false),
+        "allow_local_image_posts": settings
+            .get::<Option<bool>, _>("allow_local_image_posts")
+            .unwrap_or(true),
+        "software": "piefed",
     })))
 }
 
@@ -1118,7 +1175,8 @@ async fn list_communities(
                c.subscriptions_count, c.total_subscriptions_count, c.post_count,
                c.post_reply_count, c.created_at, c.last_active, c.ap_id, c.instance_id,
                c.icon_id, c.image_id,
-               c.posting_warning, c.posting_warning_override, c.default_hashtag
+               c.posting_warning, c.posting_warning_override, c.default_hashtag,
+               c.downvote_accept_mode
         FROM community c
         WHERE c.banned = FALSE AND c.searchable = TRUE{filter_sql}
         ORDER BY {order} LIMIT ${} OFFSET ${}
@@ -1289,8 +1347,9 @@ async fn create_community(
     let local_instance = crate::post::stamp_local_instance(&mut *pool.acquire().await?).await?;
     let id: i64 = sqlx::query_scalar(
         r#"
-        INSERT INTO community (name, title, description, user_id, instance_id, nsfw, nsfl, topic_id, searchable)
-        VALUES ($1, $2, $3, $4, $8, $5, $6, $7, TRUE)
+        INSERT INTO community (name, title, description, user_id, instance_id, nsfw, nsfl, topic_id, searchable,
+                               ai_generated, downvote_accept_mode)
+        VALUES ($1, $2, $3, $4, $8, $5, $6, $7, TRUE, $9, $10)
         RETURNING id
         "#,
     )
@@ -1302,6 +1361,8 @@ async fn create_community(
     .bind(body.nsfl.unwrap_or(false))
     .bind(body.topic_id)
     .bind(local_instance)
+    .bind(body.ai_generated.unwrap_or(false))
+    .bind(body.downvote_accept_mode.unwrap_or(0))
     .fetch_one(&pool)
     .await?;
 
@@ -1634,6 +1695,75 @@ async fn delete_community_flair(
         .execute(&pool)
         .await?;
     Ok(Json(json!({"success": true})))
+}
+
+#[derive(Deserialize)]
+struct CommunityFlairBlockRequest {
+    flair_id: Option<i64>,
+    block: Option<bool>,
+}
+
+/// pyfedi v1.9.8 `post_community_flair_block(auth, data)`:
+/// bdy `{"flair_id": int, "block": bool}`; writes/deletes a
+/// `community_flair_block` row for the caller and returns `flair_view(..., user_id)`.
+async fn community_flair_block(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<CommunityFlairBlockRequest>,
+) -> AppResult<Json<Value>> {
+    let flair_id = body
+        .flair_id
+        .ok_or_else(|| AppError::Validation("flair_id required".into()))?;
+    let row = sqlx::query(
+        "SELECT id, community_id, name, colour, ap_id FROM community_flair WHERE id = $1",
+    )
+    .bind(flair_id)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("No matching flair with id={flair_id} found")))?;
+
+    let community_id: Option<i64> = row.get("community_id");
+    let block = body.block.unwrap_or(true);
+    if block {
+        sqlx::query(
+            "INSERT INTO community_flair_block (user_id, community_flair_id, community_id) \
+             SELECT $1, $2, $3 \
+             WHERE NOT EXISTS (SELECT 1 FROM community_flair_block \
+                               WHERE user_id = $1 AND community_flair_id = $2)",
+        )
+        .bind(auth.user_id)
+        .bind(flair_id)
+        .bind(community_id)
+        .execute(&pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "DELETE FROM community_flair_block WHERE user_id = $1 AND community_flair_id = $2",
+        )
+        .bind(auth.user_id)
+        .bind(flair_id)
+        .execute(&pool)
+        .await?;
+    }
+
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM community_flair_block \
+                       WHERE user_id = $1 AND community_flair_id = $2)",
+    )
+    .bind(auth.user_id)
+    .bind(flair_id)
+    .fetch_one(&pool)
+    .await?;
+    Ok(Json(json!({
+        "id": row.get::<i64, _>("id"),
+        "community_id": community_id,
+        "flair_title": row.get::<Option<String>, _>("name"),
+        "text_color": row.get::<Option<String>, _>("colour"),
+        "background_color": serde_json::Value::Null,
+        "blur_images": false,
+        "ap_id": row.get::<Option<String>, _>("ap_id"),
+        "blocked": blocked,
+    })))
 }
 
 // ────────────────────────────── Feed ──────────────────────────────
@@ -2009,6 +2139,12 @@ pub struct CreateCommunityRequest {
     pub nsfw: Option<bool>,
     pub nsfl: Option<bool>,
     pub topic_id: Option<i64>,
+    /// pyfedi v1.9.8 `post_community` accepts these two (schema
+    /// CreateCommunityRequest): `ai_generated` bool default false, and
+    /// `downvote_accept_mode` int default 0 (0 All, -1 None, 2 Members,
+    /// 4 This instance, 6 Trusted instances).
+    pub ai_generated: Option<bool>,
+    pub downvote_accept_mode: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]

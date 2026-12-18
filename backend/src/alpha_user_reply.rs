@@ -344,6 +344,7 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/user/mentions", get(user_mentions))
         .route("/user/media", get(user_media))
         .route("/user/block", post(user_block))
+        .route("/user/block/list_all", get(user_block_list_all))
         .route("/user/mark_all_as_read", post(user_mark_all_as_read))
         .route("/user/subscribe", put(user_subscribe))
         .route("/user/save_user_settings", put(save_user_settings))
@@ -362,6 +363,9 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/user/ban", post(user_ban))
         .route("/user/unban", post(user_unban))
         .route("/user/register", post(user_register))
+        .route("/user/filter", get(user_filter_get).post(user_filter_create).put(user_filter_update))
+        .route("/user/filter/list", get(user_filter_list))
+        .route("/user/filter/delete", post(user_filter_delete))
         .route("/user/get_captcha", get(user_get_captcha))
         // ---- reply_bp ----
         .route("/comment", get(get_comment).post(create_comment))
@@ -674,6 +678,172 @@ async fn user_media(
         None
     };
     Ok(Json(json!({"media": media, "next_page": next_page})))
+}
+
+#[derive(Deserialize)]
+struct BlockListQuery {
+    page: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// pyfedi v1.9.8 `get_user_block_list_all(auth, data)`: one `next_page` across
+/// five paginated groups.  Each group is read with LIMIT+1 so "more" is a fact
+/// about the rows, not a guess from a full page.
+async fn user_block_list_all(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Query(q): Query<BlockListQuery>,
+) -> AppResult<Json<Value>> {
+    let page = q.page.unwrap_or(1).max(1);
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1) * limit;
+    let fetch = limit + 1;
+    let user_id = auth.user_id;
+
+    let user_rows = sqlx::query(
+        r#"
+        SELECT u.id, u.user_name, u.title, u.banned, u.deleted, u.bot,
+               u.created, u.ap_profile_id, u.avatar_id, u.cover_id, u.instance_id
+        FROM user_block ub JOIN "user" u ON u.id = ub.blocked_id
+        WHERE ub.user_id = $1 AND u.deleted = FALSE
+        ORDER BY u.user_name LIMIT $2 OFFSET $3
+        "#,
+    )
+    .bind(user_id)
+    .bind(fetch)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
+    let mut next_page: Option<String> = None;
+    let users: Vec<Value> = user_rows.iter().take(limit as usize).map(person_json).collect();
+    if user_rows.len() as i64 > limit && next_page.is_none() {
+        next_page = Some((page + 1).to_string());
+    }
+
+    let comm_rows = sqlx::query(
+        "SELECT c.id, c.name, c.title, c.description \
+         FROM community_block cb JOIN community c ON c.id = cb.community_id \
+         WHERE cb.user_id = $1 ORDER BY c.title LIMIT $2 OFFSET $3",
+    )
+    .bind(user_id)
+    .bind(fetch)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
+    let communities: Vec<Value> = comm_rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| {
+            json!({
+                "community": {
+                    "id": r.get::<i64, _>("id"),
+                    "name": r.get::<String, _>("name"),
+                    "title": r.get::<Option<String>, _>("title"),
+                    "description": r.get::<Option<String>, _>("description"),
+                    "blocked": true,
+                },
+                "blocked": true,
+            })
+        })
+        .collect();
+    if comm_rows.len() as i64 > limit && next_page.is_none() {
+        next_page = Some((page + 1).to_string());
+    }
+
+    let domain_rows = sqlx::query(
+        "SELECT d.id, d.name, d.posts_count FROM domain_block db \
+         JOIN domain d ON d.id = db.domain_id WHERE db.user_id = $1 \
+         ORDER BY d.name LIMIT $2 OFFSET $3",
+    )
+    .bind(user_id)
+    .bind(fetch)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
+    let domains: Vec<Value> = domain_rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "post_count": r.get::<Option<i32>, _>("posts_count").unwrap_or(0),
+                "banned": r.try_get::<Option<bool>, _>("banned").ok().flatten().unwrap_or(false),
+                "post_warning": r.try_get::<Option<String>, _>("post_warning").ok().flatten(),
+                "blocked": true,
+            })
+        })
+        .collect();
+    if domain_rows.len() as i64 > limit && next_page.is_none() {
+        next_page = Some((page + 1).to_string());
+    }
+
+    let instance_rows = sqlx::query(
+        "SELECT i.id, i.domain, i.software, i.version, i.created_at, i.updated_at \
+         FROM instance_block ib JOIN instance i ON i.id = ib.instance_id \
+         WHERE ib.user_id = $1 ORDER BY i.domain LIMIT $2 OFFSET $3",
+    )
+    .bind(user_id)
+    .bind(fetch)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
+    let instances: Vec<Value> = instance_rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "domain": r.get::<String, _>("domain"),
+                "software": r.get::<Option<String>, _>("software"),
+                "version": r.get::<Option<String>, _>("version").unwrap_or_else(|| "0.0.1".to_string()),
+                "published": r.get::<DateTime<Utc>, _>("created_at").to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                "updated": r.get::<DateTime<Utc>, _>("updated_at").to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            })
+        })
+        .collect();
+    if instance_rows.len() as i64 > limit && next_page.is_none() {
+        next_page = Some((page + 1).to_string());
+    }
+
+    let flair_rows = sqlx::query(
+        "SELECT f.id, f.community_id, f.name, f.colour, f.ap_id \
+         FROM community_flair_block fb JOIN community_flair f ON f.id = fb.community_flair_id \
+         WHERE fb.user_id = $1 ORDER BY f.name LIMIT $2 OFFSET $3",
+    )
+    .bind(user_id)
+    .bind(fetch)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
+    let flair: Vec<Value> = flair_rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "community_id": r.get::<Option<i64>, _>("community_id"),
+                "flair_title": r.get::<Option<String>, _>("name"),
+                "text_color": r.get::<Option<String>, _>("colour"),
+                "background_color": Value::Null,
+                "blur_images": false,
+                "ap_id": r.get::<Option<String>, _>("ap_id"),
+                "blocked": true,
+            })
+        })
+        .collect();
+    if flair_rows.len() as i64 > limit && next_page.is_none() {
+        next_page = Some((page + 1).to_string());
+    }
+
+    Ok(Json(json!({
+        "next_page": next_page,
+        "users": users,
+        "communities": communities,
+        "domains": domains,
+        "instances": instances,
+        "flair": flair,
+    })))
 }
 
 async fn user_block(
@@ -1140,6 +1310,275 @@ async fn user_get_captcha() -> AppResult<Json<Value>> {
         "uuid": "",
         "captcha": {"png": "", "uuid": "", "question": "", "answers": json!([])}
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Keyword filters (pyfedi v1.9.8 alpha: /user/filter*)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FilterListQuery {
+    page: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct FilterIdQuery {
+    filter_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct FilterIdBody {
+    filter_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct CreateFilterBody {
+    title: String,
+    filter_home: bool,
+    filter_posts: bool,
+    filter_replies: bool,
+    hide_type: String,
+    /// Date string YYYY-MM-DD or null.
+    expire_after: Option<String>,
+    keywords: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateFilterBody {
+    filter_id: i64,
+    title: Option<String>,
+    filter_home: Option<bool>,
+    filter_posts: Option<bool>,
+    filter_replies: Option<bool>,
+    hide_type: Option<String>,
+    /// Outer Some = key present; inner None = explicit JSON null (clear it).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    expire_after: Option<Option<String>>,
+    keywords: Option<String>,
+}
+
+/// Serde maps a bare `Option<T>` field's JSON null to `None` before this
+/// layer could see it, so a nullable field that must distinguish "absent"
+/// from "explicit null" needs `Option<Option<T>>` with this deserializer:
+/// absent -> None (handled by `default`), null -> Some(None), value -> Some(Some(v)).
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+struct FilterRow {
+    id: i64,
+    title: Option<String>,
+    filter_home: Option<bool>,
+    filter_posts: Option<bool>,
+    filter_replies: Option<bool>,
+    hide_type: Option<i32>,
+    expire_after: Option<chrono::NaiveDate>,
+    keywords: Option<String>,
+    user_id: i64,
+}
+
+fn filter_view(row: &FilterRow) -> Value {
+    json!({
+        "id": row.id,
+        "title": row.title.clone().unwrap_or_default(),
+        "filter_home": row.filter_home.unwrap_or(true),
+        "filter_posts": row.filter_posts.unwrap_or(true),
+        "filter_replies": row.filter_replies.unwrap_or(false),
+        "hide_type": if row.hide_type.unwrap_or(0) == 0 { "Transparent" } else { "Hide" },
+        "expire_after": row.expire_after.map(|d| d.format("%Y-%m-%d").to_string()),
+        "keywords": row.keywords.clone().unwrap_or_default(),
+    })
+}
+
+fn filter_from_row(row: &sqlx::postgres::PgRow) -> FilterRow {
+    FilterRow {
+        id: row.get("id"),
+        title: row.get("title"),
+        filter_home: row.get("filter_home"),
+        filter_posts: row.get("filter_posts"),
+        filter_replies: row.get("filter_replies"),
+        hide_type: row.get("hide_type"),
+        expire_after: row.get("expire_after"),
+        keywords: row.get("keywords"),
+        user_id: row.get("user_id"),
+    }
+}
+
+fn parse_hide_type(value: &str) -> AppResult<i32> {
+    match value {
+        "Transparent" => Ok(0),
+        "Hide" => Ok(1),
+        other => Err(AppError::Validation(format!(
+            "hide_type must be Hide or Transparent, got {other}"
+        ))),
+    }
+}
+
+fn parse_filter_date(value: Option<&str>) -> AppResult<Option<chrono::NaiveDate>> {
+    match value {
+        None | Some("") => Ok(None),
+        Some(v) => chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| AppError::Validation("expire_after must be YYYY-MM-DD".into())),
+    }
+}
+
+async fn fetch_filter_row(pool: &PgPool, filter_id: i64) -> AppResult<FilterRow> {
+    let row = sqlx::query(
+        "SELECT id, title, filter_home, filter_posts, filter_replies, hide_type, \
+         expire_after, keywords, user_id FROM filter WHERE id = $1",
+    )
+    .bind(filter_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("filter does not exist".into()))?;
+    Ok(filter_from_row(&row))
+}
+
+async fn user_filter_create(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<CreateFilterBody>,
+) -> AppResult<Json<Value>> {
+    let hide_int = parse_hide_type(&body.hide_type)?;
+    let expire = parse_filter_date(body.expire_after.as_deref())?;
+    let row = sqlx::query(
+        r#"
+        INSERT INTO filter (user_id, title, filter_home, filter_posts, filter_replies,
+                            hide_type, expire_after, keywords)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        RETURNING id, title, filter_home, filter_posts, filter_replies, hide_type,
+                  expire_after, keywords, user_id
+        "#,
+    )
+    .bind(auth.user_id)
+    .bind(&body.title)
+    .bind(body.filter_home)
+    .bind(body.filter_posts)
+    .bind(body.filter_replies)
+    .bind(hide_int)
+    .bind(expire)
+    .bind(&body.keywords)
+    .fetch_one(&pool)
+    .await?;
+    Ok(Json(filter_view(&filter_from_row(&row))))
+}
+
+async fn user_filter_list(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Query(q): Query<FilterListQuery>,
+) -> AppResult<Json<Value>> {
+    let page = q.page.unwrap_or(1).max(1);
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1) * limit;
+    let rows = sqlx::query(
+        "SELECT id, title, filter_home, filter_posts, filter_replies, hide_type, \
+         expire_after, keywords, user_id FROM filter WHERE user_id = $1 \
+         ORDER BY title LIMIT $2 OFFSET $3",
+    )
+    .bind(auth.user_id)
+    .bind(limit + 1)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
+    let has_more = rows.len() as i64 > limit;
+    let views: Vec<Value> = rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| filter_view(&filter_from_row(r)))
+        .collect();
+    Ok(Json(json!({
+        "filters": views,
+        "next_page": if has_more { Some((page + 1).to_string()) } else { None },
+    })))
+}
+
+async fn user_filter_get(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Query(q): Query<FilterIdQuery>,
+) -> AppResult<Json<Value>> {
+    let id = q
+        .filter_id
+        .ok_or_else(|| AppError::Validation("filter_id required".into()))?;
+    let row = fetch_filter_row(&pool, id).await?;
+    if row.user_id != auth.user_id {
+        return Err(AppError::Forbidden("incorrect_login".into()));
+    }
+    Ok(Json(filter_view(&row)))
+}
+
+async fn user_filter_update(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<UpdateFilterBody>,
+) -> AppResult<Json<Value>> {
+    let existing = fetch_filter_row(&pool, body.filter_id).await?;
+    if existing.user_id != auth.user_id {
+        return Err(AppError::Forbidden("incorrect_login".into()));
+    }
+    let title = body.title.unwrap_or_else(|| existing.title.unwrap_or_default());
+    let filter_home = body.filter_home.unwrap_or(existing.filter_home.unwrap_or(true));
+    let filter_posts = body.filter_posts.unwrap_or(existing.filter_posts.unwrap_or(true));
+    let filter_replies = body
+        .filter_replies
+        .unwrap_or(existing.filter_replies.unwrap_or(false));
+    let hide_int = match body.hide_type {
+        Some(h) => parse_hide_type(&h)?,
+        None => existing.hide_type.unwrap_or(0),
+    };
+    let expire = match body.expire_after {
+        Some(v) => parse_filter_date(v.as_deref())?,
+        None => existing.expire_after,
+    };
+    let keywords = body.keywords.unwrap_or_else(|| existing.keywords.unwrap_or_default());
+    let row = sqlx::query(
+        r#"
+        UPDATE filter SET title = $1, filter_home = $2, filter_posts = $3,
+            filter_replies = $4, hide_type = $5, expire_after = $6, keywords = $7
+        WHERE id = $8 AND user_id = $9
+        RETURNING id, title, filter_home, filter_posts, filter_replies, hide_type,
+                  expire_after, keywords, user_id
+        "#,
+    )
+    .bind(&title)
+    .bind(filter_home)
+    .bind(filter_posts)
+    .bind(filter_replies)
+    .bind(hide_int)
+    .bind(expire)
+    .bind(&keywords)
+    .bind(body.filter_id)
+    .bind(auth.user_id)
+    .fetch_one(&pool)
+    .await?;
+    Ok(Json(filter_view(&filter_from_row(&row))))
+}
+
+async fn user_filter_delete(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<FilterIdBody>,
+) -> AppResult<Json<Value>> {
+    let id = body
+        .filter_id
+        .ok_or_else(|| AppError::Validation("filter_id required".into()))?;
+    let existing = fetch_filter_row(&pool, id).await?;
+    if existing.user_id != auth.user_id {
+        return Err(AppError::Forbidden("incorrect_login".into()));
+    }
+    sqlx::query("DELETE FROM filter WHERE id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(auth.user_id)
+        .execute(&pool)
+        .await?;
+    Ok(Json(Value::Null))
 }
 
 // ---------------------------------------------------------------------------
