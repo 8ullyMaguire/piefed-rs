@@ -1199,3 +1199,49 @@ async fn alpha_auth_errors_use_upstream_api_auth_envelope() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn deleted_posts_and_comments_are_served_as_tombstones() {
+    let db = pool().await;
+    let client = client();
+    let (_a, token) = register(&client, &db, "v198tomb").await;
+    let community_id = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let reply_id = create_reply(&client, &token, post_id).await;
+
+    for (path, id) in [("/api/posts", post_id), ("/api/comments", reply_id)] {
+        let resp = client
+            .delete(format!("{}{}/{}", base_url(), path, id))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("delete content");
+        assert!(resp.status().is_success(), "delete {path}/{id}: {}", resp.status());
+    }
+
+    for (kind, id) in [("post", post_id), ("comment", reply_id)] {
+        let resp = client
+            .get(format!("{}/{}/{}", base_url(), kind, id))
+            .header("Accept", "application/activity+json")
+            .send()
+            .await
+            .expect("get tombstone");
+        assert_eq!(resp.status().as_u16(), 200, "{kind} {id}");
+        assert!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.contains("application/activity+json"))
+                .unwrap_or(false),
+            "content type for {kind}: {:?}",
+            resp.headers().get("content-type")
+        );
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        assert_eq!(body["type"], "Tombstone", "{kind}: {body}");
+        assert!(
+            body["id"].as_str().map(|s| s.ends_with(&format!("/{kind}/{id}"))).unwrap_or(false),
+            "{kind} tombstone id: {body}"
+        );
+        assert!(body["@context"].is_array(), "{body}");
+    }
+}

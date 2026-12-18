@@ -110,9 +110,10 @@ pub async fn apply(
         .await?;
     sqlx::query(
         r#"
-        INSERT INTO instance_ban (user_id, instance_id, banned_until)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (user_id, instance_id) DO UPDATE SET banned_until = EXCLUDED.banned_until
+        INSERT INTO instance_ban (user_id, instance_id, banned_until, auto_ban)
+        VALUES ($1, $2, $3, TRUE)
+        ON CONFLICT (user_id, instance_id) DO UPDATE
+            SET banned_until = EXCLUDED.banned_until, auto_ban = TRUE
         "#,
     )
     .bind(user_id)
@@ -129,8 +130,10 @@ pub async fn apply(
 ///
 /// Returns `true` when a marker was removed and the user was unbanned.
 pub async fn reverse(pool: &PgPool, user_id: i64, blocker_instance_id: i64) -> AppResult<bool> {
+    // pyfedi v1.9.8: only an auto-ban marker is reversible; a manual ban's
+    // instance_ban row (auto_ban NULL/false) is not a marker this Undo may remove.
     let removed = sqlx::query(
-        "DELETE FROM instance_ban WHERE user_id = $1 AND instance_id = $2",
+        "DELETE FROM instance_ban WHERE user_id = $1 AND instance_id = $2 AND auto_ban = TRUE",
     )
     .bind(user_id)
     .bind(blocker_instance_id)

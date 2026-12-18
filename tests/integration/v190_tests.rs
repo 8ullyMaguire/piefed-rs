@@ -1038,6 +1038,16 @@ async fn auto_ban_adopts_a_followed_instances_ban_and_undo_reverses_it() {
         marker, 1,
         "the marker records which instance caused the ban"
     );
+    // pyfedi v1.9.8: the marker is an auto_ban marker, not just any instance_ban row.
+    let marker_is_auto: bool = sqlx::query_scalar(
+        "SELECT auto_ban FROM instance_ban WHERE user_id = $1 AND instance_id = $2",
+    )
+    .bind(third.user_id)
+    .bind(blocker.instance_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(marker_is_auto, "adopted ban must set instance_ban.auto_ban = TRUE");
 
     // An Undo from an instance that did not cause it changes nothing.
     let undo_from_other = json!({
@@ -1099,6 +1109,68 @@ async fn auto_ban_adopts_a_followed_instances_ban_and_undo_reverses_it() {
     .await
     .unwrap();
     assert_eq!(marker, 0, "and the marker goes with it");
+
+    // pyfedi v1.9.8: an Undo only reverses auto_ban markers. A manual remote
+    // instance_ban row for the same pair survives the same Undo and the ban stays.
+    sqlx::query(
+        "INSERT INTO instance_ban (user_id, instance_id, auto_ban) VALUES ($1, $2, FALSE)",
+    )
+    .bind(third.user_id)
+    .bind(blocker.instance_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE \"user\" SET banned = TRUE WHERE id = $1")
+        .bind(third.user_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let undo_manual = json!({
+        "@context": ["https://www.w3.org/ns/activitystreams"],
+        "id": format!("{}/activities/undo/{}", blocker.url, unique("undo-manual")),
+        "type": "Undo",
+        "actor": blocker.url,
+        "object": {
+            "id": format!("{}/activities/block/{}", blocker.url, unique("blk-manual")),
+            "type": "Block",
+            "actor": blocker.url,
+            "object": third.url.clone(),
+            "summary": "manual ban",
+            "target": format!("https://{}", blocker.domain)
+        }
+    });
+    let status = deliver(&http, &blocker, undo_manual).await;
+    assert!(status.is_success(), "deliver undo manual: {}", status);
+    let manual_still_banned: bool =
+        sqlx::query_scalar(r#"SELECT COALESCE(banned, FALSE) FROM "user" WHERE id = $1"#)
+            .bind(third.user_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let manual_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM instance_ban WHERE user_id = $1 AND instance_id = $2 \
+         AND auto_ban IS NOT TRUE",
+    )
+    .bind(third.user_id)
+    .bind(blocker.instance_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(
+        manual_still_banned && manual_rows == 1,
+        "Undo must not reverse a non-auto instance_ban marker"
+    );
+    sqlx::query("DELETE FROM instance_ban WHERE user_id = $1 AND instance_id = $2")
+        .bind(third.user_id)
+        .bind(blocker.instance_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE \"user\" SET banned = FALSE WHERE id = $1")
+        .bind(third.user_id)
+        .execute(&db)
+        .await
+        .unwrap();
 
     // Leave the singleton settings row as it was.
     let _ = sqlx::query(

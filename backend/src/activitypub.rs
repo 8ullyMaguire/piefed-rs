@@ -1961,6 +1961,30 @@ pub async fn post_document(
     Path(id): Path<i64>,
 ) -> AppResult<impl IntoResponse> {
     let Some(post) = post_row_by_id(&pool, id).await? else {
+        // pyfedi v1.9.8: a local deleted post is still served, as a Tombstone
+        // with the same document id, not 404. Deleted remote rows are not.
+        let deleted: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT ap_id, COALESCE(deleted, FALSE) FROM post WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?;
+        if let Some((ap_id, true)) = deleted {
+            let base = base_url();
+            let doc_id = document_id(ap_id.as_deref(), id, "post", &base);
+            return Ok((
+                StatusCode::OK,
+                [("content-type", "application/activity+json; charset=utf-8")],
+                Json(json!({
+                    "@context": [
+                        "https://join-lemmy.org/context.json",
+                        "https://www.w3.org/ns/activitystreams"
+                    ],
+                    "id": doc_id,
+                    "type": "Tombstone"
+                })),
+            ));
+        }
         return Err(AppError::NotFound(format!("Post {} not found", id)));
     };
     // A poll makes this a Question, and the vote counts in it are the current ones: the document
@@ -1980,6 +2004,29 @@ pub async fn comment_document(
     Path(id): Path<i64>,
 ) -> AppResult<impl IntoResponse> {
     let Some(reply) = reply_row_by_id(&pool, id).await? else {
+        // pyfedi v1.9.8: deleted comments are served as Tombstones.
+        let deleted: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT ap_id, COALESCE(deleted, FALSE) FROM post_reply WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?;
+        if let Some((ap_id, true)) = deleted {
+            let base = base_url();
+            let doc_id = document_id(ap_id.as_deref(), id, "comment", &base);
+            return Ok((
+                StatusCode::OK,
+                [("content-type", "application/activity+json; charset=utf-8")],
+                Json(json!({
+                    "@context": [
+                        "https://join-lemmy.org/context.json",
+                        "https://www.w3.org/ns/activitystreams"
+                    ],
+                    "id": doc_id,
+                    "type": "Tombstone"
+                })),
+            ));
+        }
         return Err(AppError::NotFound(format!("Comment {} not found", id)));
     };
     let note = reply_note_for(&pool, &reply).await?;
@@ -5062,11 +5109,16 @@ async fn handle_block(
                 log_activity(pool, ap_id, "Block", actor.instance_id, false, Some(payload), "processed").await?;
                 return Ok(());
             }
+            // pyfedi v1.9.8 `process_banned_message` upsert: a manual ban never
+            // overwrites an auto-ban marker (the marker is what an Undo from the
+            // auto-banning instance is allowed to reverse).
             sqlx::query(
                 r#"
-                INSERT INTO instance_ban (user_id, instance_id, banned_until)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (user_id, instance_id) DO UPDATE SET banned_until = EXCLUDED.banned_until
+                INSERT INTO instance_ban (user_id, instance_id, banned_until, auto_ban)
+                VALUES ($1, $2, $3, FALSE)
+                ON CONFLICT (user_id, instance_id) DO UPDATE
+                    SET banned_until = EXCLUDED.banned_until
+                    WHERE instance_ban.auto_ban IS NOT TRUE
                 "#,
             )
             .bind(blocked_id)
