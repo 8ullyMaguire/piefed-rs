@@ -694,7 +694,7 @@ async fn test_a_remote_downvote_follows_the_communitys_policy() {
             community_id
         ))
         .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({"downvote_accept_mode": "no_one"}))
+        .json(&json!({"downvote_accept_mode": -1}))
         .send()
         .await
         .expect("set the community policy");
@@ -706,14 +706,14 @@ async fn test_a_remote_downvote_follows_the_communitys_policy() {
     // …and the fixture asserts the COLUMN, not the response: the settings route is the one
     // that owns this field (`community_settings.rs`, `POST /api/communities/:id/settings`),
     // and a setup that only checked a status code could pass while the rule stayed off.
-    let stored_policy: String =
+    let stored_policy: i32 =
         sqlx::query_scalar("SELECT downvote_accept_mode FROM community WHERE id = $1")
             .bind(community_id)
             .fetch_one(&db)
             .await
             .expect("read the stored policy");
     assert_eq!(
-        stored_policy, "no_one",
+        stored_policy, -1,
         "the fixture must actually change the community's policy before asserting on it"
     );
 

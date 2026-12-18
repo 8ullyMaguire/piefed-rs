@@ -52,32 +52,37 @@ fn validate_vote_value(value: i32) -> AppResult<()> {
 
 /// Check whether the user is allowed to downvote in the given community.
 ///
-/// `downvote_accept_mode` is stored as TEXT in the `community` table.
-/// Supported values:
-///   * `anyone`  — all users may downvote (default)
-///   * `members` — only community members (role ≥ 1) may downvote
-///   * `trusted` — only trusted / long-standing members may downvote
-///   * `no_one`  — downvotes are disabled entirely
-///     (spelled exactly `no_one` or `none`; the values are matched literally below, so
-///     `"no one"` with a space falls through to the default and is ALLOWED — which is
-///     how a caller that read this comment got an unreachable rule instead of an error)
+/// `downvote_accept_mode` is the upstream integer scale in the `community`
+/// table (pyfedi `app/models.py:619`, constants in `app/constants.py:86-90`):
+///   * `-1` (DOWNVOTE_ACCEPT_NONE)       — downvotes are disabled entirely
+///   * `0`  (DOWNVOTE_ACCEPT_ALL)        — everyone may downvote (default)
+///   * `2`  (DOWNVOTE_ACCEPT_MEMBERS)    — only community members (role ≥ 1)
+///   * `4`  (DOWNVOTE_ACCEPT_INSTANCE)   — only users from this instance
+///   * `6`  (DOWNVOTE_ACCEPT_TRUSTED)    — same instance, or a trusted instance
 ///
-/// For `instance` mode, we treat it as "members" for now since instance-level
-/// trust is handled at the federation layer.
+/// The old TEXT values (`anyone|members|trusted|no_one`) were a port invention;
+/// migration 021 converts the column to the integer scale.
 /// Shared with the ActivityPub door: a downvote that arrives from a peer is accepted on the
 /// same terms as one cast here, so the two cannot drift apart.
 pub(crate) async fn check_downvote_allowed(pool: &PgPool, user_id: i64, community_id: i64) -> AppResult<()> {
-    let mode: (String,) =
+    let mode: (Option<i32>,) =
         sqlx::query_as("SELECT downvote_accept_mode FROM community WHERE id = $1")
             .bind(community_id)
             .fetch_optional(pool)
             .await?
             .ok_or_else(|| AppError::NotFound("Community not found".into()))?;
+    let user_instance_id = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT instance_id FROM \"user\" WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
 
-    match mode.0.as_str() {
-        "anyone" | "all" => Ok(()),
-        "no_one" | "none" => Err(AppError::Forbidden("Forbidden".to_string())),
-        "members" | "trusted" => {
+    match mode.0.unwrap_or(0) {
+        0 => Ok(()),
+        -1 => Err(AppError::Forbidden("Forbidden".to_string())),
+        2 => {
             let is_member: Option<(i32,)> = sqlx::query_as(
                 "SELECT role FROM community_member WHERE user_id = $1 AND community_id = $2",
             )
@@ -89,6 +94,44 @@ pub(crate) async fn check_downvote_allowed(pool: &PgPool, user_id: i64, communit
             match is_member {
                 Some(_) => Ok(()),
                 None => Err(AppError::Forbidden("Forbidden".to_string())),
+            }
+        }
+        4 => {
+            let community_instance_id = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT instance_id FROM community WHERE id = $1",
+            )
+            .bind(community_id)
+            .fetch_one(pool)
+            .await?;
+            if user_instance_id.is_some() && user_instance_id == community_instance_id {
+                Ok(())
+            } else {
+                Err(AppError::Forbidden("Forbidden".to_string()))
+            }
+        }
+        6 => {
+            let community_instance_id = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT instance_id FROM community WHERE id = $1",
+            )
+            .bind(community_id)
+            .fetch_one(pool)
+            .await?;
+            if user_instance_id.is_some() && user_instance_id == community_instance_id {
+                return Ok(());
+            }
+            let trusted: bool = match user_instance_id {
+                Some(uid) => sqlx::query_scalar(
+                    "SELECT COALESCE((SELECT trusted FROM instance WHERE id = $1), FALSE)",
+                )
+                .bind(uid)
+                .fetch_one(pool)
+                .await?,
+                None => false,
+            };
+            if trusted {
+                Ok(())
+            } else {
+                Err(AppError::Forbidden("Forbidden".to_string()))
             }
         }
         _ => Ok(()), // unknown mode → allow (safe default)

@@ -26,7 +26,7 @@ struct CommunitySettingsRow {
     default_post_type: Option<String>,
     posting_warning: String,
     posting_warning_override: String,
-    downvote_accept_mode: Option<String>,
+    downvote_accept_mode: Option<i32>,
     rss_url: Option<String>,
     can_be_archived: Option<bool>,
     always_translate: Option<bool>,
@@ -73,7 +73,7 @@ pub struct CommunitySettingsResponse {
     /// Shown instead of `posting_warning` when set — pyfedi
     /// `community/routes.py` flashes `posting_warning_override or posting_warning`.
     pub posting_warning_override: String,
-    pub downvote_accept_mode: Option<String>,
+    pub downvote_accept_mode: Option<i32>,
     pub rss_url: Option<String>,
     pub can_be_archived: bool,
     pub always_translate: bool,
@@ -157,7 +157,7 @@ pub struct UpdateCommunitySettingsRequest {
     pub posting_warning: Option<String>,
     /// Replaces `posting_warning` when non-empty.
     pub posting_warning_override: Option<String>,
-    pub downvote_accept_mode: Option<String>,
+    pub downvote_accept_mode: Option<i32>,
     pub rss_url: Option<String>,
     pub can_be_archived: Option<bool>,
     pub always_translate: Option<bool>,
@@ -393,7 +393,7 @@ mod tests {
             default_post_type: Some("link".to_string()),
             posting_warning: String::new(),
             posting_warning_override: String::new(),
-            downvote_accept_mode: Some("anyone".to_string()),
+            downvote_accept_mode: Some(0),
             rss_url: None,
             can_be_archived: None,
             always_translate: None,

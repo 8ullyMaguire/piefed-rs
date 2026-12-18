@@ -73,6 +73,18 @@ struct LikePostRequest {
     score: i32,
 }
 
+/// pyfedi `VotePostRequest` (app/api/alpha/schema.py, v1.9.8):
+/// required `post_id`, optional `private` (do not federate the vote) and
+/// `emoji` (a vote label stored on the vote row). Both optionals are accepted
+/// here; `emoji` is stored in `post_vote.emoji` (migration 022).
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+struct VotePostBody {
+    post_id: i64,
+    private: Option<bool>,
+    emoji: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct SavePostRequest {
     post_id: i64,
@@ -553,6 +565,146 @@ async fn post_like(
     }
     let row = fetch_post_row(&pool, post_id).await?;
     Ok(Json(json!({ "post_view": post_json(&row) })))
+}
+
+/// pyfedi `post_post_vote(auth, data, direction)` (app/api/alpha/utils/post.py):
+/// "Unlike post_post_like(), repeating the same vote leaves it in place instead
+/// of removing it."  The Postgres advisory xact lock on the (post, user) pair is
+/// the same exclusion upstream gets from
+/// `redis_client.lock(f"lock:api_vote:post:{post_id}:{user.id}")` — two
+/// concurrent double-taps cannot both read "no vote" and then flip each other.
+async fn post_vote_direction(
+    pool: &PgPool,
+    user_id: i64,
+    post_id: i64,
+    direction: i32,
+    emoji: Option<&str>,
+) -> AppResult<Json<serde_json::Value>> {
+    let community_id: Option<i64> =
+        sqlx::query_scalar("SELECT community_id FROM post WHERE id = $1")
+            .bind(post_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(community_id) = community_id else {
+        return Err(AppError::NotFound("post not found".into()));
+    };
+
+    // Upstream `vote_for_post` returns the unchanged user id when
+    // `can_downvote` is false — the request is still a 200 with the post view.
+    if direction < 0
+        && matches!(
+            crate::voting::check_downvote_allowed(pool, user_id, community_id).await,
+            Err(AppError::Forbidden(_))
+        )
+    {
+        let row = fetch_post_row(pool, post_id).await?;
+        return Ok(Json(json!({ "post_view": post_json(&row) })));
+    }
+
+    let mut tx = pool.begin().await?;
+    let lock_key = format!("api_vote:post:{}:{}", post_id, user_id);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&lock_key)
+        .execute(&mut *tx)
+        .await?;
+
+    let existing: Option<(i32, Option<String>)> = sqlx::query_as(
+        "SELECT value, emoji FROM post_vote WHERE user_id = $1 AND post_id = $2 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(post_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let old = existing.as_ref().map(|e| e.0).unwrap_or(0);
+    let already_voted = (direction > 0 && old > 0) || (direction < 0 && old < 0);
+
+    if already_voted {
+        // Repeat in the same direction: leave it in place.  An emoji argument
+        // still updates the row's label (upstream `if emoji or not already_voted`).
+        if emoji.is_some() {
+            sqlx::query("UPDATE post_vote SET emoji = $1 WHERE user_id = $2 AND post_id = $3")
+                .bind(emoji)
+                .bind(user_id)
+                .bind(post_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    } else {
+        if existing.is_some() {
+            sqlx::query(
+                "UPDATE post_vote SET value = $1, emoji = $2 WHERE user_id = $3 AND post_id = $4",
+            )
+            .bind(direction)
+            .bind(emoji)
+            .bind(user_id)
+            .bind(post_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO post_vote (user_id, post_id, value, emoji) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(user_id)
+            .bind(post_id)
+            .bind(direction)
+            .bind(emoji)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Flip-aware counters: old vote leaves the tally, new vote joins it.
+        sqlx::query(
+            r#"
+            UPDATE post SET
+                score = score - $2 + $3,
+                up_votes = GREATEST(0, up_votes
+                    + CASE WHEN $3 > 0 THEN 1 ELSE 0 END
+                    - CASE WHEN $2 > 0 THEN 1 ELSE 0 END),
+                down_votes = GREATEST(0, down_votes
+                    + CASE WHEN $3 < 0 THEN 1 ELSE 0 END
+                    - CASE WHEN $2 < 0 THEN 1 ELSE 0 END)
+            WHERE id = $1
+            "#,
+        )
+        .bind(post_id)
+        .bind(old)
+        .bind(direction)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    let row = fetch_post_row(pool, post_id).await?;
+    Ok(Json(json!({ "post_view": post_json(&row) })))
+}
+
+async fn post_upvote(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<VotePostBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    post_vote_direction(
+        &pool,
+        auth.user_id,
+        body.post_id,
+        1,
+        body.emoji.as_deref(),
+    )
+    .await
+}
+
+async fn post_downvote(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<VotePostBody>,
+) -> AppResult<Json<serde_json::Value>> {
+    post_vote_direction(
+        &pool,
+        auth.user_id,
+        body.post_id,
+        -1,
+        body.emoji.as_deref(),
+    )
+    .await
 }
 
 async fn post_save(
@@ -1358,6 +1510,8 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/post/replies", get(post_replies))
         .route("/post/site_metadata", get(post_site_metadata))
         .route("/post/like", axum_post(post_like))
+        .route("/post/upvote", axum_post(post_upvote))
+        .route("/post/downvote", axum_post(post_downvote))
         .route("/post/save", put(post_save))
         .route("/post/subscribe", put(post_subscribe))
         .route("/post", axum_post(create_post))

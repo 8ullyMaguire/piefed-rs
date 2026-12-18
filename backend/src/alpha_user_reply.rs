@@ -112,6 +112,16 @@ struct CommentLikeBody {
     score: Option<i32>,
 }
 
+/// pyfedi `VoteCommentRequest` (app/api/alpha/schema.py, v1.9.8):
+/// required `comment_id`, optional `private`, `emoji`.
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+struct VoteCommentBody {
+    comment_id: i64,
+    private: Option<bool>,
+    emoji: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct CommentReportBody {
     comment_id: Option<i64>,
@@ -359,6 +369,8 @@ pub fn router() -> axum::Router<PgPool> {
         .route("/comment", put(edit_comment))
         .route("/comment/delete", post(delete_comment))
         .route("/comment/like", post(comment_like))
+        .route("/comment/upvote", post(comment_upvote))
+        .route("/comment/downvote", post(comment_downvote))
         .route("/comment/save", post(comment_save))
         .route("/comment/subscribe", post(comment_subscribe))
         .route("/comment/report", post(comment_report))
@@ -1400,6 +1412,140 @@ async fn comment_like(
     }
     let cv = comment_view(&pool, comment_id, Some(auth.user_id)).await?;
     Ok(Json(json!({"comment_view": cv})))
+}
+
+/// pyfedi `post_reply_vote(auth, data, direction)` — same non-toggling rule as
+/// the post endpoint.  Lock key mirrors upstream's
+/// `lock:api_vote:reply:{reply_id}:{user.id}` using a Postgres advisory lock.
+async fn comment_vote_direction(
+    pool: &PgPool,
+    user_id: i64,
+    comment_id: i64,
+    direction: i32,
+    emoji: Option<&str>,
+) -> AppResult<Json<Value>> {
+    let community_id: Option<i64> =
+        sqlx::query_scalar("SELECT community_id FROM post_reply WHERE id = $1")
+            .bind(comment_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(community_id) = community_id else {
+        return Err(AppError::NotFound("comment not found".into()));
+    };
+
+    if direction < 0
+        && matches!(
+            crate::voting::check_downvote_allowed(pool, user_id, community_id).await,
+            Err(AppError::Forbidden(_))
+        )
+    {
+        let cv = comment_view(pool, comment_id, Some(user_id)).await?;
+        return Ok(Json(json!({"comment_view": cv})));
+    }
+
+    let mut tx = pool.begin().await?;
+    let lock_key = format!("api_vote:reply:{}:{}", comment_id, user_id);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&lock_key)
+        .execute(&mut *tx)
+        .await?;
+
+    let existing: Option<(i32, Option<String>)> = sqlx::query_as(
+        "SELECT value, emoji FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(comment_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let old = existing.as_ref().map(|e| e.0).unwrap_or(0);
+    let already_voted = (direction > 0 && old > 0) || (direction < 0 && old < 0);
+
+    if already_voted {
+        if emoji.is_some() {
+            sqlx::query(
+                "UPDATE post_reply_vote SET emoji = $1 WHERE user_id = $2 AND post_reply_id = $3",
+            )
+            .bind(emoji)
+            .bind(user_id)
+            .bind(comment_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    } else {
+        if existing.is_some() {
+            sqlx::query(
+                "UPDATE post_reply_vote SET value = $1, emoji = $2 WHERE user_id = $3 AND post_reply_id = $4",
+            )
+            .bind(direction)
+            .bind(emoji)
+            .bind(user_id)
+            .bind(comment_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO post_reply_vote (user_id, post_reply_id, value, emoji) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(user_id)
+            .bind(comment_id)
+            .bind(direction)
+            .bind(emoji)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            r#"
+            UPDATE post_reply SET
+                score = score - $2 + $3,
+                up_votes = GREATEST(0, up_votes
+                    + CASE WHEN $3 > 0 THEN 1 ELSE 0 END
+                    - CASE WHEN $2 > 0 THEN 1 ELSE 0 END),
+                down_votes = GREATEST(0, down_votes
+                    + CASE WHEN $3 < 0 THEN 1 ELSE 0 END
+                    - CASE WHEN $2 < 0 THEN 1 ELSE 0 END)
+            WHERE id = $1
+            "#,
+        )
+        .bind(comment_id)
+        .bind(old)
+        .bind(direction)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    let cv = comment_view(pool, comment_id, Some(user_id)).await?;
+    Ok(Json(json!({"comment_view": cv})))
+}
+
+async fn comment_upvote(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<VoteCommentBody>,
+) -> AppResult<Json<Value>> {
+    comment_vote_direction(
+        &pool,
+        auth.user_id,
+        body.comment_id,
+        1,
+        body.emoji.as_deref(),
+    )
+    .await
+}
+
+async fn comment_downvote(
+    State(pool): State<PgPool>,
+    auth: AuthUser,
+    Json(body): Json<VoteCommentBody>,
+) -> AppResult<Json<Value>> {
+    comment_vote_direction(
+        &pool,
+        auth.user_id,
+        body.comment_id,
+        -1,
+        body.emoji.as_deref(),
+    )
+    .await
 }
 
 async fn comment_save(
