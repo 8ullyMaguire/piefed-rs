@@ -236,6 +236,15 @@ called from `deploy-piefed.sh`: the deploy runs on thinkcentre, which has no
 browser, and a check that silently skips itself is worse than one you run on
 purpose. Run it from a workstation before deploying, or after.
 
+## Estate navigation exception
+
+The desktop and mobile navbars carry one link that pyfedi does not: **Atlas**
+(`https://atlas.polarisocial.xyz`), the Polaris estate metadata catalogue. It is deliberate estate
+wiring in `frontend/src/components.rs`, not accidental drift. DOM parity compares the reference's
+class/id vocabulary against the port (it catches tokens missing from the port, not extra port
+links), and the route manifest is unchanged, so no allowance entry is needed; if a future strict
+parity pass compares link sets, exempt the `Atlas` nav link by name rather than removing it.
+
 ## What S0 does not close
 
 | row | state | what closes it |
