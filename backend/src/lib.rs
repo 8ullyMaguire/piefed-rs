@@ -70,6 +70,7 @@ pub mod tag;
 pub mod topic;
 pub mod totp;
 pub mod user_settings;
+pub mod utils;
 pub mod video;
 pub mod voting;
 

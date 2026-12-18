@@ -46,7 +46,7 @@ use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 
 /// The tag allowlist, verbatim from pyfedi `app/utils.py::allowed_tags`.
-const ALLOWED_TAGS: &[&str] = &[
+pub const ALLOWED_TAGS: &[&str] = &[
     "p",
     "strong",
     "a",
@@ -427,6 +427,20 @@ fn rewrite_embedded_media(html: &str) -> String {
 /// body stays absent; a present one is rendered.
 pub fn to_html_opt(source: Option<&str>) -> Option<String> {
     source.map(to_html)
+}
+
+/// `blockquote_text` (app/utils.py:5287): turn a plain block of text into a
+/// markdown blockquote, one prefixed line per stripped source line.
+pub fn blockquote_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .split('\n')
+        .map(|line| format!("> {}", line.trim_end()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -846,5 +860,17 @@ mod tests {
         let out = to_html("[site](https://www.example.org)");
         assert!(!out.contains("https://https://"), "{out}");
         assert!(out.contains("href=\"https://www.example.org\""), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod v198_helper_tests {
+    use super::blockquote_text;
+
+    #[test]
+    fn blockquote_text_matches_upstream_line_rules() {
+        assert_eq!(blockquote_text("one\n\n two  \nthree"), "> one\n> \n>  two\n> three");
+        assert_eq!(blockquote_text("  solo  "), "> solo");
+        assert_eq!(blockquote_text(""), "");
     }
 }

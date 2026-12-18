@@ -315,8 +315,12 @@ pub async fn lemmy_site(State(pool): State<PgPool>) -> AppResult<Json<Value>> {
     )
     .fetch_all(&pool)
     .await?;
+    let emoji_patterns = crate::utils::emoji_filter_conditions(&pool).await?;
     let custom_emojis: Vec<Value> = emojis
         .iter()
+        .filter(|e| {
+            crate::utils::emoji_allowed(e.image_url.as_deref().unwrap_or(""), &emoji_patterns)
+        })
         .map(|e| {
             let shortcode = e
                 .shortcut

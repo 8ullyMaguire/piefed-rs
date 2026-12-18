@@ -1124,15 +1124,20 @@ async fn list_communities(
     Query(params): Query<ListCommunitiesRequest>,
 ) -> AppResult<Json<Value>> {
     let page = params.page.unwrap_or(1).max(1);
-    let per_page = params.limit.unwrap_or(20).clamp(1, 50);
+    let per_page = params.limit.unwrap_or(10).clamp(1, 100);
     let offset = (page - 1) * per_page;
-    let sort = params.sort.unwrap_or_else(|| "New".to_string());
-
+    let sort = params.sort.unwrap_or_else(|| "Hot".to_string());
     let order = match sort.as_str() {
-        "Top" => "subscriptions_count DESC",
-        "Name" => "name ASC",
-        _ => "created_at DESC",
+        "New" => "c.created_at DESC",
+        "Old" => "c.created_at ASC",
+        "TopSubscribers" => "c.total_subscriptions_count DESC",
+        "NewFederated" => "c.first_federated_at DESC",
+        "OldFederated" => "c.first_federated_at ASC",
+        s if s.starts_with("Top") => "c.post_count DESC",
+        "Name" => "c.name ASC",
+        _ => "c.last_active DESC",
     };
+    let type_ = params.type_.as_deref().unwrap_or("All");
 
     // Upstream's community list applies three viewer-specific block filters
     // (app/api/alpha/utils/community.py:74-83):
@@ -1234,6 +1239,89 @@ async fn list_communities(
         filter_params.push(blocked_instance_ids);
         filters.push(format!("c.instance_id <> ALL(${p})"));
     }
+    let mut extra_int_binds: Vec<i64> = Vec::new();
+    let mut extra_text_binds: Vec<String> = Vec::new();
+    macro_rules! next_int {
+        ($v:expr) => {{
+            extra_int_binds.push($v);
+            filter_params.len() + extra_int_binds.len() + extra_text_binds.len()
+        }};
+    }
+    macro_rules! next_text {
+        ($v:expr) => {{
+            extra_text_binds.push($v);
+            filter_params.len() + extra_int_binds.len() + extra_text_binds.len()
+        }};
+    }
+    // Community listing type (app/api/alpha/utils/community.py:47-55).
+    match type_ {
+        "Subscribed" => {
+            if let Some(uid) = viewer_id {
+                let p = next_int!(uid);
+                filters.push(format!(
+                    "EXISTS (SELECT 1 FROM community_member cm WHERE cm.user_id = ${p} AND cm.community_id = c.id)"
+                ));
+            } else {
+                filters.push("FALSE".to_string());
+            }
+        }
+        "Local" => filters.push("c.ap_id IS NULL".to_string()),
+        "ModeratorView" | "Moderating" => {
+            if let Some(uid) = viewer_id {
+                let p = next_int!(uid);
+                filters.push(format!(
+                    "EXISTS (SELECT 1 FROM community_member cm WHERE cm.user_id = ${p} AND cm.community_id = c.id AND cm.role >= 2)"
+                ));
+            } else {
+                filters.push("FALSE".to_string());
+            }
+        }
+        _ => {}
+    }
+    // Private communities are visible only to members (upstream lines 58-72).
+    if let Some(uid) = viewer_id {
+        let p = next_int!(uid);
+        filters.push(format!(
+            "(c.private = FALSE OR EXISTS (SELECT 1 FROM community_member cm WHERE cm.user_id = ${p} AND cm.community_id = c.id))"
+        ));
+    } else {
+        filters.push("c.private = FALSE".to_string());
+    }
+    // NSFW/NSFL/genAI preference filters (upstream lines 84-94).
+    let show_nsfw = params.show_nsfw.unwrap_or(false);
+    let show_nsfl = params.show_nsfl.unwrap_or(show_nsfw);
+    let show_genai = params.show_genai.unwrap_or(true);
+    if let Some(uid) = viewer_id {
+        let (hide_nsfw, hide_nsfl, hide_genai): (i32, i32, i32) = sqlx::query_as(
+            r#"SELECT hide_nsfw, hide_nsfl, hide_gen_ai FROM "user" WHERE id = $1"#,
+        )
+        .bind(uid)
+        .fetch_optional(&pool)
+        .await?
+        .unwrap_or((0, 0, 0));
+        if hide_nsfw != 0 && !show_nsfw {
+            filters.push("c.nsfw = FALSE".to_string());
+        }
+        if hide_nsfl != 0 && !show_nsfl {
+            filters.push("c.nsfl = FALSE".to_string());
+        }
+        if hide_genai != 0 && !show_genai {
+            filters.push("c.ai_generated = FALSE".to_string());
+        }
+    } else {
+        if !show_nsfw {
+            filters.push("c.nsfw = FALSE".to_string());
+        }
+        if !show_nsfl {
+            filters.push("c.nsfl = FALSE".to_string());
+        }
+    }
+    if let Some(q) = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        let p = next_text!(format!("%{q}%"));
+        filters.push(format!(
+            "(c.title ILIKE ${p} OR c.ap_id ILIKE ${p} OR c.name ILIKE ${p})"
+        ));
+    }
     let filter_sql = if filters.is_empty() {
         String::new()
     } else {
@@ -1256,12 +1344,18 @@ async fn list_communities(
         WHERE c.banned = FALSE AND c.searchable = TRUE{filter_sql}
         ORDER BY {order} LIMIT ${} OFFSET ${}
         "#,
-        filter_params.len() + 1,
-        filter_params.len() + 2
+        filter_params.len() + extra_int_binds.len() + extra_text_binds.len() + 1,
+        filter_params.len() + extra_int_binds.len() + extra_text_binds.len() + 2
     );
     let mut q = sqlx::query(&page_sql);
     for p in &filter_params {
         q = q.bind(p);
+    }
+    for v in &extra_int_binds {
+        q = q.bind(v);
+    }
+    for v in &extra_text_binds {
+        q = q.bind(v);
     }
     let rows = q
         .bind(per_page as i64)
@@ -1300,9 +1394,15 @@ async fn list_communities(
     for p in &filter_params {
         count_q = count_q.bind(p);
     }
+    for v in &extra_int_binds {
+        count_q = count_q.bind(v);
+    }
+    for v in &extra_text_binds {
+        count_q = count_q.bind(v);
+    }
     let total: i64 = count_q.fetch_one(&pool).await?;
     let next_page = if (offset + rows.len() as i64) < total {
-        Some(page + 1)
+        Some((page + 1).to_string())
     } else {
         None
     };
@@ -2228,6 +2328,12 @@ pub struct ListCommunitiesRequest {
     pub page: Option<i64>,
     pub limit: Option<i64>,
     pub sort: Option<String>,
+    pub q: Option<String>,
+    #[serde(rename = "type_")]
+    pub type_: Option<String>,
+    pub show_nsfw: Option<bool>,
+    pub show_nsfl: Option<bool>,
+    pub show_genai: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

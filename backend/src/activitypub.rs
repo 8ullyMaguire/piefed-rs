@@ -5691,21 +5691,23 @@ async fn handle_create(
     let object = activity
         .get("object")
         .ok_or_else(|| AppError::BadRequest("Create has no object".into()))?;
-    let object_type = object
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let object_type = ["Page", "Article", "Link", "Note", "Question", "Event"]
+        .iter()
+        .find(|t| crate::utils::activity_is_type(object, &[**t]))
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| {
+            object
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        });
     let object_id = object
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let is_update = activity
-        .get("type")
-        .and_then(|v| v.as_str())
-        .map(|t| t == "Update")
-        .unwrap_or(false);
+    let is_update = crate::utils::activity_is_type(activity, &["Update"]);
 
     // Only handle Page/Article/Link/Note/Question/Event objects
     let content_types = ["Page", "Article", "Link", "Note", "Question", "Event"];
@@ -6335,7 +6337,7 @@ async fn handle_announced(
     }
 
     let inner_type = inner.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if inner_type == "Announce" {
+    if crate::utils::activity_is_type(inner, &["Announce"]) {
         reject("nested Announce is not dispatched");
         log_activity(pool, &log_id, inner_type, outer_actor.instance_id, false, Some(payload), "failure").await?;
         return Ok(());
@@ -6701,11 +6703,44 @@ async fn dispatch_inbox_activity(
     actor: &RemoteActorRow,
     actor_type: &str,
 ) -> AppResult<()> {
-    let activity_type = payload
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let activity_type = {
+        let types: Vec<String> = match payload.get("type") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        const KNOWN: &[&str] = &[
+            "Follow",
+            "Undo",
+            "Announce",
+            "QuoteRequest",
+            "Create",
+            "Update",
+            "Delete",
+            "Accept",
+            "Reject",
+            "Like",
+            "EmojiReact",
+            "Dislike",
+            "PollVote",
+            "Flag",
+            "Lock",
+            "Add",
+            "Remove",
+            "Move",
+            "Block",
+            "ChooseAnswer",
+        ];
+        KNOWN
+            .iter()
+            .find(|k| types.iter().any(|t| t == *k))
+            .map(|k| k.to_string())
+            .or_else(|| types.into_iter().next())
+            .unwrap_or_default()
+    };
     let ap_id = payload
         .get("id")
         .and_then(|v| v.as_str())

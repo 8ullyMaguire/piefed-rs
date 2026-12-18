@@ -2004,3 +2004,137 @@ async fn v198_notifications_return_nested_views_and_accept_upstream_state_keys()
         .unwrap();
     assert!(read);
 }
+
+#[tokio::test]
+async fn v198_community_list_q_matches_name_and_applies_type_and_show_filters() {
+    let db = pool().await;
+    let client = client();
+    let (_uid, token) = register(&client, &db, "v198clv").await;
+    let community_id = create_community(&client, &token).await;
+    let (name, title): (String, Option<String>) = sqlx::query_as(
+        "SELECT name, title FROM community WHERE id = $1",
+    )
+    .bind(community_id)
+    .fetch_one(&db)
+    .await
+    .expect("community lookup");
+    let title = title.unwrap_or_default();
+
+    // A fragment of the machine name (not the title) must find the community.
+    let fragment: String = name.chars().take(12).collect();
+    let resp = client
+        .get(format!(
+            "{}/api/alpha/community/list?limit=50&type_=Local&q={}",
+            base_url(),
+            fragment
+        ))
+        .send()
+        .await
+        .expect("community list q");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["communities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["community"]["id"] == json!(community_id)),
+        "name fragment {fragment} must match: {body}"
+    );
+
+    // Title match still works.
+    let resp = client
+        .get(format!(
+            "{}/api/alpha/community/list?limit=50&type_=Local&q={}",
+            base_url(),
+            title.replace(' ', "%20")
+        ))
+        .send()
+        .await
+        .expect("community list title");
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["communities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["community"]["id"] == json!(community_id)),
+        "title match: {body}"
+    );
+
+    // Matching is ILIKE (case-insensitive) and a missing fragment matches none.
+    let resp = client
+        .get(format!(
+            "{}/api/alpha/community/list?limit=50&type_=Local&q={}",
+            base_url(),
+            fragment.to_uppercase()
+        ))
+        .send()
+        .await
+        .expect("community list uppercase");
+    let body: Value = resp.json().await.unwrap();
+    assert!(body["communities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["community"]["id"] == json!(community_id)));
+
+    let resp = client
+        .get(format!(
+            "{}/api/alpha/community/list?limit=50&type_=Local&q=no-such-name-{}",
+            base_url(),
+            unique("missing")
+        ))
+        .send()
+        .await
+        .expect("community list miss");
+    let body: Value = resp.json().await.unwrap();
+    assert!(!body["communities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["community"]["id"] == json!(community_id)));
+
+    // NSFW filtering: default anonymous hides it, show_nsfw=true reveals it.
+    sqlx::query("UPDATE community SET nsfw = TRUE WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let resp = client
+        .get(format!(
+            "{}/api/alpha/community/list?limit=50&type_=Local&q={}",
+            base_url(),
+            fragment
+        ))
+        .send()
+        .await
+        .expect("nsfw hidden");
+    let body: Value = resp.json().await.unwrap();
+    assert!(!body["communities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["community"]["id"] == json!(community_id)),
+        "anonymous list hides nsfw by default: {body}");
+    let resp = client
+        .get(format!(
+            "{}/api/alpha/community/list?limit=50&type_=Local&show_nsfw=true&q={}",
+            base_url(),
+            fragment
+        ))
+        .send()
+        .await
+        .expect("nsfw shown");
+    let body: Value = resp.json().await.unwrap();
+    assert!(body["communities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["community"]["id"] == json!(community_id)));
+    sqlx::query("UPDATE community SET nsfw = FALSE WHERE id = $1")
+        .bind(community_id)
+        .execute(&db)
+        .await
+        .unwrap();
+}
