@@ -87,6 +87,9 @@ const ALLOWED_TAGS: &[&str] = &[
     "ruby",
     "rt",
     "rp",
+    // pyfedi v1.9.8 adds `input` to the allowlist for markdown task-list
+    // checkboxes; only `type=checkbox` survives (enforced after sanitizing).
+    "input",
 ];
 
 /// Tags whose *content* is dropped, not just their markup. pyfedi's loop calls
@@ -123,6 +126,9 @@ fn tag_attributes() -> HashMap<&'static str, HashSet<&'static str>> {
                 // Upstream extends `video`'s attributes and never reaches
                 // `audio`'s, because its allowlist has no `audio` tag at all.
                 "audio" => attrs.extend(["controls", "preload", "loop"]),
+                // pyfedi v1.9.8 allowlist: only the task-list checkbox
+                // attributes; non-checkbox inputs are dropped after sanitizing.
+                "input" => attrs.extend(["type", "checked", "disabled"]),
                 _ => {}
             }
             (*tag, attrs)
@@ -141,9 +147,10 @@ fn sanitizer() -> ammonia::Builder<'static> {
         // ammonia denies them by default, which would silently de-link every
         // internal reference.
         .url_relative(ammonia::UrlRelative::PassThrough)
-        // pyfedi sets these on every outbound anchor.
-        .link_rel(Some("nofollow ugc"))
-        .set_tag_attribute_value("a", "target", "_blank")
+        // pyfedi v1.9.8: rel/target are only added to anchors whose href is
+        // not a `#fragment`; ammonia's own options cannot express that, so
+        // they are added after sanitizing (`rewrite_links_and_inputs`).
+        .link_rel(None)
         .strip_comments(true);
     builder
 }
@@ -182,7 +189,92 @@ pub fn to_html(source: &str) -> String {
     let rendered = fix_www_links(&rendered);
     let rendered = rewrite_embedded_media(&rendered);
 
-    sanitizer().clean(&rendered).to_string()
+    let sanitized = sanitizer().clean(&rendered).to_string();
+    rewrite_links_and_inputs(&sanitized)
+}
+
+/// Post-sanitize passes mirroring pyfedi v1.9.8 `allowlist_html`:
+///
+/// * `<span class="...invisible...">` / `ellipsis` are unwrapped (Mastodon
+///   hides URL fragments in them; the text must remain visible);
+/// * `<input>` is kept only as a checkbox, with `type/checked/disabled`;
+/// * an empty anchor `<a href="url"></a>` (href not starting `#`) becomes
+///   `<a href="url">url</a>`, while `#fragment` anchors stay empty;
+/// * `rel="nofollow ugc" target="_blank"` is added only to anchors whose href
+///   does not start with `#`.
+fn rewrite_links_and_inputs(html: &str) -> String {
+    static SPAN: OnceLock<Regex> = OnceLock::new();
+    static INPUT: OnceLock<Regex> = OnceLock::new();
+    static ANCHOR: OnceLock<Regex> = OnceLock::new();
+    static HREF: OnceLock<Regex> = OnceLock::new();
+
+    let span = SPAN.get_or_init(|| {
+        Regex::new(r#"<span\b[^>]*class="[^"]*(?:invisible|ellipsis)[^"]*"[^>]*>(.*?)</span>"#)
+            .expect("span unwrap regex")
+    });
+    let input = INPUT.get_or_init(|| Regex::new(r"<input\b[^>]*>").expect("input regex"));
+    let anchor = ANCHOR.get_or_init(|| Regex::new(r"<a\b[^>]*>").expect("anchor regex"));
+    let href = HREF.get_or_init(|| Regex::new(r#"href="([^"]*)""#).expect("href regex"));
+
+    let mut out = html.to_string();
+    // Non-greedy unwrap; nested invisible spans are rare (they wrap a URL
+    // fragment), repeat until stable so an inner one is not left behind.
+    loop {
+        let next = span.replace_all(&out, "$1").into_owned();
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+
+    out = input
+        .replace_all(&out, |caps: &regex::Captures| {
+            let tag = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            if tag.contains(r#"type="checkbox""#) {
+                tag.to_string()
+            } else {
+                String::new()
+            }
+        })
+        .into_owned();
+
+    let mut rebuilt = String::with_capacity(out.len() + 64);
+    let mut last = 0usize;
+    for m in anchor.find_iter(&out) {
+        rebuilt.push_str(&out[last..m.start()]);
+        let tag = m.as_str();
+        let href_value = href
+            .captures(tag)
+            .and_then(|c| c.get(1))
+            .map(|v| v.as_str().to_string());
+        let ends_empty = out[m.end()..].starts_with("</a>");
+        match href_value {
+            Some(h) if !h.starts_with('#') => {
+                if ends_empty {
+                    // `<a href="url">url</a>` — the expansion happens before
+                    // rel/target in upstream, and the expanded anchor then gets
+                    // rel/target in the same allowlist pass.
+                    rebuilt.push_str(&tag[..tag.len() - 1]);
+                    rebuilt.push_str(r#" rel="nofollow ugc" target="_blank">"#);
+                    rebuilt.push_str(&h);
+                    rebuilt.push_str("</a>");
+                    last = m.end() + 4;
+                } else {
+                    rebuilt.push_str(&tag[..tag.len() - 1]);
+                    rebuilt.push_str(r#" rel="nofollow ugc" target="_blank">"#);
+                    last = m.end();
+                }
+            }
+            // A href fragment anchor (or an anchor without href) keeps its
+            // original tag: upstream adds no rel/target to `#` links.
+            _ => {
+                rebuilt.push_str(tag);
+                last = m.end();
+            }
+        }
+    }
+    rebuilt.push_str(&out[last..]);
+    rebuilt
 }
 
 /// Emit `<s>` for strikethrough rather than CommonMark's `<del>`.
@@ -474,6 +566,45 @@ mod tests {
         let out = to_html("[site](https://example.org)");
         assert!(out.contains("rel=\"nofollow ugc\""), "{out}");
         assert!(out.contains("target=\"_blank\""), "{out}");
+    }
+
+    #[test]
+    fn v198_empty_anchors_and_fragment_links_follow_upstream() {
+        // Empty non-fragment anchors are expanded to show the URL; `#fragment`
+        // anchors stay empty and get neither rel nor target (pyfedi v1.9.8).
+        let out = to_html("<a href=\"https://example.org/x\"></a> <a href=\"#sec\"></a>");
+        assert!(
+            out.contains("<a href=\"https://example.org/x\" rel=\"nofollow ugc\" target=\"_blank\">https://example.org/x</a>"),
+            "{out}"
+        );
+        assert!(out.contains("<a href=\"#sec\"></a>"), "fragment anchor changed: {out}");
+        assert!(!out.contains("href=\"#sec\" rel"), "fragment got rel: {out}");
+
+        let out = to_html("[jump](#section)");
+        assert!(out.contains("href=\"#section\""), "{out}");
+        assert!(!out.contains("nofollow"), "fragment link got rel: {out}");
+    }
+
+    #[test]
+    fn v198_inputs_only_keep_checkboxes() {
+        let out = to_html(
+            "<input type=\"text\" name=\"q\"> <input type=\"checkbox\" checked disabled>",
+        );
+        assert!(!out.contains("type=\"text\""), "text input survived: {out}");
+        assert!(!out.contains("name=\"q\""), "{out}");
+        assert!(out.contains("<input"), "checkbox dropped: {out}");
+        assert!(out.contains("type=\"checkbox\""), "{out}");
+        assert!(out.contains("checked"), "{out}");
+        assert!(out.contains("disabled"), "{out}");
+    }
+
+    #[test]
+    fn v198_mastodon_invisible_and_ellipsis_spans_are_unwrapped() {
+        let out = to_html(
+            "<span class=\"invisible\">https://</span>example.org/<span class=\"ellipsis\"></span>",
+        );
+        assert!(!out.contains("<span"), "span survived: {out}");
+        assert!(out.contains("https://example.org/"), "text lost: {out}");
     }
 
     #[test]
