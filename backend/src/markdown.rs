@@ -34,6 +34,7 @@
 //! | upstream pass | why it is not ported |
 //! |---|---|
 //! | `handle_indented_codeblocks` (`:912`) | a markdown2 workaround — CommonMark *defines* indented code blocks, and the two tests below are the evidence for leaving it alone |
+//! | `handle_hr` (`:574`) | CommonMark already parses all of upstream's cases, including `---` as a setext heading; the v198 test pins them |
 //! | `handle_better_lists` (`:864`) | inserts blank lines before list runs, changing Markdown behaviour *away* from CommonMark: an owner decision, not a port |
 //! | `handle_blockquotes`, `handle_bold_em`, `handle_lemmy_autocomplete`, `handle_naked_spoilers`, `handle_spoiler_spacing` | markdown2-shaped pre-passes for syntax CommonMark already parses; each wants its own reading before it is ported |
 //! | `handle_video_embeds` (`:683`) | the rich shape it gives a *markdown-syntax* embed — a download link and the alt text as a description — is not reproduced; this port emits the player (see [`rewrite_embedded_media`]) |
@@ -163,10 +164,10 @@ fn options() -> Options {
     opts.insert(Options::ENABLE_FOOTNOTES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_SMART_PUNCTUATION);
-    // Deliberately absent: ENABLE_TASKLISTS. Upstream does not enable markdown2's
-    // `task_list` extra, and its allowlist has no `input` tag — so enabling it
-    // here would render checkboxes that the sanitizer then silently deletes,
-    // losing the checked state without a trace.
+    // pyfedi v1.9.8: markdown2's `task_list` extra is enabled and `input` is
+    // in the allowlist, so `- [x]` renders a checkbox. Only checkboxes
+    // survive the post-sanitize pass.
+    opts.insert(Options::ENABLE_TASKLISTS);
     opts
 }
 
@@ -487,16 +488,55 @@ mod tests {
     }
 
     #[test]
-    fn does_not_render_checkboxes_the_sanitizer_would_delete() {
-        // Upstream enables no task_list extra and allows no `input` tag. A
-        // checkbox that survives parsing only to be stripped is worse than one
-        // never rendered: the tick disappears with no trace.
-        let out = to_html("- [x] done");
-        assert!(!out.contains("<input"), "{out}");
-        assert!(
-            out.contains("[x] done"),
-            "the literal text must survive: {out}"
+    fn renders_task_list_checkboxes_through_the_allowlist() {
+        // pyfedi v1.9.8 enables task_list and allows input; pulldown emits the
+        // boxes and the allowlist keeps only type=checkbox/checked/disabled.
+        let out = to_html("- [ ] unchecked task\n- [x] checked task\n- regular item");
+        assert!(out.contains("type=\"checkbox\""), "{out}");
+        assert!(out.contains("checked"), "{out}");
+        assert!(out.contains("unchecked task"), "{out}");
+        assert!(out.contains("regular item"), "{out}");
+    }
+
+    #[test]
+    fn v198_markdown_blockquote_list_and_bold_delta() {
+        // Single-newline bold stays strong; a blank line breaks it.
+        let out = to_html("__two\nlines__");
+        assert!(out.contains("<strong>two\nlines</strong>"), "{out}");
+        let out = to_html("__two\n\nlines__");
+        assert!(!out.contains("<strong>"), "{out}");
+        assert!(out.contains("__two"), "{out}");
+
+        // Second paragraphs under nested list items are paragraphs, not
+        // indented code blocks.
+        let out = to_html(
+            "- Top level\n\n    Second paragraph\n\n  - Second level\n\n      Second paragraph\n\n      - Third level\n\n        Second paragraph.",
         );
+        assert!(!out.contains("<pre><code>"), "list paragraphs became code: {out}");
+        assert!(out.contains("Third level"), "{out}");
+        assert!(out.contains("Second paragraph."), "{out}");
+
+        // Nested blockquotes stay nested.
+        let out = to_html("> > > first\n> > > paragraph\n> > > \n> > > second");
+        assert_eq!(out.matches("<blockquote>").count(), 3, "{out}");
+        assert_eq!(out.matches("</blockquote>").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn v198_hr_cases_match_upstream_cases() {
+        for (markdown, expect_hr) in [
+            ("First line\n\n---\n\nSecond line", true),
+            ("First line\n\n***\n\nSecond line", true),
+            ("First line\n\n___\n\nSecond line", true),
+            ("First line\n\n * * * \n\nSecond line", true),
+            ("First line\n * * * \nSecond line", true),
+            ("First line\n---\n\nSecond line", false),
+        ] {
+            let out = to_html(markdown);
+            assert_eq!(out.contains("<hr"), expect_hr, "{markdown:?}: {out}");
+        }
+        let out = to_html("First line\n---\n\nSecond line");
+        assert!(out.contains("<h2>First line</h2>"), "{out}");
     }
 
     #[test]
