@@ -239,6 +239,8 @@ pub fn build_router(pool: PgPool) -> Router {
     let tag_routes = Router::new()
         .route("/", get(tag::list))
         .route("/", axum_post(tag::create))
+        .route("/cloud", get(tag::cloud_global))
+        .route("/cloud/{kind}/{category_id}", get(tag::cloud_scoped))
         .route("/{name}/posts", get(tag::get_posts))
         .with_state(pool.clone());
 

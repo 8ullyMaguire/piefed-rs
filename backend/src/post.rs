@@ -1494,6 +1494,14 @@ async fn attach_tags(conn: &mut PgConnection, post_id: i64, tags: &[String]) -> 
         .bind(tag_id)
         .execute(&mut *conn)
         .await?;
+        sqlx::query(
+            "UPDATE tag SET post_count = (SELECT COUNT(*) FROM post_tag pt \
+                 JOIN post p ON p.id = pt.post_id \
+                 WHERE pt.tag_id = $1 AND p.deleted = FALSE) WHERE id = $1",
+        )
+        .bind(tag_id)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }

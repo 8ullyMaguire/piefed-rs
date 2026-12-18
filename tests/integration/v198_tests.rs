@@ -2138,3 +2138,193 @@ async fn v198_community_list_q_matches_name_and_applies_type_and_show_filters() 
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn v198_tag_cloud_limits_window_ordering_and_relationships() {
+    let db = pool().await;
+    let client = client();
+    // The shared test database outlives failed runs; clear only this test's
+    // own uniquely prefixed tags so the global cloud counts are deterministic.
+    sqlx::query("DELETE FROM tag WHERE name LIKE 'cloudtag_%'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (_uid, token) = register(&client, &db, "v198tagv").await;
+    let community_id = create_community(&client, &token).await;
+    let post_id = create_post(&client, &token, community_id).await;
+    let prefix = unique("cloudtag");
+
+    // 105 non-banned tags all attached to one recent live post. `post_count`
+    // drives the global cloud (upstream reads the denormalised column) and
+    // tags use 1 so every row qualifies.
+    let mut tag_ids = Vec::new();
+    for n in 0..105 {
+        let name = format!("{}_{}", prefix, n);
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO tag (name, post_count) VALUES ($1, 1) RETURNING id",
+        )
+        .bind(&name)
+        .fetch_one(&db)
+        .await
+        .expect("insert tag");
+        sqlx::query("INSERT INTO post_tag (post_id, tag_id) VALUES ($1, $2)")
+            .bind(post_id)
+            .bind(id)
+            .execute(&db)
+            .await
+            .expect("insert post_tag");
+        tag_ids.push(id);
+    }
+    let zero_id = *tag_ids.last().unwrap();
+    sqlx::query("UPDATE tag SET post_count = 0 WHERE id = $1")
+        .bind(zero_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let top_ids: Vec<i64> = tag_ids[..104].to_vec();
+
+    // Global: five per_page=50 pages; cloud array capped at 100 by
+    // GLOBAL_TAG_CLOUD_MAX_TAGS, and the post_count=0 tag is not in it.
+    let resp = client
+        .get(format!("{}/api/tags/cloud", base_url()))
+        .send()
+        .await
+        .expect("global cloud p1");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["per_page"], json!(50));
+    assert_eq!(body["page"], json!(1));
+    assert_eq!(body["tags"].as_array().unwrap().len(), 50);
+    assert_eq!(body["tags_data"].as_array().unwrap().len(), 100);
+    assert_eq!(body["total"], json!(104));
+    assert_eq!(body["next_page"], json!(2));
+    assert_eq!(body["prev_page"], Value::Null);
+    assert!(body["tags_data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["id"] != json!(zero_id)), "{body}");
+
+    let resp = client
+        .get(format!("{}/api/tags/cloud?page=3", base_url()))
+        .send()
+        .await
+        .expect("global cloud p3");
+    let body3: Value = resp.json().await.unwrap();
+    assert_eq!(body3["tags"].as_array().unwrap().len(), 4, "{body3}");
+    assert_eq!(body3["next_page"], Value::Null);
+    assert_eq!(body3["prev_page"], json!(2));
+
+    // Co-occurrence: every top tag pair shares the one post -> 99 partners
+    // among the top 100 (the 5 beyond the cloud and itself excluded).
+    let first_id = body["tags_data"][0]["id"].as_i64().unwrap();
+    let rel = &body["tag_relationships"][first_id.to_string()];
+    assert_eq!(rel.as_object().unwrap().len(), 99, "{body}");
+    let partner = top_ids.iter().find(|&&id| id != first_id).copied().unwrap();
+    assert_eq!(rel[partner.to_string()], json!(1));
+
+    // Global 30-day window: an old post removes its tags from the global cloud...
+    sqlx::query("UPDATE post SET posted_at = NOW() - INTERVAL '31 days' WHERE id = $1")
+        .bind(post_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let resp = client
+        .get(format!("{}/api/tags/cloud", base_url()))
+        .send()
+        .await
+        .expect("global cloud old");
+    let old_body: Value = resp.json().await.unwrap();
+    assert_eq!(old_body["total"], json!(0), "{old_body}");
+    assert!(old_body["tags_data"].as_array().unwrap().is_empty());
+
+    // ...while a scoped community cloud counts live posts with no window, so
+    // the old post still counts and the 50-tag scoped cap applies.
+    let resp = client
+        .get(format!(
+            "{}/api/tags/cloud/community/{}",
+            base_url(),
+            community_id
+        ))
+        .send()
+        .await
+        .expect("community cloud old");
+    assert_eq!(resp.status().as_u16(), 200);
+    let scoped: Value = resp.json().await.unwrap();
+    assert_eq!(scoped["total"], json!(105), "{scoped}");
+    assert_eq!(scoped["tags"].as_array().unwrap().len(), 50);
+    assert_eq!(scoped["tags_data"].as_array().unwrap().len(), 50);
+    assert_eq!(scoped["next_page"], json!(2));
+    assert_eq!(scoped["category"], json!("community"));
+    assert_eq!(scoped["category_id"], json!(community_id));
+    assert!(scoped["tags_data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["numPosts"] == json!(1)), "{scoped}");
+
+    // Restore recent: global includes the zero-count tag only in the scoped
+    // list, not the global one (upstream filter Tag.post_count > 0).
+    sqlx::query("UPDATE post SET posted_at = NOW() WHERE id = $1")
+        .bind(post_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let resp = client
+        .get(format!("{}/api/tags/cloud", base_url()))
+        .send()
+        .await
+        .expect("global cloud restored");
+    let restored: Value = resp.json().await.unwrap();
+    assert_eq!(restored["total"], json!(104));
+    assert!(restored["tags_data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["id"] != json!(zero_id)));
+
+    // A missing category is a 404, not an empty cloud.
+    let resp = client
+        .get(format!("{}/api/tags/cloud/community/999999999", base_url()))
+        .send()
+        .await
+        .expect("missing community cloud");
+    assert_eq!(resp.status().as_u16(), 404);
+
+    // `/tags` page ordering: denormalised post_count descending, 100/page,
+    // includes zero-count non-banned tags.
+    sqlx::query("UPDATE tag SET post_count = 500 WHERE id = $1")
+        .bind(zero_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let resp = client
+        .get(format!("{}/api/tags?search={}", base_url(), prefix))
+        .send()
+        .await
+        .expect("tags page");
+    let page: Value = resp.json().await.unwrap();
+    assert_eq!(page["per_page"], json!(100), "tags page body: {page}");
+    assert_eq!(page["total"], json!(105));
+    assert_eq!(page["tags"].as_array().unwrap().len(), 100);
+    assert_eq!(
+        page["tags"][0]["id"],
+        json!(zero_id),
+        "post_count ordering puts the boosted tag first: {page}"
+    );
+    let resp = client
+        .get(format!("{}/api/tags?search={}&page=2", base_url(), prefix))
+        .send()
+        .await
+        .expect("tags page 2");
+    let page2: Value = resp.json().await.unwrap();
+    assert_eq!(page2["tags"].as_array().unwrap().len(), 5);
+
+    // isolation cleanup: run uses a fresh post/community per invocation, but
+    // zero out the boosted count so later list assertions see honest values.
+    sqlx::query("UPDATE tag SET post_count = 0 WHERE id = $1")
+        .bind(zero_id)
+        .execute(&db)
+        .await
+        .unwrap();
+}
