@@ -228,55 +228,31 @@ echo "wrote $UNIT"
 
 # --------------------------------------------------------------- 4. nginx site
 say "nginx site on :$PUBLIC_PORT -> 127.0.0.1:$APP_PORT"
-# The vhost this script would write is the pre-ADR-0032 shape: `location /` proxies
-# EVERYTHING to the app, which has no route for "/" — that is ledger 372, the front
-# page answering 404 while the unit was healthy. The live host runs the split
-# version (static SPA at /var/www/piefed, /api/ + /uploads/ + /post/ +
-# /.well-known/ proxied). Overwriting it silently would re-break the front door,
-# so the write is skipped when the installed vhost already serves the SPA.
-if sudo grep -q 'root /var/www/piefed' /etc/nginx/sites-available/piefed 2>/dev/null; then
-  echo "existing vhost serves the SPA from /var/www/piefed (ADR 0032) — left untouched"
-  echo "  to re-write it from this script (the OLD shape), run: sudo rm /etc/nginx/sites-available/piefed"
-else
-sudo tee /etc/nginx/sites-available/piefed >/dev/null <<EOF
-server {
-    listen $PUBLIC_PORT;
-    server_name $DOMAIN;
-
-    # $PUBLIC_PORT is the PUBLIC port -- it is what the Cloudflare route
-    # ($DOMAIN -> http://localhost:$PUBLIC_PORT) targets, and nginx owns
-    # it. The app is piefed-rs on loopback $APP_PORT under the
-    # piefed.service user unit. Do not put the app on $PUBLIC_PORT.
-    #
-    # The app is bound with BIND_ADDR=127.0.0.1:$APP_PORT, so it is not
-    # reachable directly on any interface -- if this vhost is down the port
-    # refuses connections rather than serving the app unproxied.
-
-    proxy_read_timeout 60s;
-    proxy_send_timeout 60s;
-    proxy_connect_timeout 10s;
-
-    # Uploads (images/video) go through the API.
-    client_max_body_size 25m;
-
-    location = /sitemap.xml {
-        proxy_pass http://127.0.0.1:$APP_PORT;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header Accept-Encoding "";
-    }
-
-    location / {
-        proxy_pass http://127.0.0.1:$APP_PORT;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-    }
+# The vhost is a FILE: deploy/piefed.vhost, installed verbatim here with the three
+# variables above substituted. The script owns it; there is no second description.
+#
+# Until 2026-12-19 this step was a heredoc holding the pre-ADR-0032 shape
+# (`location /` proxying everything to an app with no route for "/" — ledger 372: the
+# front page answering 404 while the unit was healthy) and it skipped the write
+# whenever the installed file already served the SPA. The live file had therefore
+# drifted from every record — the estate-icons include, the gzip block for the wasm
+# bundle and the ActivityPub path blocks were added by hand — and a fresh host (or a
+# deleted vhost) got the old shape back: no `gzip_types`, so the 6.5 MB wasm bundle
+# reached the browser uncompressed, and a front door that answered 404.
+VHOST_SRC="$REPO/deploy/piefed.vhost"
+[ -f "$VHOST_SRC" ] || { echo "MISSING $VHOST_SRC — the vhost record this step installs"; exit 1; }
+VHOST_TMP=$(mktemp)
+sed -e "s/\b8020\b/$PUBLIC_PORT/g" \
+    -e "s/\b8021\b/$APP_PORT/g" \
+    -e "s/piefed\.polarisocial\.xyz/$DOMAIN/g" "$VHOST_SRC" > "$VHOST_TMP"
+tr '\n' ' ' < "$VHOST_TMP" | grep -Eq 'gzip_types[^;]*application/wasm' || {
+  echo "the vhost record $VHOST_SRC has no gzip_types application/wasm; installing it would"
+  echo "serve the wasm bundle uncompressed again — refusing"
+  rm -f "$VHOST_TMP"; exit 1
 }
-EOF
-fi
+sudo install -m 644 -o root -g root "$VHOST_TMP" /etc/nginx/sites-available/piefed
+rm -f "$VHOST_TMP"
+echo "installed $VHOST_SRC -> /etc/nginx/sites-available/piefed (ports/domain substituted)"
 sudo ln -sfn /etc/nginx/sites-available/piefed /etc/nginx/sites-enabled/piefed
 echo "enabled /etc/nginx/sites-enabled/piefed"
 

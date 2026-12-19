@@ -1,11 +1,13 @@
 # The installed vhost for piefed.polarisocial.xyz, recorded here verbatim.
 #
-# WHO WRITES IT: nobody in this repo. `deploy/deploy-piefed.sh` deliberately
-# leaves the installed file alone — the vhost it would generate is the
-# pre-ADR-0032 shape (`location /` proxies everything to an app with no route
-# for "/"), which is ledger 372, the front page answering 404 while the unit was
-# healthy. So the live file at /etc/nginx/sites-available/piefed is the source of
-# truth and this copy is the reviewable record of it.
+# WHO WRITES IT: `deploy/deploy-piefed.sh` step 4 installs THIS file verbatim into
+# /etc/nginx/sites-available/piefed, substituting only its port and domain variables
+# (8020 -> $PUBLIC_PORT, 8021 -> $APP_PORT, piefed.polarisocial.xyz -> $DOMAIN). The
+# script used to write a heredoc with the pre-ADR-0032 shape instead and skip the
+# write when the installed file served the SPA, so a fresh host got that old shape —
+# ledger 372 (the front page answering 404 while the unit was healthy) plus no
+# gzip_types, leaving the wasm bundle uncompressed. Since 2026-12-19 the record is the
+# one description: edit it here and redeploy.
 #
 # WHY A COPY AT ALL: on 2026-11-11 the app started refusing its own ActivityPub
 # surface (backend/src/federation.rs, driven by `FEDERATION`, written from
@@ -21,6 +23,9 @@
 # the gzip block for the wasm bundle were added there and never copied back);
 # this copy is now the whole installed body, plus the `location /` ->
 # `try_files $uri @spa` change that moves the SPA's 404 decision into the app.
+#
+# 2026-12-19 (row 29): the deploy script installs this file (see above), so a fresh
+# host or a deleted vhost comes up with gzip_types application/wasm.
 
 server {
     include /etc/nginx/snippets/orbital-footer.conf; # orbital-footer
