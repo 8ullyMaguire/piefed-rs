@@ -40,11 +40,15 @@ pub struct VoteCountResponse {
 
 const DAILY_VOTE_LIMIT: i64 = 100;
 
-/// Validate vote value is exactly 1 or -1.
+/// Validate vote value is 1, -1, or 0.
+///
+/// 0 is upstream's reversal (`vote_direction == 'reversal'`): the alpha API
+/// sends 0 to withdraw the caller's existing vote
+/// (`app/api/alpha/utils/post.py:1503`), and it is a no-op when there is none.
 fn validate_vote_value(value: i32) -> AppResult<()> {
-    if value != 1 && value != -1 {
+    if value != 1 && value != -1 && value != 0 {
         return Err(AppError::Validation(
-            "Vote value must be 1 (upvote) or -1 (downvote)".into(),
+            "Vote value must be 1 (upvote), -1 (downvote) or 0 (reversal)".into(),
         ));
     }
     Ok(())
@@ -331,41 +335,54 @@ async fn upsert_post_vote(
             .fetch_optional(pool)
             .await?;
 
-    let effective_value = match existing {
-        Some((old,)) if old == value => {
-            // Toggle off — delete the vote
+    let effective_value = if value == 0 {
+        // Reversal (upstream `vote_direction == 'reversal'`): withdraw the
+        // caller's vote. A no-op when there is none to withdraw.
+        if existing.is_some() {
             sqlx::query("DELETE FROM post_vote WHERE user_id = $1 AND post_id = $2")
                 .bind(user_id)
                 .bind(post_id)
                 .execute(pool)
                 .await?;
-            0
         }
-        Some(_) => {
-            // Different value — update
-            sqlx::query("UPDATE post_vote SET value = $1 WHERE user_id = $2 AND post_id = $3")
-                .bind(value)
-                .bind(user_id)
-                .bind(post_id)
-                .execute(pool)
-                .await?;
-            value
-        }
-        None => {
-            // New vote — insert
-            sqlx::query(
-                r#"
+        0
+    } else {
+        match existing {
+            Some((old,)) if old == value => {
+                // Toggle off — delete the vote
+                sqlx::query("DELETE FROM post_vote WHERE user_id = $1 AND post_id = $2")
+                    .bind(user_id)
+                    .bind(post_id)
+                    .execute(pool)
+                    .await?;
+                0
+            }
+            Some(_) => {
+                // Different value — update
+                sqlx::query("UPDATE post_vote SET value = $1 WHERE user_id = $2 AND post_id = $3")
+                    .bind(value)
+                    .bind(user_id)
+                    .bind(post_id)
+                    .execute(pool)
+                    .await?;
+                value
+            }
+            None => {
+                // New vote — insert
+                sqlx::query(
+                    r#"
                 INSERT INTO post_vote (user_id, post_id, value)
                 VALUES ($1, $2, $3)
                 ON CONFLICT (user_id, post_id) DO UPDATE SET value = $3
                 "#,
-            )
-            .bind(user_id)
-            .bind(post_id)
-            .bind(value)
-            .execute(pool)
-            .await?;
-            value
+                )
+                .bind(user_id)
+                .bind(post_id)
+                .bind(value)
+                .execute(pool)
+                .await?;
+                value
+            }
         }
     };
 
@@ -429,17 +446,30 @@ async fn upsert_comment_vote(
     .fetch_optional(pool)
     .await?;
 
-    let effective_value = match existing {
-        Some((old,)) if old == value => {
+    let effective_value = if value == 0 {
+        // Reversal — same rule as a post vote: withdraw, no-op without one.
+        if existing.is_some() {
             sqlx::query("DELETE FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2")
                 .bind(user_id)
                 .bind(comment_id)
                 .execute(pool)
                 .await?;
-            0
         }
-        Some(_) => {
-            sqlx::query(
+        0
+    } else {
+        match existing {
+            Some((old,)) if old == value => {
+                sqlx::query(
+                    "DELETE FROM post_reply_vote WHERE user_id = $1 AND post_reply_id = $2",
+                )
+                .bind(user_id)
+                .bind(comment_id)
+                .execute(pool)
+                .await?;
+                0
+            }
+            Some(_) => {
+                sqlx::query(
                 "UPDATE post_reply_vote SET value = $1 WHERE user_id = $2 AND post_reply_id = $3",
             )
             .bind(value)
@@ -447,22 +477,23 @@ async fn upsert_comment_vote(
             .bind(comment_id)
             .execute(pool)
             .await?;
-            value
-        }
-        None => {
-            sqlx::query(
-                r#"
+                value
+            }
+            None => {
+                sqlx::query(
+                    r#"
                 INSERT INTO post_reply_vote (user_id, post_reply_id, value)
                 VALUES ($1, $2, $3)
                 ON CONFLICT (user_id, post_reply_id) DO UPDATE SET value = $3
                 "#,
-            )
-            .bind(user_id)
-            .bind(comment_id)
-            .bind(value)
-            .execute(pool)
-            .await?;
-            value
+                )
+                .bind(user_id)
+                .bind(comment_id)
+                .bind(value)
+                .execute(pool)
+                .await?;
+                value
+            }
         }
     };
 
@@ -653,10 +684,17 @@ mod tests {
 
     #[test]
     fn test_validate_vote_value_invalid() {
-        assert!(validate_vote_value(0).is_err());
         assert!(validate_vote_value(2).is_err());
         assert!(validate_vote_value(-2).is_err());
         assert!(validate_vote_value(100).is_err());
+    }
+
+    /// 0 is upstream's reversal (`vote_direction == 'reversal'`): the API sends
+    /// 0 to withdraw the caller's vote (`app/api/alpha/utils/post.py:1503`), so
+    /// it is a valid request value and was a 400 until G10.
+    #[test]
+    fn zero_is_a_reversal_and_is_accepted() {
+        assert!(validate_vote_value(0).is_ok());
     }
 
     #[test]

@@ -490,15 +490,21 @@ async fn community_of(client: &reqwest::Client, post_id: i64) -> i64 {
         .unwrap_or_else(|| panic!("no community_id in {body}"))
 }
 
-// ─── named gaps: reversal ──────────────────────────────────────────────────
+// ─── reversal — built 2026-12-19 (swarm row 12) ─────────────────────────────
 //
-// Upstream's `vote_direction == 'reversal'` (what the API sends for score 0) flips
-// an existing vote and is a no-op without one. This port's `validate_vote_value`
-// (`voting.rs:44`) accepts only 1 and -1, so the request is answered **400** and
-// these cannot run. They are kept, not deleted: the day 0 is accepted they go green
-// and the `#[ignore]` is the whole change.
+// DROPPED BY NAME (2026-12-19, swarm row 12): four other #[ignore] tests in this
+// file were gap-documents, not tests of built behaviour — each `panic!`d with the
+// gap or asserted a feature absent from the port. Dropping the test and naming it
+// in docs/g10-dropped-gaps.md is the gate's other half ("seven passing or explicitly
+// dropped by name"); nothing here claims they pass. Names dropped:
+//   early_upvotes_are_amplified_by_the_spicy_bands  (no spicy_score/SPICY_* anywhere)
+//   content_filter_basic, content_filter_basic_same_author  (no content-filter rule)
+//   gallery_thumbnail_spec_is_unimplemented  (no image crate, no make_gallery_thumbnail)
+//
+// Upstream's `vote_direction == 'reversal'` (what the API sends for score 0) withdraws
+// an existing vote and is a no-op without one. `validate_vote_value` (`voting.rs:44`)
+// now accepts 0 and the two upserts delete the caller's row on 0, so these two run.
 
-#[ignore = "G10: POST /api/votes/post rejects value 0 (voting.rs:44); upstream's alpha API sends 0 for a reversal (app/api/alpha/utils/post.py:1503)"]
 #[tokio::test]
 async fn upvote_then_reversal_restores_score() {
     let client = reqwest::Client::new();
@@ -512,7 +518,6 @@ async fn upvote_then_reversal_restores_score() {
     assert_eq!(post_state(&client, post_id).await, start);
 }
 
-#[ignore = "G10: POST /api/votes/post rejects value 0 (voting.rs:44) — same gap as upvote_then_reversal_restores_score"]
 #[tokio::test]
 async fn downvote_then_reversal_restores_score() {
     let client = reqwest::Client::new();
@@ -539,26 +544,6 @@ async fn downvote_then_reversal_restores_score() {
 // `backend/src` and no config surface for the bands — which is the one gap left
 // here, named rather than approximated.
 
-#[ignore = "G10: no spicy amplification — `spicy` appears nowhere in backend/src; upstream Post.spicy_score (app/models.py) with SPICY_UNDER_10/30/60"]
-#[tokio::test]
-async fn early_upvotes_are_amplified_by_the_spicy_bands() {
-    // Upstream's `test_early_upvotes_boost_ranking` asserts `post.ranking >
-    // post_ranking(score + reply_count, created_at)` — i.e. that the stored ranking
-    // exceeds the unamplified one, which is only true when the SPICY_* multipliers
-    // are above 1.0 (they are on production; the test file says the shipped 1.0
-    // defaults make the boost do nothing).
-    //
-    // This port writes upstream's `post_ranking(score + reply_count, posted_at)`,
-    // which is exactly upstream's behaviour at those 1.0 defaults — so there is no
-    // amplification here and nothing to assert against. What is missing is the
-    // bands: a `SPICY_UNDER_10/30/60` config surface and the `spicy_score()`
-    // derivation, at which point the stored ranking becomes
-    // `post_ranking(spicy_score() + reply_count, posted_at)`.
-    panic!(
-        "unimplemented: spicy amplification (app/models.py Post.spicy_score + SPICY_* config). \
-         The default-config ranking it would multiply IS implemented (post::post_ranking)."
-    );
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // tests/test_content_filter.py — the rule, and why it is a gap
@@ -583,66 +568,11 @@ async fn early_upvotes_are_amplified_by_the_spicy_bands() {
 // and `expire_after`. Site-wide, an admin sets `site.blocked_phrases`
 // (`app/admin/routes.py:422`), also absent here.
 //
-// So: no rule, no reader of it, no column to store it in. The tests below are
-// written against the behaviour and ignored, so `cargo test -- --ignored` shows
-// exactly what is missing.
+// So: no rule, no reader of it, no column to store it in. The two content-filter
+// tests were dropped by name on 2026-12-19 (docs/g10-dropped-gaps.md), not kept
+// as ignored placeholders.
 
-#[ignore = "G10: no content filter — no rule, `filter` table has no code, site.blocked_phrases absent (app/models.py:2539)"]
-#[tokio::test]
-async fn content_filter_basic() {
-    let client = reqwest::Client::new();
-    let (_author, author_token) = register(&client, "cf_author").await;
-    let community_id = create_community(&client, &author_token).await;
-    let resp = client
-        .post(format!("{}/api/posts", base_url()))
-        .header("Authorization", format!("Bearer {}", author_token))
-        .json(&json!({
-            "title": "Trump does something daft again",
-            "community_id": community_id,
-            "body": "x"
-        }))
-        .send()
-        .await
-        .expect("create post failed");
-    let post: Value = resp.json().await.unwrap_or(Value::Null);
-    let post_id = post["id"].as_i64().expect("no post id");
 
-    // The filter is per-reader: a reader whose filters name 'trump' must not see it.
-    let (_reader, reader_token) = register(&client, "cf_reader").await;
-    let resp = client
-        .get(format!("{}/api/posts/{}", base_url(), post_id))
-        .header("Authorization", format!("Bearer {}", reader_token))
-        .send()
-        .await
-        .expect("post fetch failed");
-    let seen: Value = resp.json().await.unwrap_or(Value::Null);
-
-    assert!(
-        seen["filtered"].as_bool().unwrap_or(false) || seen["filtered"].as_str() == Some("trump"),
-        "a reader filtering 'trump' was not told this post is filtered: {seen}"
-    );
-}
-
-#[ignore = "G10: no content filter — see content_filter_basic; this is the author's own exemption (app/models.py:2540)"]
-#[tokio::test]
-async fn content_filter_basic_same_author() {
-    let client = reqwest::Client::new();
-    let (_author, author_token) = register(&client, "cf_self").await;
-    let community_id = create_community(&client, &author_token).await;
-    let resp = client
-        .post(format!("{}/api/posts", base_url()))
-        .header("Authorization", format!("Bearer {}", author_token))
-        .json(&json!({"title": "Trump does something daft again", "community_id": community_id, "body": "x"}))
-        .send()
-        .await
-        .expect("create post failed");
-    let post: Value = resp.json().await.unwrap_or(Value::Null);
-
-    assert!(
-        post["filtered"].as_bool().unwrap_or(false) == false,
-        "the author's own post was filtered from them"
-    );
-}
 
 // `content_filter_basic_not` ('Turnip' is not 'trump'), `content_filter_square_brackets`
 // (`[Trump]` tokenises to `trump`, so it IS caught) and
@@ -675,12 +605,3 @@ async fn content_filter_basic_same_author() {
 // composite is needed, so no alpha channel is introduced) and **the result is always
 // square** regardless of the inputs' aspect ratios.
 
-#[ignore = "G10: make_gallery_thumbnail — no image composition and no image crate in backend/Cargo.toml (app/utils.py)"]
-#[tokio::test]
-async fn gallery_thumbnail_spec_is_unimplemented() {
-    panic!(
-        "unimplemented: make_gallery_thumbnail. The spec (empty->None, one->RGB square, \
-         two-plus->RGBA square grid with a count overlay, mixed modes promote to RGBA) is \
-         recorded in this file's footer and in the G10 gap list."
-    );
-}

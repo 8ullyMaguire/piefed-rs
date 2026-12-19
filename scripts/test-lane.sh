@@ -28,7 +28,7 @@ set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [ -f "$REPO/Cargo.toml" ] || { echo "not a repo root: $REPO" >&2; exit 1; }
 PW="$(docker exec piefed-postgres printenv POSTGRES_PASSWORD)"
-export DATABASE_URL="postgres://piefed:${PW}@localhost:5432/piefed"
+export DATABASE_URL="${PIEFED_TEST_DATABASE_URL:-postgres://piefed:${PW}@localhost:5432/piefed}"
 export PIEFED_TEST_URL="http://localhost:8099"
 export PORT=8099
 # The suite must not have a background ticker delivering behind it: a test that
@@ -41,7 +41,7 @@ export SEND_QUEUE_TICK_SECONDS=0
 export INSTANCE_TICK_SECONDS=0
 export INSTANCE_FETCH_SCHEME=http
 
-pkill -f 'target/debug/piefed-backend' 2>/dev/null
+pkill -f 'debug/piefed-backend' 2>/dev/null
 sleep 1
 
 cd "$REPO" || exit 1
@@ -135,7 +135,7 @@ for t in "${TARGETS[@]}"; do
   fi
 done
 
-pkill -f 'target/debug/piefed-backend' 2>/dev/null
+pkill -f 'debug/piefed-backend' 2>/dev/null
 if [ "$FAILED" -ne 0 ]; then
   echo "== lane FAILED =="
   exit 1
