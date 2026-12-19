@@ -517,7 +517,10 @@ async fn negotiate_html(
         // The SPA reads `location.pathname` itself, so the shell is all the
         // server owes it — and it must be the uncompiled-settings path: a
         // cacheable index.html would pin the browser to the previous build.
-        return serve_frontend(axum::http::Uri::from_static("/"))
+        // The request's own URI is passed through so `serve_frontend`'s
+        // route table decides the status: `/c/meta` is a page, `/comment/7`
+        // is not (the SPA has no comment route) and answers 404.
+        return serve_frontend(req.uri().clone())
             .await
             .into_response();
     }
@@ -528,9 +531,51 @@ async fn negotiate_html(
 /// Serve the built frontend (Leptos CSR output) from `frontend/dist`,
 /// falling back to `index.html` for client-side routes.
 async fn serve_frontend(uri: axum::http::Uri) -> axum::response::Response {
+    serve_frontend_dist(std::path::Path::new("frontend/dist"), uri).await
+}
+
+/// The paths `frontend/src/app.rs` gives the SPA a route for. A path outside
+/// this list renders the client's `NotFound` view, so the shell is answered
+/// with 404: answering 200 to every unknown path is a soft 404, and to a
+/// crawler every typo and stale link is then a page (polaris-qa's invented
+/// `/qa-404-<hex>` probe files exactly that row, measured 2026-12-19).
+///
+/// This table must match the router's. A route added to `app.rs` and missed
+/// here answers 404 to a real page — visible at once in the browser — while a
+/// route left behind after removal answers 200 with a not-found view, which is
+/// the same soft 404 again. `is_spa_route_agrees_with_the_router` in the tests
+/// reads `app.rs` so the two cannot drift silently.
+fn is_spa_route(path: &str) -> bool {
+    const STATIC: &[&str] = &[
+        "/",
+        "/communities",
+        "/submit",
+        "/login",
+        "/register",
+        "/tags",
+        "/about",
+        "/statistics",
+        "/search",
+        "/reset_password",
+    ];
+    if STATIC.contains(&path) {
+        return true;
+    }
+    // One parameter segment, nothing after it: /c/:name, /u/:name, /post/:id,
+    // /tags/:name. `/post/1/extra` is not a page the SPA has.
+    let mut segs = path.trim_start_matches('/').split('/');
+    let head = segs.next().unwrap_or("");
+    let param = segs.next().unwrap_or("");
+    let rest = segs.next();
+    rest.is_none() && matches!(head, "c" | "u" | "post" | "tags") && !param.is_empty()
+}
+
+async fn serve_frontend_dist(
+    dist: &std::path::Path,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let dist = std::path::Path::new("frontend/dist");
     let path = uri.path().trim_start_matches('/');
 
     // The shell writes `/pkg/pyfedi.js?v=<build>`; a request carrying that stamp
@@ -554,10 +599,14 @@ async fn serve_frontend(uri: axum::http::Uri) -> axum::response::Response {
         return serve_file(file, versioned).await.into_response();
     }
 
-    // SPA fallback: any unknown path serves index.html
-    serve_file(dist.join("index.html"), false)
-        .await
-        .into_response()
+    // SPA fallback: a route the client knows serves index.html with 200; a
+    // path it has no route for serves the same shell so the client renders its
+    // NotFound view, but with the 404 status the document actually is.
+    let mut shell = serve_file(dist.join("index.html"), false).await;
+    if !is_spa_route(uri.path()) {
+        *shell.status_mut() = axum::http::StatusCode::NOT_FOUND;
+    }
+    shell.into_response()
 }
 
 /// `versioned` means the request named a build (`?v=...`), so these exact bytes
@@ -745,5 +794,137 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A typo must not be answered as a page.
+    ///
+    /// polaris-qa invents one path per site (`/qa-404-<hex>`) and files the
+    /// site when it answers 200 with a not-found view. This app answered every
+    /// unknown path with index.html and 200, so a mistyped or stale link was a
+    /// page to a crawler. The shell is still the body — the client's NotFound
+    /// view is a route like any other — but the status says 404, and the paths
+    /// the SPA does have stay 200.
+    #[tokio::test]
+    async fn the_shell_answers_404_to_paths_the_spa_has_no_route_for() {
+        use axum::http::header;
+
+        let dist = std::env::temp_dir().join(format!("piefed-spa-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dist).await.unwrap();
+        tokio::fs::write(
+            dist.join("index.html"),
+            b"<!DOCTYPE html><title>shell</title>",
+        )
+        .await
+        .unwrap();
+
+        for path in [
+            "/",
+            "/communities",
+            "/submit",
+            "/login",
+            "/register",
+            "/tags",
+            "/tags/space",
+            "/about",
+            "/statistics",
+            "/search",
+            "/reset_password",
+            "/c/meta",
+            "/u/demo",
+            "/post/1",
+        ] {
+            let resp = serve_frontend_dist(&dist, axum::http::Uri::from_static(path)).await;
+            assert_eq!(resp.status(), 200, "{path} is an SPA route and must stay 200");
+        }
+
+        for path in [
+            "/qa-404-611ac9",
+            "/post/1/extra",
+            "/c",
+            "/c/meta/x",
+            "/comment/7",
+            "/admin",
+            "/u/demo/settings",
+        ] {
+            let resp = serve_frontend_dist(&dist, axum::http::Uri::from_static(path)).await;
+            assert_eq!(
+                resp.status(),
+                404,
+                "{path} is not an SPA route: a typo must not answer 200"
+            );
+            assert_eq!(
+                resp.headers()[header::CONTENT_TYPE],
+                "text/html; charset=utf-8",
+                "the 404 is still the shell, so the client renders NotFound"
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(&dist).await;
+    }
+
+    /// The route table above is a copy of `frontend/src/app.rs`'s router, and a
+    /// copy that has drifted is how a real page starts answering 404. Read the
+    /// router source and compare it to `is_spa_route` path for path: every
+    /// `<Route path=path!("...")>` becomes a sample URL, and every one of them
+    /// must be a route here, with no static route in the table missing from
+    /// the router.
+    #[test]
+    fn is_spa_route_agrees_with_the_router() {
+        let app = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../frontend/src/app.rs"),
+        )
+        .expect("frontend/src/app.rs must be readable from the backend package");
+        let mut from_router: Vec<String> = Vec::new();
+        for line in app.lines() {
+            let Some(rest) = line.split("path!(").nth(1) else {
+                continue;
+            };
+            let Some(lit) = rest.split('"').nth(1) else {
+                continue;
+            };
+            let sample = if lit == "/*any" {
+                "/qa-404-611ac9".to_string()
+            } else if lit.contains(':') {
+                // "/c/:name" -> "/c/sample": a parameter is one segment.
+                let mut s = lit.to_string();
+                for part in lit.split('/') {
+                    if part.starts_with(':') {
+                        s = s.replacen(part, "sample", 1);
+                    }
+                }
+                s
+            } else {
+                lit.to_string()
+            };
+            from_router.push(sample);
+        }
+        assert!(
+            from_router.len() >= 10,
+            "the router parse found only {from_router:?} — the markup changed shape"
+        );
+        for sample in &from_router {
+            let expected = sample != "/qa-404-611ac9";
+            assert_eq!(
+                is_spa_route(sample),
+                expected,
+                "router path {sample} disagrees with the backend's SPA route table"
+            );
+        }
+        for static_path in [
+            "/",
+            "/communities",
+            "/submit",
+            "/login",
+            "/register",
+            "/tags",
+            "/about",
+            "/statistics",
+            "/search",
+            "/reset_password",
+        ] {
+            assert!(
+                from_router.iter().any(|p| p == static_path),
+                "{static_path} is in the backend's table but not in the router"
+            );
+        }
     }
 }

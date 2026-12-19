@@ -16,11 +16,17 @@
 # the previous file is at /etc/nginx/sites-available/piefed.bak-20261111-federation.
 #
 # If you change the installed file, change this one in the same commit.
+#
+# 2026-12-19: the installed file had diverged (estate-icons.conf include and
+# the gzip block for the wasm bundle were added there and never copied back);
+# this copy is now the whole installed body, plus the `location /` ->
+# `try_files $uri @spa` change that moves the SPA's 404 decision into the app.
 
 server {
     include /etc/nginx/snippets/orbital-footer.conf; # orbital-footer
     listen 8020;
     server_name piefed.polarisocial.xyz;
+    include /etc/nginx/snippets/estate-icons.conf;
     include /etc/nginx/snippets/estate-federation-off.conf;
     include /etc/nginx/snippets/estate-did-404.conf;
     include /etc/nginx/snippets/estate-capabilities.conf;
@@ -46,6 +52,19 @@ server {
     proxy_send_timeout 60s;
     proxy_connect_timeout 10s;
     client_max_body_size 25m;
+
+    # nginx compresses only text/html unless gzip_types says otherwise, and
+    # application/wasm is not in its default list. /pkg/pyfedi_bg.wasm is
+    # 6.4 MB raw, so a first visit pulled 6.4 MB across the tunnel with no
+    # content-encoding: measured 20.9-23.8s at 275-313 kB/s. Gzipped it is
+    # ~1.3 MB, which is the difference between a blank page and a loading one.
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/json application/javascript
+               application/wasm application/xml image/svg+xml;
 
     location /api/ {
         proxy_pass http://127.0.0.1:8021;
@@ -159,6 +178,19 @@ server {
         if ($request_method !~ ^(GET|HEAD)$) {
             return 405;
         }
-        try_files $uri /index.html;
+        try_files $uri @spa;
+    }
+
+    # A client-side route is the app's to answer, not the disk's. `try_files $uri /index.html` answered every unknown path with
+    # the shell and HTTP 200, so a mistyped or stale link was a page to a crawler — polaris-qa's invented `/qa-404-<hex>` probe
+    # filed it as a soft 404 (2026-12-19). The app carries the SPA's route table (`backend/src/lib.rs: is_spa_route`): a page the
+    # SPA routes answers 200 with the shell, an unknown path answers the same shell with 404 so the client renders NotFound. Real
+    # files still come from `$uri` above; `/c/`, `/u/`, `/post/`, `/comment/` are proxied by their own blocks and negotiate HTML
+    # in the app.
+    location @spa {
+        proxy_pass http://127.0.0.1:8021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }

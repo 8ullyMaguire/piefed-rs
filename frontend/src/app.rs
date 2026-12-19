@@ -21,6 +21,27 @@ pub struct Site {
     pub name: Memo<String>,
 }
 
+/// `<subject> - <instance name>`: the `<title>` one page sets for itself.
+///
+/// `leptos_meta` keeps a stack of `<Title>`s. The app-level `<Title>` below is
+/// the bare instance name; a page's `<Title>` is pushed on top while the page
+/// is mounted and popped when it unmounts, so the tab says which page it is and
+/// navigating back to `/` lands on the instance name again.
+///
+/// Before this every address in the SPA wore the instance name, so a reader
+/// with two tabs open could not tell them apart and a search engine saw one
+/// title for every page (polaris-qa's duplicate-title row, 2026-12-19).
+pub fn page_title(subject: impl Fn() -> String + Send + Sync + 'static) -> impl IntoView {
+    let site = use_context::<Site>();
+    view! {
+        <Title text=move || {
+            let subject = subject();
+            let name = site.map(|s| s.name.get()).unwrap_or_default();
+            if name.trim().is_empty() { subject } else { format!("{subject} - {name}") }
+        } />
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     provide_meta_context();

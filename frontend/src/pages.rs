@@ -16,7 +16,7 @@ use crate::components::{
     VoteButtons, VoteKind,
 };
 use crate::state;
-use crate::Site;
+use crate::{page_title, Site};
 
 fn empty_post_list() -> PostList {
     PostList {
@@ -400,6 +400,7 @@ pub fn Communities() -> impl IntoView {
     let header = move |label: &'static str, column: &'static str, title: &'static str| {
         let current = sort_by;
         view! {
+            {page_title(|| "Communities".to_string())}
             <button
                 form="searchCommunities"
                 name="sort_by"
@@ -769,7 +770,9 @@ pub fn CommunityPage() -> impl IntoView {
             <main class="col-12 col-lg-8 position-relative main_pane">
                 {render_load(community.clone(), move |c| {
                     let community_name = c.name.clone();
+                    let page_subject = c.title.clone();
                     view! {
+                        {page_title(move || page_subject.clone())}
                         // `:94-111` — the no-header-image branch, which is the
                         // one this port can render: there is no header image
                         // upload path, so `community.header_image()` is ''.
@@ -959,6 +962,7 @@ pub fn PostPage() -> impl IntoView {
                 {render_load(post, move |p| {
                     let pid = p.id;
                     let title = p.title.clone();
+                    let page_subject = title.clone();
                     let community = p
                         .community_name
                         .clone()
@@ -975,6 +979,7 @@ pub fn PostPage() -> impl IntoView {
                     let score = p.score;
                     let reply_count = p.reply_count;
                     view! {
+                        {page_title(move || page_subject.clone())}
                         // `_post_full.html:1-2`
                         <div class="row position-relative post_full">
                             <div class="col post_col post_type_normal">
@@ -1271,6 +1276,7 @@ pub fn Submit() -> impl IntoView {
     });
 
     view! {
+        {page_title(|| "Create post".to_string())}
         // `community/add_post.html` extends `post/post_edit.html`, and both sit
         // in base.html's `div.row > main.col-12.col-lg-8.main_pane`.
         <div class="row">
@@ -1549,6 +1555,7 @@ pub fn Login() -> impl IntoView {
     };
 
     view! {
+        {page_title(|| "Log in".to_string())}
         // `auth/login.html:11-16`
         <div class="row">
             <div class="col col-login mx-auto">
@@ -1698,6 +1705,7 @@ pub fn Register() -> impl IntoView {
     });
 
     view! {
+        {page_title(|| "Create new account".to_string())}
         // `:10-13`
         <div class="row">
             <div class="col col-login mx-auto">
@@ -1798,6 +1806,7 @@ pub fn Tags() -> impl IntoView {
     let tags = state::loader(|| (), |_| async { api::fetch_tags().await });
 
     view! {
+        {page_title(|| "Tags".to_string())}
         // `tag/tag_cloud.html:10-19` — the page frame and heading, and `:53-70`
         // — the Tag List tab's table. The Tag Cloud tab is not ported: it is a
         // 3D canvas built by `static/js/tag_cloud.js` from a co-occurrence
@@ -1863,6 +1872,7 @@ pub fn TagPage() -> impl IntoView {
     );
 
     view! {
+        {page_title(move || name())}
         // `tag/tag.html:10-11`
         <div class="row">
             <main class="col-12 col-lg-8 position-relative main_pane">
@@ -1914,6 +1924,7 @@ pub fn About() -> impl IntoView {
     // a made-up number here would be a lie on a page whose whole job is to
     // describe the instance truthfully, so those clauses are absent.
     view! {
+        {page_title(|| "About".to_string())}
         <div class="row">
             <main class="col-12 col-lg-8 position-relative main_pane">
                 {move || site.and_then(|s| s.load.get()).and_then(|l| l.ok()).map(|s| {
@@ -2005,6 +2016,7 @@ pub fn Statistics() -> impl IntoView {
     };
 
     view! {
+        {page_title(move || title())}
         <div class="row">
             <main class="col-12 col-lg-8 position-relative main_pane">
                 <h1>{title}</h1>
@@ -2173,6 +2185,7 @@ pub fn Statistics() -> impl IntoView {
 #[component]
 pub fn NotFound() -> impl IntoView {
     view! {
+        {page_title(|| "Not found".to_string())}
         // `errors/404.html:1-4` — two sentences, no custom card.
         <div class="row">
             <main class="col-12 col-lg-8 position-relative main_pane">
@@ -2224,6 +2237,7 @@ pub fn SearchPage() -> impl IntoView {
     };
 
     view! {
+        {page_title(|| "Search".to_string())}
         <div class="row">
             <main class="col-12 col-lg-8 position-relative main_pane">
                 <h1 class="mt-2">"Search"</h1>
@@ -2284,6 +2298,7 @@ pub fn SearchPage() -> impl IntoView {
 #[component]
 pub fn ResetPasswordPage() -> impl IntoView {
     view! {
+        {page_title(|| "Reset your password".to_string())}
         <div class="row">
             <main class="col-12 col-lg-8 position-relative main_pane">
                 <h1 class="mt-2">"Reset your password"</h1>
@@ -2327,7 +2342,9 @@ pub fn UserPage() -> impl IntoView {
                     let domain = p.actor_id.clone()
                         .and_then(|a| a.split("://").nth(1).map(|s| s.to_string()))
                         .and_then(|s| s.split('/').next().map(|s| s.to_string()));
+                    let page_subject = shown.clone();
                     view! {
+                        {page_title(move || page_subject.clone())}
                         <nav id="breadcrumb_nav" aria-label="Breadcrumbs">
                             <ol class="breadcrumb">
                                 <li class="breadcrumb-item"><a href="/">"Home"</a></li>
